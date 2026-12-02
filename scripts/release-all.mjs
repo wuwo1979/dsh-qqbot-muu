@@ -319,22 +319,28 @@ else {
   const r = spawnSync('npm', ['publish', '--access', 'public', '--provenance=false', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN, stdio: 'pipe' })
   // npm 11 起是 staged publishing：PUT 202 只代表进了暂存区，必须 2FA 批准才上线；
   // 以前只看 exit code → 202 也报成功、其实注册表里没有。这里必须回查注册表。
-  const live = (() => {
+  /** 直查注册表（带缓存穿刺）。0.1.20 实测：publish 成功后 packument 有约 1 分钟的传播延迟，
+   *  `npm view` 会读到旧索引，于是"已发布"被误报成"没成功"，紧接着重发又撞 409。 */
+  const registryHasVersion = async () => {
+    try {
+      const rr = await fetch(`https://registry.npmjs.org/dsh-qqbot-muu/${VERSION}?ts=${Date.now()}`, { headers: { 'Cache-Control': 'no-cache' } })
+      return rr.ok
+    } catch { return false }
+  }
+  let isLive = (() => {
     const v = spawnSync('npm', ['view', `dsh-qqbot-muu@${VERSION}`, 'version'], { encoding: 'utf8', shell: IS_WIN })
     return String(v.stdout || '').trim().includes(VERSION)
-  })()
-  let isLive = live
+  })() || await registryHasVersion()
   if (!isLive) {
     const outTxt = `${r.stdout}\n${r.stderr}`
-    // 「Cannot publish over the previously published versions」= 其实已经上线了（前一次 202 已落）
-    const alreadyLive = /previously published versions/i.test(outTxt)
-    const staged = /previously staged|\b202\b/i.test(outTxt)
-    if (alreadyLive || staged) {
-      // 注册表有传播延迟：等一会儿再核一次，别把已上线的版本误报成暂存
-      for (let i = 0; i < 4 && !isLive; i += 1) {
-        await new Promise((res) => setTimeout(res, 5000))
-        const v2 = spawnSync('npm', ['view', `dsh-qqbot-muu@${VERSION}`, 'version'], { encoding: 'utf8', shell: IS_WIN })
-        isLive = String(v2.stdout || '').trim().includes(VERSION)
+    // 「Cannot publish over previously published/staged versions」= 这个版本早就落库/暂存了，
+    // 不是新失败；先等传播，别急着报错（否则会误导人去重发，再撞 409）。
+    const alreadyLive = /previously published versions|previously staged|409 Conflict/i.test(outTxt)
+    const staged = /\b202\b/i.test(outTxt)
+    if (alreadyLive || staged || r.status !== 0) {
+      for (let i = 0; i < 12 && !isLive; i += 1) {
+        await new Promise((res) => setTimeout(res, 15000))
+        isLive = await registryHasVersion()
       }
     }
     if (!isLive) {
