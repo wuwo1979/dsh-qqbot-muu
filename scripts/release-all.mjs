@@ -6,18 +6,22 @@
  *   node scripts/release-all.mjs             # 全流程（默认）
  *   node scripts/release-all.mjs --dry-run   # 除推送/发布外全做，打印将执行的动作
  *
- * 设计约束（2026-11-19 用户要求）：
+ * 设计约束：
  *   - 本地先跑完与 .github/workflows/ci.yml 完全一致的检查，任何一项红就立刻停，绝不推上去等 GitHub 报错；
- *   - 不弹 Git Credential Manager 的账号选择框：令牌优先取 GH_TOKEN / GITHUB_TOKEN 环境变量，
- *     其次 `git credential fill`（带 GIT_TERMINAL_PROMPT=0 + GCM_INTERACTIVE=never，拿不到就报错退出）；
+ *   - 令牌来源：secrets/github.txt → GH_TOKEN / GITHUB_TOKEN / GITHUB_PERSONAL_ACCESS_TOKEN / GH_PAT
+ *     → git credential；**逐个打 /user 校验**，谁先通过用谁（不能先到先用，旧环境变量会遮住文件里的好令牌）；
+ *   - 推送首选 git push（本地/远端 SHA 一致、历史线性）；git push 不可用才走 REST API，
+ *     且 REST 之后立刻把本地 ref 对齐远端 —— 否则下次必然 non-fast-forward；
+ *   - npm 回查直连 registry（带缓存穿刺），传播延迟容忍 3 分钟；409/previously staged 视为「已发布待传播」；
+ *   - 最后一步独立复核 GitHub main/tag/Release/npm/市场 PR，任何一项对不上就红；
  *   - 幂等：版本已发过就跳过 npm；tag/Release 已存在就跳过创建；
- *   - github.com:443 被墙时自动走 REST API 推提交（配置正常时也走 API，避免 git push 触发凭据弹窗）。
+ *   - 不弹 Git Credential Manager 账号选择框（GIT_TERMINAL_PROMPT=0 + GIT_ASKPASS）。
  */
 import { createHash } from 'node:crypto'
 import { execSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { existsSync, rmSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, rmSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
 
 const REPO = 'wuwo1979/dsh-qqbot-muu'
 const FORK = 'wuwo1979/awesome-dsh-plugin'
@@ -58,7 +62,7 @@ const tryRun = (cmd, args, opts = {}) => {
 }
 
 // ── 1) 本地 CI（与 .github/workflows/ci.yml 同款 + 发版闸门）────────────────
-step('1/7 本地 CI（语法 / 市场条目 / 包隐私 / 安全隐私审计 / 发版闸门）')
+step('1/8 本地 CI（语法 / 市场条目 / 包隐私 / 安全隐私审计 / 发版闸门）')
 const checks = [
   ['语法 index.js', () => run(process.execPath, ['--check', 'index.js'])],
   ['语法 install.mjs', () => run(process.execPath, ['--check', 'install.mjs'])],
@@ -136,7 +140,7 @@ if (CHECK_ONLY) {
 }
 
 // ── 2) 令牌（不弹窗）────────────────────────────────────────────────────
-step('2/7 取令牌（secrets/ → 环境变量 → git credential，逐个校验）')
+step('2/8 取令牌（secrets/ → 环境变量 → git credential，逐个校验）')
 /** 仓库根：脚本在 <root>/scripts 下 */
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
 /** 从 secrets/*.txt 里捞令牌（这些文件不入库；内容可以是纯令牌，也可以带注释） */
@@ -216,9 +220,38 @@ async function api(path, init = {}) {
   return { ok: r.ok, status: r.status, j }
 }
 
+// ── git 推送辅助：令牌只经 GIT_ASKPASS 传递，绝不出现在命令行 / URL / 日志里 ──
+function gitWithToken(args, token) {
+  const dir = join(process.cwd(), 'tmp')
+  try { mkdirSync(dir, { recursive: true }) } catch { /* ignore */ }
+  const ap = join(dir, 'askpass.cmd')
+  try {
+    writeFileSync(ap, '@echo off\r\necho ' + token, 'ascii')
+    return spawnSync('git', args, { encoding: 'utf8', shell: IS_WIN, env: { ...process.env, GIT_ASKPASS: ap, GIT_TERMINAL_PROMPT: '0' } })
+  } finally {
+    try { rmSync(ap, { force: true }) } catch { /* ignore */ }
+  }
+}
+function gitPushMain(token) {
+  const r = gitWithToken(['-c', 'credential.helper=', 'push', `https://github.com/${REPO}.git`, 'HEAD:main'], token)
+  return { ok: r.status === 0, out: `${r.stdout || ''}${r.stderr || ''}` }
+}
+function gitFetchMain(token) {
+  const r = gitWithToken(['fetch', '--no-tags', `https://github.com/${REPO}.git`, 'main'], token)
+  return { ok: r.status === 0, out: `${r.stdout || ''}${r.stderr || ''}` }
+}
+/** 直查注册表（带缓存穿刺）。npm 索引有约 1 分钟传播延迟，`npm view` 会读到旧索引。 */
+async function registryVersion(v) {
+  try {
+    const r = await fetch(`https://registry.npmjs.org/dsh-qqbot-muu/${v}?ts=${Date.now()}`, { headers: { 'Cache-Control': 'no-cache' } })
+    if (!r.ok) return null
+    return await r.json()
+  } catch { return null }
+}
+
 
 // ── 3) 提交（有改动才提交）──────────────────────────────────────────────
-step('3/7 本地提交')
+step('3/8 本地提交')
 const dirty = tryRun('git', ['status', '--porcelain']).out.trim()
 if (dirty) {
   if (DRY) { ok(`（dry-run）将提交 ${dirty.split('\n').length} 个文件`); }
@@ -229,8 +262,8 @@ if (dirty) {
   }
 } else ok('工作区干净，跳过提交')
 
-// ── 4) 推送到 main（REST API，避开 github.com:443 与凭据弹窗）────────────
-step('4/7 推送到 GitHub main（REST API）')
+// ── 4) 推送到 main（首选 git push；不可用再走 REST API）────────────────────
+step('4/8 推送到 GitHub main')
 const headSha = tryRun('git', ['rev-parse', 'HEAD']).out.trim()
 const refRes = await api(`/repos/${REPO}/git/ref/heads/main`)
 if (!refRes.ok) die('读不到远端 main', JSON.stringify(refRes.j).slice(0, 300))
@@ -238,45 +271,67 @@ const remoteSha = refRes.j.object.sha
 if (remoteSha === headSha) ok('远端已是最新，跳过推送')
 else if (DRY) ok(`（dry-run）将推送 ${headSha.slice(0, 8)} → ${remoteSha.slice(0, 8)}`)
 else {
-  // 远端可能是 API 造的提交（本地没有），所以逐文件比对 blob sha：
-  // 远端 tree（recursive）→ path→sha；本地 `git ls-tree -r HEAD` → path→sha；差集即本次要推的文件。
-  const remoteTree = await api(`/repos/${REPO}/git/trees/${remoteSha}?recursive=1`)
-  if (!remoteTree.ok) die('读不到远端 tree', JSON.stringify(remoteTree.j).slice(0, 200))
-  const remoteMap = new Map((remoteTree.j.tree || []).filter((n) => n.type === 'blob').map((n) => [n.path, n.sha]))
-  const localList = tryRun('git', ['ls-tree', '-r', '-z', 'HEAD']).out.split(String.fromCharCode(0)).filter(Boolean)
-  const localMap = new Map()
-  for (const line of localList) {
-    const m = /^\d+ blob ([0-9a-f]+)	(.+)$/.exec(line)
-    if (m) localMap.set(m[2], m[1])
-  }
-  const puts = []
-  const dels = []
-  for (const [path, sha] of localMap) if (remoteMap.get(path) !== sha) puts.push(path)
-  for (const path of remoteMap.keys()) if (!localMap.has(path)) dels.push(path)
-  console.log(`  ${c.dim}变更：新增/修改 ${puts.length}，删除 ${dels.length}${c.end}`)
-  if (!puts.length && !dels.length) ok('内容一致，跳过推送')
-  else {
-    const tree = []
-    for (const path of puts) {
-      const buf = readFileSync(path)
-      const blob = await api(`/repos/${REPO}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: buf.toString('base64'), encoding: 'base64' }) })
-      if (!blob.ok) die(`上传 blob 失败：${path}`, JSON.stringify(blob.j).slice(0, 200))
-      tree.push({ path, mode: '100644', type: 'blob', sha: blob.j.sha })
+  // 首选 git push：推完本地/远端 SHA 一致，历史线性。
+  // 旧版一律用 REST API 造提交 → 远端多一个本地没有的提交，下次 git 操作必然 non-fast-forward（0.1.20 就是这么撞的）。
+  let push = gitPushMain(TOK)
+  if (!push.ok && /non-fast-forward|rejected|fetch first/i.test(push.out)) {
+    warn('远端有本地没有的提交，自动 fetch + rebase 后重试')
+    if (gitFetchMain(TOK).ok) {
+      const rb = tryRun('git', ['rebase', 'FETCH_HEAD'])
+      if (rb.ok) push = gitPushMain(TOK)
+      else { tryRun('git', ['rebase', '--abort']); warn('自动 rebase 失败（有冲突），保持原状'); }
     }
-    for (const path of dels) tree.push({ path, mode: '100644', type: 'blob', sha: null })
-    const newTree = await api(`/repos/${REPO}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: remoteTree.j.sha, tree }) })
-    if (!newTree.ok) die('建 tree 失败', JSON.stringify(newTree.j).slice(0, 200))
-    const msg = tryRun('git', ['log', '-1', '--pretty=%B']).out.trim() || `release: ${TAG}`
-    const commit = await api(`/repos/${REPO}/git/commits`, { method: 'POST', body: JSON.stringify({ message: msg, tree: newTree.j.sha, parents: [remoteSha] }) })
-    if (!commit.ok) die('建 commit 失败', JSON.stringify(commit.j).slice(0, 200))
-    const upd = await api(`/repos/${REPO}/git/refs/heads/main`, { method: 'PATCH', body: JSON.stringify({ sha: commit.j.sha, force: false }) })
-    if (!upd.ok) die('更新 main 失败', JSON.stringify(upd.j).slice(0, 200))
-    ok(`main → ${commit.j.sha.slice(0, 8)}`)
+  }
+  if (push.ok) {
+    ok(`main → ${headSha.slice(0, 8)}（git push）`)
+  } else {
+    warn('git push 不可用，改用 REST API')
+    // 远端可能是 API 造的提交（本地没有），所以逐文件比对 blob sha：
+    // 远端 tree（recursive）→ path→sha；本地 `git ls-tree -r HEAD` → path→sha；差集即本次要推的文件。
+    const remoteTree = await api(`/repos/${REPO}/git/trees/${remoteSha}?recursive=1`)
+    if (!remoteTree.ok) die('读不到远端 tree', JSON.stringify(remoteTree.j).slice(0, 200))
+    const remoteMap = new Map((remoteTree.j.tree || []).filter((n) => n.type === 'blob').map((n) => [n.path, n.sha]))
+    const localList = tryRun('git', ['ls-tree', '-r', '-z', 'HEAD']).out.split(String.fromCharCode(0)).filter(Boolean)
+    const localMap = new Map()
+    for (const line of localList) {
+      const m = /^\d+ blob ([0-9a-f]+)	(.+)$/.exec(line)
+      if (m) localMap.set(m[2], m[1])
+    }
+    const puts = []
+    const dels = []
+    for (const [path, sha] of localMap) if (remoteMap.get(path) !== sha) puts.push(path)
+    for (const path of remoteMap.keys()) if (!localMap.has(path)) dels.push(path)
+    console.log(`  ${c.dim}变更：新增/修改 ${puts.length}，删除 ${dels.length}${c.end}`)
+    if (!puts.length && !dels.length) ok('内容一致，跳过推送')
+    else {
+      const tree = []
+      for (const path of puts) {
+        const buf = readFileSync(path)
+        const blob = await api(`/repos/${REPO}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: buf.toString('base64'), encoding: 'base64' }) })
+        if (!blob.ok) die(`上传 blob 失败：${path}`, JSON.stringify(blob.j).slice(0, 200))
+        tree.push({ path, mode: '100644', type: 'blob', sha: blob.j.sha })
+      }
+      for (const path of dels) tree.push({ path, mode: '100644', type: 'blob', sha: null })
+      const newTree = await api(`/repos/${REPO}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: remoteTree.j.sha, tree }) })
+      if (!newTree.ok) die('建 tree 失败', JSON.stringify(newTree.j).slice(0, 200))
+      const msg = tryRun('git', ['log', '-1', '--pretty=%B']).out.trim() || `release: ${TAG}`
+      const commit = await api(`/repos/${REPO}/git/commits`, { method: 'POST', body: JSON.stringify({ message: msg, tree: newTree.j.sha, parents: [remoteSha] }) })
+      if (!commit.ok) die('建 commit 失败', JSON.stringify(commit.j).slice(0, 200))
+      const upd = await api(`/repos/${REPO}/git/refs/heads/main`, { method: 'PATCH', body: JSON.stringify({ sha: commit.j.sha, force: false }) })
+      if (!upd.ok) die('更新 main 失败', JSON.stringify(upd.j).slice(0, 200))
+      ok(`main → ${commit.j.sha.slice(0, 8)}（REST）`)
+      // 关键：REST 造出的提交本地没有 → 立刻对齐本地 ref，杜绝下次 non-fast-forward
+      if (gitFetchMain(TOK).ok) {
+        const u = tryRun('git', ['update-ref', 'refs/heads/main', commit.j.sha])
+        if (u.ok) ok('本地 main 已对齐远端（下次推送不会再分叉）')
+        else warn('本地 ref 未对齐远端，下次请先 git fetch')
+      } else warn('本地 ref 未对齐远端，下次请先 git fetch')
+    }
   }
 }
 
 // ── 5) tag + Release + 资产 ─────────────────────────────────────────────
-step('5/7 GitHub tag / Release')
+step('5/8 GitHub tag / Release')
 const tagExists = (await api(`/repos/${REPO}/git/ref/tags/${TAG}`)).ok
 const relList = await api(`/repos/${REPO}/releases/tags/${TAG}`)
 const relExists = relList.ok
@@ -307,8 +362,8 @@ else {
 }
 
 // ── 6) npm 发布（同版本已存在就跳过）──────────────────────────────────────
-step('6/7 npm 发布')
-const published = tryRun('npm', ['view', `dsh-qqbot-muu@${VERSION}`, 'version']).out.trim()
+step('6/8 npm 发布')
+const published = !!(await registryVersion(VERSION))
 if (published) ok(`${VERSION} 已在 npm，跳过`)
 else if (DRY) ok(`（dry-run）将发布 ${VERSION}`)
 else {
@@ -319,18 +374,9 @@ else {
   const r = spawnSync('npm', ['publish', '--access', 'public', '--provenance=false', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN, stdio: 'pipe' })
   // npm 11 起是 staged publishing：PUT 202 只代表进了暂存区，必须 2FA 批准才上线；
   // 以前只看 exit code → 202 也报成功、其实注册表里没有。这里必须回查注册表。
-  /** 直查注册表（带缓存穿刺）。0.1.20 实测：publish 成功后 packument 有约 1 分钟的传播延迟，
-   *  `npm view` 会读到旧索引，于是"已发布"被误报成"没成功"，紧接着重发又撞 409。 */
-  const registryHasVersion = async () => {
-    try {
-      const rr = await fetch(`https://registry.npmjs.org/dsh-qqbot-muu/${VERSION}?ts=${Date.now()}`, { headers: { 'Cache-Control': 'no-cache' } })
-      return rr.ok
-    } catch { return false }
-  }
-  let isLive = (() => {
-    const v = spawnSync('npm', ['view', `dsh-qqbot-muu@${VERSION}`, 'version'], { encoding: 'utf8', shell: IS_WIN })
-    return String(v.stdout || '').trim().includes(VERSION)
-  })() || await registryHasVersion()
+  // 0.1.20 实测：publish 成功后 packument 有约 1 分钟传播延迟，`npm view` 会读到旧索引，
+  // 于是"已发布"被误报成"没成功"，紧接着重发又撞 409 —— 所以这里直连 registry 并放宽等待。
+  let isLive = !!(await registryVersion(VERSION))
   if (!isLive) {
     const outTxt = `${r.stdout}\n${r.stderr}`
     // 「Cannot publish over previously published/staged versions」= 这个版本早就落库/暂存了，
@@ -340,7 +386,7 @@ else {
     if (alreadyLive || staged || r.status !== 0) {
       for (let i = 0; i < 12 && !isLive; i += 1) {
         await new Promise((res) => setTimeout(res, 15000))
-        isLive = await registryHasVersion()
+        isLive = !!(await registryVersion(VERSION))
       }
     }
     if (!isLive) {
@@ -429,7 +475,7 @@ function tarEntries(file) {
 }
 
 // ── 7) 市场条目同步（fork 分支 + PR）───────────────────────────────────
-step('7/7 插件市场条目同步')
+step('7/8 插件市场条目同步')
 // 0.1.15 起：条目里的 tarball 版本由发布脚本自己对齐，免得每次都要人手改 submission 才能发
 try {
   const rawYml = readFileSync(LOCAL_MARKET, 'utf8')
@@ -510,11 +556,81 @@ else {
   }
 }
 
+// ── 8) 发布后自动验收（独立复核四处结果，别信中间步骤的自述）──────────────
+// 0.1.20 的教训：npm 其实成功了，但脚本的回查读到旧索引 → 报"没成功" → 人去重发 → 撞 409。
+// 与其修一条报错，不如最后统一拿事实核对一遍，并给出可点的链接。
+step('8/8 发布后自动验收')
+if (DRY) {
+  ok('（dry-run）跳过验收')
+} else {
+  const problems = []
+  const lines = []
+
+  const finalMain = await api(`/repos/${REPO}/git/ref/heads/main`)
+  const localHead = tryRun('git', ['rev-parse', 'HEAD']).out.trim()
+  const mainSha = finalMain.ok ? String(finalMain.j.object.sha || '') : ''
+  if (!finalMain.ok) problems.push(`读不到远端 main（HTTP ${finalMain.status}）`)
+  else if (mainSha !== localHead) problems.push(`远端 main ${mainSha.slice(0, 8)} ≠ 本地 HEAD ${localHead.slice(0, 8)}（有提交没推上去）`)
+  else lines.push(`GitHub main      ${mainSha.slice(0, 8)}（与本地一致）`)
+
+  const tagRef = await api(`/repos/${REPO}/git/ref/tags/${TAG}`)
+  if (!tagRef.ok) problems.push(`tag ${TAG} 不存在`)
+  else lines.push(`GitHub tag       ${TAG}`)
+
+  const rel = await api(`/repos/${REPO}/releases/tags/${TAG}`)
+  if (!rel.ok) problems.push(`Release ${TAG} 不存在`)
+  else {
+    const assets = (rel.j.assets || []).map((a) => a.name)
+    if (!assets.includes(TGZ)) problems.push(`Release 缺少资产 ${TGZ}（现有：${assets.join(', ') || '无'}）`)
+    else lines.push(`GitHub Release   ${TAG} + ${TGZ}`)
+    if (rel.j.html_url) lines.push(`Release 链接     ${rel.j.html_url}`)
+  }
+
+  const meta = await registryVersion(VERSION)
+  if (!meta) problems.push(`npm 上查不到 ${VERSION}`)
+  else {
+    const regSha = String(meta?.dist?.shasum || '')
+    let localSha = ''
+    try { localSha = createHash('sha1').update(readFileSync(TGZ)).digest('hex') } catch { localSha = '' }
+    if (regSha) lines.push(`npm              ${VERSION}（shasum ${regSha.slice(0, 12)}…）`)
+    else lines.push(`npm              ${VERSION}`)
+    if (regSha && localSha && regSha !== localSha) {
+      // 不直接判失败：npm 会重打包，shasum 可能不同；与第 6 步一致，只有「文件清单也不同」才算问题
+      const same = compareRegistryTarball()
+      if (same !== true) problems.push(`npm 上的 tarball 与本地不一致（${same || '无法核对'}）`)
+    }
+    const tagsRes = await fetch('https://registry.npmjs.org/-/package/dsh-qqbot-muu/dist-tags?ts=' + Date.now())
+    const tags = tagsRes.ok ? await tagsRes.json().catch(() => ({})) : {}
+    if (String(tags.latest || '') !== VERSION) problems.push(`npm latest 指向 ${tags.latest || '(未知)'}，不是 ${VERSION}`)
+    else lines.push(`npm latest       ${VERSION}`)
+  }
+
+  const pr = await api(`/repos/${UPSTREAM}/pulls/${MARKET_PR}`)
+  if (!pr.ok) problems.push(`市场 PR #${MARKET_PR} 查不到（HTTP ${pr.status}）`)
+  else {
+    const t = String(pr.j.title || '')
+    if (pr.j.state !== 'open') problems.push(`市场 PR #${MARKET_PR} 状态是 ${pr.j.state}（应为 open）`)
+    else if (!t.includes(VERSION)) problems.push(`市场 PR #${MARKET_PR} 标题还是「${t}」，没带上 ${VERSION}`)
+    else lines.push(`市场 PR          #${MARKET_PR} open · ${t}`)
+  }
+
+  console.log('')
+  for (const l of lines) console.log('  ' + l)
+  if (problems.length) {
+    console.log('')
+    for (const p of problems) console.log(`  ${c.bad} ${p}`)
+    console.log(`\n${TAG} 已执行，但验收未全过：上面每一条都要么补做、要么人工确认。`)
+    process.exitCode = 3
+  } else {
+    console.log(`\n✅ ${TAG} 验收全过：GitHub main / tag / Release / npm / 市场 PR 全部就位。`)
+  }
+}
+
 if (NPM_PENDING) {
   console.log(`\n${TAG} 已推 GitHub / Release 已出 / 市场条目已同步。`)
   console.log(`⚠️  npm 还差一步：${NPM_PENDING}`)
   process.exitCode = 2
-} else {
-  console.log(`\n✅ ${TAG} 全流程完成：本地 CI 全绿 → 已推送 → Release 已出 → npm 已就绪 → 市场条目已同步`)
+} else if (!process.exitCode) {
+  console.log(`\n${TAG} 全流程完成：本地 CI 全绿 → 已推送 → Release 已出 → npm 已就绪 → 市场条目已同步`)
 }
 console.log('下一步：到 GitHub Actions 确认这次 push 的 ci 也是绿的（本地跑的是同一套步骤）。')
