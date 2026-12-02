@@ -369,9 +369,14 @@ else {
     }
   }
 
-  // 202/staged 路径不会自动挪 latest：显式把 latest 指到本版本，否则用户 npm i 还拿旧版
-  const tag = spawnSync('npm', ['dist-tag', 'add', `dsh-qqbot-muu@${VERSION}`, 'latest', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN })
-  if (tag.status === 0) ok(`latest → ${VERSION}`)
+  // 202/staged 路径不会自动挪 latest：显式把 latest 指到本版本，否则用户 npm i 还拿旧版。
+  // 2026-12-02：只在确认已上线后动 dist-tag —— 版本还没进注册表时这条会失败，
+  //   但旧代码无论成败都打「latest → x.y.z」，把"没发布"汇报成"已发布"（0.1.20 就这么被误报）。
+  if (isLive) {
+    const tag = spawnSync('npm', ['dist-tag', 'add', `dsh-qqbot-muu@${VERSION}`, 'latest', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN })
+    if (tag.status === 0) ok(`latest → ${VERSION}`)
+    else warn('dist-tag 未更新（latest 可能还指着旧版）')
+  }
 }
 
 // 比对「本地 TGZ」与「npm 上该版本真实 tarball」的文件清单（名称 + 字节数）。
