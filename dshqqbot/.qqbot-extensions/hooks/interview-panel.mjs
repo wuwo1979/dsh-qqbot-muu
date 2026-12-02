@@ -459,8 +459,48 @@ function mount(ctx) {
   registered = true;
 
   const pagePath = PAGE_PATH;
+  // 模块闸（2026-11-28）：面试官模式在 config/modules.json 里声明为「默认关」，
+  //   开关状态落在 {dataRoot}/.qqbot/modules.state.json（设置页 ⑬ 写的就是它）。
+  //   这里每次请求现读一次（几十字节，代价可忽略），关着就直接回 disabled，
+  //   不给"UI 藏了但 URL 还能进"的漏网机会。
+  const moduleStateCands = () => [
+    join(DATA_ROOT, '.qqbot', 'modules.state.json'),
+    join(FILE_ROOT, '.qqbot', 'modules.state.json'),
+    join(dirname(DATA_ROOT), '.qqbot', 'modules.state.json'),
+  ];
+  function interviewEnabled() {
+    for (const p of moduleStateCands()) {
+      try {
+        if (!existsSync(p)) continue;
+        const j = JSON.parse(readFileSync(p, 'utf8'));
+        return !!(j && j.interview === true);
+      } catch { /* 换下一个候选 */ }
+    }
+    return false;   // 没有任何状态文件 = 按注册表默认（关）
+  }
   const reg = (path, handler) => {
-    try { ws.register({ kind: 'exact', path, handler }); }
+    try {
+      ws.register({
+        kind: 'exact', path,
+        handler: (req, res) => {
+          if (!interviewEnabled()) {
+            if (String(path) === BASE) {
+              res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+              res.end('<!doctype html><meta charset="utf-8"><title>面试官模式已关闭</title>'
+                + '<body style="font:14px/1.7 -apple-system,\'Segoe UI\',sans-serif;padding:40px;color:#333">'
+                + '<h2 style="margin:0 0 8px">🎓 面试官模式已关闭</h2>'
+                + '<p>到设置页 → <b>⑬ 模块中心 → 工具 → 面试官模式</b> 打开即可；打开后刷新本页。</p>'
+                + '<p style="color:#888;font-size:12px">本页不会读取任何面试记录；关闭状态下录音/转写/评分接口一律拒绝。</p></body>');
+              return;
+            }
+            res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, disabled: true, message: '面试官模式已关闭（设置页 ⑬ 模块中心可开）' }));
+            return;
+          }
+          return handler(req, res);
+        },
+      });
+    }
     catch (e) { logWarn('[interview] 注册路由失败', path, String((e && e.message) || e)); }
   };
 

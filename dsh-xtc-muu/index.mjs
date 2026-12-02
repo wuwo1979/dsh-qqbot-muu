@@ -14,7 +14,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
@@ -141,6 +141,10 @@ export const Config = Schema.object({
   notifIntervalMs: Schema.number().default(5000),
   adbPath: Schema.string().default('F:/tools/pt/platform-tools/adb.exe'),
   deviceSerial: Schema.string().default('HA1TPTBF'),
+  /** USB 不在线时自动走无线 adb（Tailscale 地址）；5555 保留给 adbd */
+  wirelessAdb: Schema.string().default('100.77.140.41:5555'),
+  /** fsd2 端口：必须避开 5555，否则会和无线 adb 的 adbd 抢端口 */
+  fridaRemote: Schema.string().default('127.0.0.1:5556'),
 })
 
 export class XtcChannel {
@@ -357,6 +361,8 @@ export class XtcChannel {
       if (this._polling) return
       this._polling = true
       try {
+        // 端口自愈后侧车会顺延端口；每轮跟上，避免一直打旧端口把自己判成离线
+        this._syncBridgePort()
         const r = await this.http('/xtc/inbound/pull', { timeoutMs: 8000 })
         this.status.lastPollAt = Date.now()
         this.status.lastError = null
@@ -456,7 +462,7 @@ export class XtcChannel {
     this._notifBusy = true
     try {
       const adb = this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe'
-      const serial = this.cfg.deviceSerial || 'HA1TPTBF'
+      const serial = this._serial()
       if (!existsSync(adb)) return
       const dump = await this._exec(adb, ['-s', serial, 'shell', 'dumpsys', 'notification', '--noredact'], 20000)
       const list = parseXtcNotifications(dump)
@@ -530,7 +536,7 @@ export class XtcChannel {
    *  有些图只在聊天页渲染时存在、不落盘；这时会明确返回 not_found，而不是让回复卡住。 */
   async grabLatestPicture(maxAgeMin = 30) {
     const adb = this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe'
-    const serial = this.cfg.deviceSerial || 'HA1TPTBF'
+    const serial = this._serial()
     const dirs = [
       '/sdcard/Android/data/com.xtc.watch/cache/big_image/com.xtc.watch',
       '/data/data/com.xtc.watch/cache/libCachedImageData',
@@ -560,32 +566,53 @@ export class XtcChannel {
     return { ok: true, path: file, remote, bytes: buf.length }
   }
 
+  /** adb 单点管家（懒加载）：通道侧禁止自己 kill-server */
+  async _adbBroker() {
+    if (this._adbBrokerMod !== undefined) return this._adbBrokerMod
+    try {
+      this._adbBrokerMod = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'adb-broker-client.mjs')).href)
+    } catch (e) {
+      this.pushLog(`adb 管家加载失败（走兜底）：${e?.message ?? e}`)
+      this._adbBrokerMod = null
+    }
+    return this._adbBrokerMod
+  }
+
   /** 起「改名 + 自定义端口」的 frida-server 并建 adb 转发。
    *  com.xtc.watch 会检测默认 /data/local/tmp/frida-server 与 27042 端口；
-   *  实测改成 fsd2 + -l 0.0.0.0:5555 后 App 不再被反调试杀掉。 */
+   *  实测改成 fsd2 + 自定义端口（5556）后 App 不再被反调试杀掉。
+   *  5555 必须留给无线 adb 的 adbd，否则 adb connect 会连到 frida 上报 offline。 */
   async _ensureFrida() {
     const adb = this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe'
-    const serial = this.cfg.deviceSerial || 'HA1TPTBF'
-    const remote = this.cfg.fridaRemote || '127.0.0.1:5555'
-    const port = String(remote).split(':').pop() || '5555'
+    let serial = this.cfg.deviceSerial || 'HA1TPTBF'
+    const remote = this.cfg.fridaRemote || '127.0.0.1:5556'
+    const port = String(remote).split(':').pop() || '5556'
     try {
-      // [2026-11-16] 平板/手表重启后 adb 守护进程常「活着但设备列表为空」，
-      // forward 建不起来 → frida 连 127.0.0.1:5555 永远失败，面板一直离线。
-      // 先确认设备在不在，不在就重建 adb 守护（实测这一步能救回来）。
-      const devs = String(await this._exec(adb, ['devices'], 8000))
-      const online = devs.split(/\r?\n/).some((ln) => {
-        const s = ln.trim()
-        if (!s || /^List of devices/.test(s)) return false
-        const parts = s.split(/\s+/)
-        return parts[0] === serial && parts[1] === 'device'
-      })
-      if (!online) {
-        this.pushLog('adb 看不到设备，重建 adb 守护后再连')
-        await this._exec(adb, ['kill-server'], 8000)
-        await new Promise((r) => setTimeout(r, 1200))
+      // [2026-11-23 P0-1] 不再自己 kill-server：两个通道共用一个 adb server，
+      // 一边重建会把另一边的 forward/reverse 全掀掉（微信 3001/4711 ↔ 小天才互踩）。
+      // 统一交给 scripts/adb-broker.mjs：串行、先 reconnect、必要时只重建一次并恢复所有通道端口。
+      const broker = await this._adbBroker()
+      let deviceOk = false
+      if (broker) {
+        const r = await broker.ensureAdbRoutes({
+          id: 'xtc',
+          serial,
+          wireless: this.cfg.wirelessAdb || '',
+          forward: [[port, port]],
+        })
+        deviceOk = r.ok === true
+        if (r.serial && r.serial !== serial) {
+          this.pushLog(`adb 从 USB(${serial}) 切到无线(${r.serial})`)
+          serial = r.serial
+        }
+        if (!deviceOk) this.pushLog(`adb 管家恢复设备失败：${r.error || 'offline'}（继续尝试设备命令）`)
+      } else {
+        this.pushLog('adb 管家不可用，走只 reconnect 的兜底（不杀守护）')
         await this._exec(adb, ['start-server'], 8000)
-        await new Promise((r) => setTimeout(r, 3000))
+        await this._exec(adb, ['reconnect', 'offline'], 8000)
+        await new Promise((r) => setTimeout(r, 1500))
       }
+      this._activeSerial = serial
       // 默认名/默认端口会被 App 反调试检测（一挂就自杀、反复重启、每轮弹 adb 窗口）；
       // 一旦发现残留的默认 frida-server 就清掉，只留改名+改端口的 fsd2。
       const bad = String(await this._exec(adb, ['-s', serial, 'shell', "su -c 'pidof frida-server'"], 8000)).trim()
@@ -593,19 +620,52 @@ export class XtcChannel {
         await this._exec(adb, ['-s', serial, 'shell', `su -c 'kill -9 ${bad.split(/\s+/).join(' ')}'`], 8000)
         this.pushLog(`清掉默认 frida-server（${bad}），避免小天才被反调试反复重启`)
       }
-      const pid = String(await this._exec(adb, ['-s', serial, 'shell', "su -c 'pidof fsd2'"], 8000)).trim()
+      let pid = String(await this._exec(adb, ['-s', serial, 'shell', "su -c 'pidof fsd2'"], 8000)).trim()
+      if (pid) {
+        // 旧版本把 fsd2 起在 5555，会和无线 adb 抢端口；端口不符就重启到新端口
+        const cmd = String(await this._exec(adb, ['-s', serial, 'shell', `su -c 'cat /proc/${pid.split(/\s+/)[0]}/cmdline'`], 8000)).replace(/\0/g, ' ')
+        if (!cmd.includes(`:${port}`)) {
+          await this._exec(adb, ['-s', serial, 'shell', `su -c 'kill -9 ${pid.split(/\s+/).join(' ')}'`], 8000)
+          this.pushLog(`fsd2 端口不是 ${port}，已停掉旧实例`)
+          pid = ''
+        }
+      }
       if (!pid) {
         await this._exec(adb, ['-s', serial, 'shell', `su -c 'nohup /data/local/tmp/fsd2 -l 0.0.0.0:${port} >/dev/null 2>&1 &'`], 12000)
         await new Promise((r) => setTimeout(r, 1500))
       }
-      await this._exec(adb, ['-s', serial, 'forward', `tcp:${port}`, `tcp:${port}`], 8000)
+      if (!deviceOk) await this._exec(adb, ['-s', serial, 'forward', `tcp:${port}`, `tcp:${port}`], 8000)
     } catch (e) { this.pushLog(`frida 远端准备失败：${e?.message ?? e}`) }
   }
 
+  /** 当前实际可用的 adb serial（USB 或无线），供通知轮询/抓图使用 */
+  _serial() {
+    return this._activeSerial || this.cfg.deviceSerial || 'HA1TPTBF'
+  }
+
+  _sidecarAlive(lockFile) {
+    try {
+      const j = JSON.parse(readFileSync(lockFile, 'utf8'))
+      if (!j?.pid) return 0
+      // 只拦住「刚刚重复拉起」的窗口；老进程卡死时仍然允许重启
+      if (Date.now() - Number(j.at || 0) > 180_000) return 0
+      process.kill(Number(j.pid), 0)
+      return Number(j.pid)
+    } catch { return 0 }
+  }
+
   async _healTick(force = false) {
+    // 端口可能因 Windows 保留端口自愈顺延；每轮先跟上实际端口，避免一直打旧端口
+    this._syncBridgePort()
+    const dir = this.cfg.bridgeDir || 'F:/qqbot/xtc-bridge'
+    const lockFile = join(dir, '.sidecar.lock')
     try {
       const r = await this.http('/health', { timeoutMs: 4000 })
-      if (r.ok) { this._healFails = 0; return }
+      if (r.ok) {
+        this._healFails = 0
+        try { unlinkSync(lockFile) } catch { /* 没有就算了 */ }
+        return
+      }
     } catch { /* 不可达，走下面计数 */ }
     this._healFails += 1
     // 设备重启/断连后要尽快自己爬起来：90 秒一次退避重试（以前 5 分钟，面板会长时间显示连不上）
@@ -613,9 +673,10 @@ export class XtcChannel {
     if (!force && this._healFails < 2) return
     this._lastHealAt = Date.now()
     this._healFails = 0
+    const held = this._sidecarAlive(lockFile)
+    if (held) { this.pushLog(`已有 sidecar 在跑（pid=${held}），本次不重复拉起`); return }
     try {
       const { spawn } = await import('node:child_process')
-      const dir = this.cfg.bridgeDir || 'F:/qqbot/xtc-bridge'
       const out = openSync(join(dir, 'bridge.log'), 'a')
       // 2026-11-14: 端口可能因 Windows 保留端口而自愈顺延（4711/4740/…），
       // 所以不再按固定端口判断——只有旧 node 桥(4331/4332)才走 server.mjs。
@@ -625,7 +686,7 @@ export class XtcChannel {
       if (isSidecar) await this._ensureFrida()
       const args = isSidecar ? ['-u', 'xtc-frida-bridge.py', '--port', String(port)] : ['server.mjs']
       const env = isSidecar
-        ? { ...process.env, XTC_ADB: this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe', XTC_SERIAL: this.cfg.deviceSerial || 'HA1TPTBF', XTC_REMOTE: this.cfg.fridaRemote || '127.0.0.1:5555', PYTHONPATH: this.cfg.pythonPath || 'F:/qqbot/tmp/pylibs' }
+        ? { ...process.env, XTC_ADB: this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe', XTC_SERIAL: this._serial(), XTC_REMOTE: this.cfg.fridaRemote || '127.0.0.1:5556', PYTHONPATH: this.cfg.pythonPath || 'F:/qqbot/tmp/pylibs' }
         : process.env
       const bin = isSidecar ? this._pythonBin() : process.execPath
       const child = spawn(bin, args, {
@@ -634,6 +695,7 @@ export class XtcChannel {
       // spawn 找不到可执行文件是异步 error 事件，不接会变成进程级未捕获异常
       child.on('error', (e) => this.pushLog(`拉起失败（${bin}）：${e?.message ?? e}`))
       child.unref()
+      try { writeFileSync(lockFile, JSON.stringify({ pid: child.pid, at: Date.now(), port })) } catch { /* 锁写不了不影响拉起 */ }
       this.pushLog(isSidecar
         ? `协议层 sidecar 不可达，已拉起 frida-bridge（pid=${child.pid}，bin=${bin}）`
         : `桥接不可达，已拉起 xtc-bridge（pid=${child.pid}）`)

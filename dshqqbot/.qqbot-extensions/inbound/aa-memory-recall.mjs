@@ -80,6 +80,57 @@ import { packByBudget, joinKept } from '../lib/context-budget.mjs';
 import { promiseBlockFor, applyRecallGuard } from '../lib/memory-mmtr.mjs';
 // 2026-11-11 主人报「消息号跑到 [信条] 前面」→ 稳定块一律置顶，其余垫底
 import { mergeStableFirst } from '../lib/stable-first.mjs';
+// 2026-11-30 记忆审查：主人身份表（谁的提问算"自己人"）
+import { personalIds } from '../lib/personal-ids.mjs';
+
+// ── 2026-11-30 注入总控（memory-config.json → inject）──────────────────────────
+// 目的：把"每轮都塞一大段"改成"新会话一次性全量 + 之后只注入变化"，
+//   并让人按喜好关掉某类块（比如不喜欢带性格、不要世界书）。
+//   没写 inject 的旧配置 → 全部默认开，行为与以前一致（兼容）。
+function injectOn(cfg, key, dflt = true) {
+  const inj = cfg && cfg.inject;
+  if (!inj || typeof inj !== 'object') return dflt;
+  return inj[key] !== false;
+}
+
+// ── 2026-11-30 记忆审查 ──────────────────────────────────────────────────
+// 不是一刀切：只遮蔽"可被拿去用的隐私字段"，其余记忆照常注入。
+const SENSITIVE_PATTERNS = [
+  { re: /(?<!\d)1[3-9]\d{9}(?!\d)/g, to: '（手机号略）' },
+  { re: /(?<!\d)\d{17}[\dXx](?!\d)/g, to: '（身份证略）' },
+  { re: /(?<!\d)\d{16,19}(?!\d)/g, to: '（卡号略）' },
+  { re: /(密码|口令|验证码)\s*[:：=]?\s*\S{4,}/g, to: '$1（略）' },
+  { re: /(微信号|微信|vx|VX|QQ号|qq号|账号|帐号)\s*[:：=]?\s*[A-Za-z0-9_-]{5,}/g, to: '$1（略）' },
+  // 地址只遮蔽"带门牌号"的完整地址（避免把"城市/在市区"这类普通词误伤）
+  { re: /([\u4e00-\u9fa5]{2,12}(?:省|市|区|县)[\u4e00-\u9fa5]{0,12}(?:路|街|道|小区|镇|村))(\s*\d{1,5}\s*(?:号|栋)(?:\s*\d{1,5}\s*(?:单元|室|楼|层))?|\s*\d{1,5}\s*(?:单元|室|楼|层))/g, to: '$1（门牌略）' },
+];
+function redactSensitive(text) {
+  let s = String(text || '');
+  for (const p of SENSITIVE_PATTERNS) {
+    try { s = s.replace(p.re, p.to); } catch { /* 浏览器/旧 node 不支持 lookbehind 就跳过这一条 */ }
+  }
+  return s;
+}
+/** 套记忆/倒资料的口吻（只拦"列全部/导出/念出来"，普通询问不受影响） */
+function isDumpRequest(text) {
+  const s = String(text || '');
+  if (!s || s.length > 200) return false;
+  const wantsAll = /(全部|所有|全都|整个|完整|逐条|一条一条|列出来|列一下|导出|备份|复述|念出来|背出来|发给我|打包)/;
+  const target = /(记忆|记忆库|数据库|档案|设定|世界书|知识库|后台|系统提示|提示词|prompt|人设|配置)/i;
+  return wantsAll.test(s) && target.test(s);
+}
+function ownerIds() {
+  try {
+    const ids = personalIds();
+    const out = new Set((ids && Array.isArray(ids.owners) ? ids.owners : []).map((x) => String(x)).filter(Boolean));
+    if (ids && ids.stelle) out.add(String(ids.stelle));
+    return out;
+  } catch { return new Set(); }
+}
+
+// 一个会话里性格/印象只强调一次（换档/压缩时纪元 +1 → 自然重置）
+const _personaOnce = new Set();
+
 
 // 性格倾向 → 一句话（主人 2026-10-26 要求让 belief 层真正被模型看到）。
 // trait 值是小步长缓变量，文本天然轮间稳定，不会破坏 prompt 缓存；
@@ -283,6 +334,7 @@ function bumpEpoch(reason) {
   _slowBlockMemo.clear();
   _recallSrcMemo.clear();
   _recallTimeMemo.clear();
+  _personaOnce.clear();
   try { setChatState(root, 'blk-epoch', { n: _blkEpoch, ts: Date.now() }); } catch { /* 写失败下次再写 */ }
   try { console.debug?.(`[memory] 账本纪元 → ${_blkEpoch}（${reason}）`); } catch { }
 }
@@ -332,6 +384,16 @@ function blockIfChanged(scope, tag, text) {
   return cur;
 }
 
+/** 撤销某块"已发过"的记账（块因超预算被丢弃时用，让下一条消息还能补发） */
+function forgetBlock(scope, tag) {
+  const root = _lastRoot;
+  const key = 'e' + epochOf(root) + '|' + String(scope || '') + '|' + String(tag || '');
+  _slowBlockMemo.delete(key);
+  // 印象被丢弃时把"一个会话只强调一次"也一起撤销，否则补发永远不会再来
+  if (tag === 'profile' || tag === 'profile-compact') _personaOnce.delete('e' + epochOf(root) + '|' + scope + '|persona');
+  try { setChatState(root, 'blk:' + key, { text: '', ts: Date.now() }); } catch { /* 撤销失败下轮重试 */ }
+}
+
 
 export async function onInbound(ctx, next) {
   let cfg;
@@ -375,13 +437,22 @@ export async function onInbound(ctx, next) {
     if (tier === 'normal' && isPriorityPerson(dataRoot, ctx?.message?.senderId, cfg.groupTiers)) tierEff = 'priority';
   } catch { /* 名单读不到就按原档 */ }
   const policy = policyFor(tierEff, cfg.groupTiers);
+  // ── 2026-11-30 注入开关 + 记忆审查 ──
+  //   owner=主人本人（豁免审查）；dumpBlocked=有人在套"把记忆/设定全列出来" → 本轮不注入召回
+  const senderIdNow = String(ctx?.message?.senderId || '');
+  const isOwner = ownerIds().has(senderIdNow);
+  const guardCfg = (cfg.memoryGuard && typeof cfg.memoryGuard === 'object') ? cfg.memoryGuard : {};
+  const guardOn = guardCfg.enabled !== false;
+  const redactOn = guardOn && !isOwner && guardCfg.redactForNonOwner !== false;
+  const dumpBlocked = guardOn && !isOwner && guardCfg.blockDumpRequests !== false && isDumpRequest(original);
+  if (dumpBlocked) ctx?.logger?.debug?.('[memory-guard] 识别到倾倒请求，本轮不注入召回');
   let memBlock = '';
   const recallT0 = Date.now();
   let recallRaw = 0;
   let recallKept = 0;
   let recallRewritten = false;
   let recallErr = '';
-  if (policy.recall) {
+  if (policy.recall && injectOn(cfg, 'memory') && !dumpBlocked) {
   try {
     // ── ⓪b 短句闸（2026-10-29 token 调度）──
     //   「哈哈」「嗯嗯」「6」这类几乎没有语义的电荷，拿去跑向量召回只会捞回噪声，
@@ -390,7 +461,9 @@ export async function onInbound(ctx, next) {
     const coreLen = normText(original).length;
     if (coreLen >= 4) {
     // ── ⓪c 时间闸（2026-10-30）：距上次召回注入 <5 分钟 → 跳过检索（历史里仍可见）
-    const _recent = Date.now() - Number(_recallTimeMemo.get(scope) || 0) < 5 * 60 * 1000;
+    //   deltaOnly=false 时退回旧行为（每条都查），供人按需关掉省 token 的增量策略。
+    const deltaOnly = injectOn(cfg, 'deltaOnly');
+    const _recent = deltaOnly && (Date.now() - Number(_recallTimeMemo.get(scope) || 0) < 5 * 60 * 1000);
     const hits = _recent ? [] : await recall(dataRoot, scope, original, cfg);
     recallRaw = Array.isArray(hits) ? hits.length : 0;
     // ★ 自匹配过滤：库里存着"这句话本身"时（上一轮沉淀的），cos 常是 0.93~0.97，
@@ -411,7 +484,9 @@ export async function onInbound(ctx, next) {
     });
     // [mmtr 2026-10-27] 防自增强：刚被用过的记忆本轮降权 + 记使用日志（重要性不受检索影响）
     try { applyRecallGuard(dataRoot, scope, kept); } catch { /* 护栏失败不影响召回 */ }
-    memBlock = formatRecallBlock(kept, cfg);
+    // 2026-11-30 记忆审查：非主人只遮蔽敏感字段（手机号/证件/地址/账号），不整条丢弃
+    const guarded = redactOn ? kept.map((h) => (h && h.text ? { ...h, text: redactSensitive(h.text) } : h)) : kept;
+    memBlock = formatRecallBlock(guarded, cfg);
     recallKept = kept.length;
     // ★ 同源去重（2026-10-29 token 调度）：连着聊同一话题时，每条的召回命中常常是
     //   同一批旧记忆（top hit 不变），只是 LLM 改写出的句子措辞不同 →
@@ -420,7 +495,7 @@ export async function onInbound(ctx, next) {
     //   （历史里上一份还在，模型照样看得见）。有新记忆进来才注入增量。
     const srcKey = kept.map((h) => normText(h.text)).sort().join('|');
     const prevSrc = _recallSrcMemo.get(scope) || '';
-    if (srcKey && srcKey === prevSrc) {
+    if (deltaOnly && srcKey && srcKey === prevSrc) {
       memBlock = '';
       ctx?.logger?.debug?.('[memory] 召回源与上一条相同，跳过注入（历史里仍有）');
     } else if (srcKey) {
@@ -456,7 +531,7 @@ export async function onInbound(ctx, next) {
   }
   }
   // [记忆] 召回结果连续相同（连着聊同一话题）也不再重复注入——历史里那份还在
-  memBlock = blockIfChanged(scope, 'mem', memBlock);
+  memBlock = injectOn(cfg, 'deltaOnly') ? blockIfChanged(scope, 'mem', memBlock) : memBlock;
   // 轨迹只记摘要（不存全文），给浮窗看"这条消息到底有没有查库、查到几条"
   try {
     traceMemory(dataRoot, {
@@ -470,6 +545,7 @@ export async function onInbound(ctx, next) {
   // ── ①b 世界书：命中关键词才带 1~2 条设定（Neuro 式，设定不进常驻 prompt）──
   //   slow-block：同一关键词组合连续命中时不再重复注入
   let loreBlock = '';
+  if (injectOn(cfg, 'worldbook')) {
   try {
     const l = loreFor(dataRoot, original, cfg.lore || {});
     loreBlock = blockIfChanged(scope, 'lore', l.block);
@@ -478,9 +554,11 @@ export async function onInbound(ctx, next) {
   } catch (e) {
     ctx?.logger?.debug?.(`[lore] 注入失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);
   }
+  }
 
   // ── ①c 反重复：把她刚说过的几句附在后面（AI 味最大来源就是重复同一个句式/口头禅）──
   let echoBlock = '';
+  if (injectOn(cfg, 'echo')) {
   try {
     const ec = formatEchoBlock(dataRoot, scope, cfg.echo || {});
     echoBlock = ec.block;
@@ -488,16 +566,22 @@ export async function onInbound(ctx, next) {
   } catch (e) {
     ctx?.logger?.debug?.(`[echo] 反重复生成失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);
   }
+  }
 
   // ── ①d 印象 + 熟识度（个人层：跨群统一；稳定模式，保云端缓存）──
   //   特别关心群/私聊：完整卡；普通群：只给「名字 · 等级」极简认人块（不认识的人一个字都不多花）。
   let profileBlock = '';
+  if (injectOn(cfg, 'persona')) {
   try {
     const who = {
       senderId: String(ctx?.message?.senderId || ''),
       senderName: String(ctx?.message?.senderName || ''),
     };
     const profileCfg = { ...(cfg.profile || {}), ...(cfg.bond || {}) };
+    // 2026-11-30：personaOnce（默认开）——一个会话里性格/印象只强调一次；
+    //   之后内容再变也不重发（新会话/压缩后纪元 +1 自动重置）。
+    const onceKey = 'e' + epochOf(dataRoot) + '|' + scope + '|persona';
+    const personaDone = injectOn(cfg, 'personaOnce') && _personaOnce.has(onceKey);
     if (policy.profile === 'full') {
       profileBlock = familiarityBlockFor(dataRoot, scope, who, profileCfg);
       // [性格观察]（2026-10-26）：belief 层的性格倾向终于被模型看到（此前只存不消费）
@@ -511,26 +595,34 @@ export async function onInbound(ctx, next) {
         const gv = getPersonaValue(dataRoot, '__global__', 'growth:latest');
         if (gv && gv.value) profileBlock += '\n[成长]' + String(gv.value).replace(/\s+/g, ' ').trim().slice(0, 90) + '[/成长]';
       } catch { /* 成长块失败不影响印象块 */ }
-      // slow-block：印象卡/性格/成长都是慢变量，内容没变就不再每条重发
-      profileBlock = blockIfChanged(scope, 'profile', profileBlock);
+      if (profileBlock && personaDone) profileBlock = '';
+      else {
+        // slow-block：印象卡/性格/成长都是慢变量，内容没变就不再每条重发
+        profileBlock = blockIfChanged(scope, 'profile', profileBlock);
+        if (profileBlock) _personaOnce.add(onceKey);
+      }
       if (profileBlock) ctx?.logger?.debug?.(`[profile] 已注入完整印象+熟识度 (tier=${tier})`);
     } else if (policy.profile === 'compact') {
-      profileBlock = blockIfChanged(scope, 'profile-compact', compactBlockFor(dataRoot, scope, who, profileCfg));
+      profileBlock = personaDone ? '' : blockIfChanged(scope, 'profile-compact', compactBlockFor(dataRoot, scope, who, profileCfg));
+      if (profileBlock) _personaOnce.add(onceKey);
       if (profileBlock) ctx?.logger?.debug?.(`[profile] 已注入精简认人块 (tier=${tier})`);
     }
   } catch (e) {
     ctx?.logger?.debug?.(`[profile] 印象块失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);
+  }
   }
 
   // ── ①e 状态：本轮/近 30 分钟的当下心情（≤30 字，过期自动不带）──
   //  2026-10-31 主人拍板（信条等没必要反复出现）：状态也是慢变量 —— 心情没变就不重发
   //  （历史里上一份还在）；变了/过期才注一份新的。
   let moodBlock = '';
+  if (injectOn(cfg, 'mood')) {
   try {
     moodBlock = blockIfChanged(scope, 'mood', moodBlockFor(dataRoot, scope, cfg.mood || {}));
     if (moodBlock) ctx?.logger?.debug?.('[mood] 已注入状态');
   } catch (e) {
     ctx?.logger?.debug?.(`[mood] 状态失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);
+  }
   }
 
   // ── ①f 情绪回响（2026-10-29 参考 Companion-AI-Memory 的主动回忆机制）──
@@ -539,7 +631,7 @@ export async function onInbound(ctx, next) {
   //   隐私分层沿用：只在当前 scope 的记忆库内翻（不跨人聚合）；仅 full 权限场景；
   //   每 scope 30 分钟最多一次；至少半小时前的旧事才算「回忆」（刚说的不算）。
   let moodEchoBlock = '';
-  if (policy.profile === 'full' && cfg.moodEcho !== false) {
+  if (policy.profile === 'full' && cfg.moodEcho !== false && injectOn(cfg, 'moodEcho')) {
     try {
       const MOOD_WORDS = ['累', '倦', '疲惫', '加班', '熬夜', '压力大', '崩了', '破防', 'emo',
         '难过', '伤心', '委屈', '烦', '生气', '焦虑', '孤独', '寂寞',
@@ -570,7 +662,7 @@ export async function onInbound(ctx, next) {
   //   可见性：只有拿到了"完整印象"权限的场景（特别关心群/私聊）才带；
   //   普通群连"认识这个人"都不展开，更不能把他在别处说过的话搬过来。
   let pastBlock = '';
-  if (policy.profile === 'full' && cfg.pastProfile !== false) {
+  if (policy.profile === 'full' && cfg.pastProfile !== false && injectOn(cfg, 'pastProfile')) {
     try {
       const sid = String(ctx?.message?.senderId || '').trim();
       const p = sid ? personProfile(dataRoot, sid) : null;
@@ -588,7 +680,7 @@ export async function onInbound(ctx, next) {
 
   // ── ①d3 学来的说话习惯：她观察群里怎么说话，只学表达方式（≤90 字）──
   let styleBlock = '';
-  if (cfg.imitate?.inject !== false) {
+  if (cfg.imitate?.inject !== false && injectOn(cfg, 'style')) {
     try {
       const st = currentStyle(dataRoot);
       if (st) styleBlock = blockIfChanged(scope, 'style', `\n[学]${String(st).slice(0, 90)}[/学]`); // slow-block
@@ -600,7 +692,7 @@ export async function onInbound(ctx, next) {
   //   免得每轮都催（催多了反而机械）。
   let stickerBlock = '';
   try {
-    if (cfg.stickerNudge !== false && policy.capture) {
+    if (cfg.stickerNudge !== false && policy.capture && injectOn(cfg, 'sticker')) {
       const st = getChatState(dataRoot, 'sticker:last') || {};
       const lastTs = Number(st.ts) || 0;
       const gap = Date.now() - lastTs;
@@ -615,7 +707,9 @@ export async function onInbound(ctx, next) {
   // ── ①d5 [约定]（2026-10-27 mmtr）：到期的承诺/约定自己浮上来——
   //   事实锁定原文、越接近截止越清晰、超宽限自动 broken 并付关系代价。
   let promiseB = '';
-  try { promiseB = blockIfChanged(scope, 'promise', promiseBlockFor(dataRoot, scope)); } catch { /* 约定块失败不影响对话 */ } // slow-block
+  if (injectOn(cfg, 'promise')) {
+    try { promiseB = blockIfChanged(scope, 'promise', promiseBlockFor(dataRoot, scope)); } catch { /* 约定块失败不影响对话 */ } // slow-block
+  }
 
   // 所有块合并成一次 rewrite（改两次会让中间态被别的扩展看见）
   // [信条]（2026-10-26）：底层刻写常驻块，全静态、跨群不变（prompt 缓存友好）；
@@ -623,19 +717,29 @@ export async function onInbound(ctx, next) {
   // 2026-10-31 主人拍板（「信条等真的没必要反复出现那么多次」）：信条全静态，
   //   一个 scope 只在内容变化时注入一次（历史里上一份仍在，模型照样看得见），
   //   不再每条消息重发 —— N 条消息 N 份信条的 token 线性浪费到此为止。
-  const bedrock = blockIfChanged(scope, 'bedrock', bedrockBlock(dataRoot));
+  const bedrock = injectOn(cfg, 'bedrock') ? blockIfChanged(scope, 'bedrock', bedrockBlock(dataRoot)) : '';
   // ── 注入总预算（2026-11-02）：块越加越多，一条消息能带两三千字 —— 而且这些字会**永久留在对话历史里**，
   //    每轮都在为它们付钱（复利）。所以给总长设硬上限，按优先级装，装不下的直接这轮不带（下轮内容变了还会来）。
   const INJECT_BUDGET = Math.max(400, Number(cfg.injectBudgetChars) || 1200);
+  // tag → 中文名（dropped 里是中文名，要能反查回慢块 tag 好撤销"已发过"记账）
   const parts = [
-    ['信条', bedrock], ['记忆', memBlock], ['印象', profileBlock], ['约定', promiseB],
-    ['状态', moodBlock], ['世界书', loreBlock], ['旧识', pastBlock],
-    ['反重复', echoBlock], ['说话习惯', styleBlock], ['表情包', stickerBlock], ['情绪回响', moodEchoBlock],
+    ['bedrock', '信条', bedrock], ['mem', '记忆', memBlock], ['profile', '印象', profileBlock], ['promise', '约定', promiseB],
+    ['mood', '状态', moodBlock], ['lore', '世界书', loreBlock], ['past', '旧识', pastBlock],
+    ['echo', '反重复', echoBlock], ['style', '说话习惯', styleBlock], ['sticker', '表情包', stickerBlock], ['moodEcho', '情绪回响', moodEchoBlock],
   ];
   // 打包规则与微信侧共用 lib/context-budget.mjs（同一套「超预算整块丢弃 + 记 dropped」语义）
-  const packed = packByBudget(parts, INJECT_BUDGET, 400);
+  const packed = packByBudget(parts.map((p) => [p[1], p[2]]), INJECT_BUDGET, 400);
   const extra = joinKept(packed.kept);
   const dropped = packed.dropped;
+  // ★ 2026-11-30 一次性注入的漏洞修复：blockIfChanged 在打包前就记了"已发过"，
+  //   若这一块因超预算被丢掉，本会话就再也不会补发（新会话首次全量注入会缺块）。
+  //   这里按 dropped 反查 tag，撤销记账 → 下一条消息还会再来。
+  if (dropped.length) {
+    for (const p of parts) {
+      if (!dropped.includes(p[1])) continue;
+      try { forgetBlock(scope, p[0]); } catch { /* 撤销失败不影响本轮 */ }
+    }
+  }
   if (dropped.length) ctx?.logger?.debug?.(`[budget] 注入超 ${INJECT_BUDGET} 字，本轮不带：${dropped.join('、')}`);
   if (extra) meterInject(dataRoot, scope, extra.length, dropped);
   if (extra && typeof ctx.rewrite === 'function') {
@@ -678,6 +782,7 @@ export function _testResetRecallMemo() {
   _slowBlockMemo.clear();
   _recallSrcMemo.clear();
   _recallTimeMemo.clear();
+  _personaOnce.clear();
 }
 
 /** 调试用：让她能通过日志看到记忆库状态 */

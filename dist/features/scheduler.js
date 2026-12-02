@@ -76,7 +76,11 @@ export function startScheduler(manager, config, logger) {
             const pad = (n) => String(n).padStart(2, '0');
             const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
             const rawPrompt = task.prompt?.trim() || '在吗~ 出来说说话吧';
-            const trigger = `[定时任务 ${ts}] ${rawPrompt}`;
+            // 2026-11-23：原样注入时，模型会把「[定时任务 23:30] 今天辛苦一天啦…」当成
+            //   *已经发过的提醒记录*，进而回一句「这条我已经回过了」然后静默（日常问候丢失）。
+            //   这里显式声明「这是现在要做的事」，别让它当成历史。
+            const trigger = `[定时任务 ${ts}] 到点了。下面这句是**现在**要你做的事/要说的话，`
+                + `不是历史消息、不是提醒记录，也不要当成已经发过的内容：${rawPrompt}`;
             const fakeMsg = {
                 kind: scope,
                 senderId: scope === 'c2c' ? target.targetId : 'master',
@@ -87,6 +91,9 @@ export function startScheduler(manager, config, logger) {
                 groupOpenid: scope === 'group' ? target.targetId : undefined,
                 msgType: 0,
                 attachments: undefined,
+                // 2026-11-23：定时唤醒必须真的进站 —— 否则群里会被价值闸门
+                //   （gate=block / worth=false）直接判「不值得回」，问候永远发不出去。
+                forceWake: true,
             };
             await handleInbound(fakeMsg, manager, config, logger, undefined);
             logger.info(`[scheduler] injected inbound → handleInbound: task=${task.id} key=${key}`);

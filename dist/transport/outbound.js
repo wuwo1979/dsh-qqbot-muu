@@ -7,6 +7,8 @@ import { getLastSender } from '../features/attitude.js';
 import { formatToolResult } from './tool-presenter.js';
 import { disableStreamingWithExt } from '../features/runtime-tuning.js';
 import { hasOutboundExtensions } from '../features/firstrun.js';
+// 2026-11-25 任务 C：出站「去鱼味」后处理（削八股腔/客服腔/AI 腔，保护代码块与媒体标记）
+import { softenOutbound } from '../features/style-layer.js';
 /**
  * `reply_gate` 的参数里是不是"判定静默"？
  *
@@ -431,6 +433,12 @@ class OutboundRouter {
         //   分句/卡片/转发/净化全会失效（而且流式失败回落时容易把同一段发两遍）。
         if (disableStreamingWithExt() && hasOutboundExtensions(dataRootOf(this.config)))
             return false;
+        // 2026-11-25 任务 C：开了「去鱼味」后处理就别流式 —— 流式是边生成边发，
+        //   后处理只能看到碎片，削腔会漏；而正文能完整过一遍 send() 才削得干净。
+        //   真想要流式的老用户可配 styleKeepStreaming: true 覆盖（代价是流式正文不削腔）。
+        if (this.config.styleLayerOn !== false && this.config.stylePostProcessOn !== false
+            && this.config.styleKeepStreaming !== true)
+            return false;
         return this.config.streaming
             && record.replyTarget.scope === 'c2c'
             && !!record.replyTarget.msgId;
@@ -569,14 +577,44 @@ class OutboundRouter {
         //   ① 本回合报"上下文超长/token 超限" → 立刻换新档（旧档保留），下一轮从干净上下文开始；
         //   ② 回合数超过阈值（默认 60，可用 QQBOT_SESSION_MAX_TURNS 调）→ 同样换新档，避免无限堆积。
         //   人设与记忆不在会话档里（每轮由 persona / recall 重新注入），换档不丢性格和长期记忆。
-        record.turns = (record.turns ?? 0) + 1;
+        // ── 2026-11-25 统一计数（任务 3）──────────────────────────────────────────
+        //   `record.turns`（内存计数）**停用**：重启归零、换档不带摘要，是两套账打架的根源。
+        //   现在轮数只认 `.qqbot/session-turns/<key>.json`（session-rotate 的 bumpTurns 是唯一写入点）。
+        //   向后兼容：老进程内存里若已有 record.turns 而文件还是 0，把它搬进文件一次（迁移），随后清零。
+        const _turnsRoot = (() => {
+            try {
+                return dataRootOf(this.config);
+            }
+            catch {
+                return undefined;
+            }
+        })();
+        let _turnsNow = 0;
+        try {
+            const _st0 = loadTurns(_turnsRoot, record.sessionKey);
+            if ((Number(record.turns) || 0) > 0 && (Number(_st0.turns) || 0) === 0) {
+                _st0.turns = Number(record.turns) || 0;
+                saveTurns(_turnsRoot, record.sessionKey, _st0);
+                this.logger.info?.(`im-qqbot: 轮数迁移(旧内存值→session-turns) key=${record.sessionKey} turns=${_st0.turns}`);
+            }
+            const _bumped = bumpTurns({ dataRoot: _turnsRoot, sessionKey: record.sessionKey, sid: sessionId });
+            _turnsNow = _bumped.turns;
+        }
+        catch (turnErr) {
+            this.logger.debug?.(`im-qqbot: 轮数记账失败(忽略): ${turnErr instanceof Error ? turnErr.message : String(turnErr)}`);
+        }
+        record.turns = 0; // 旧通道停用：只留迁移用途，永不再自增（读轮数请用 loadTurns）
         const _errText = failure === undefined ? '' : (String(failure.code ?? '') + ' ' + String(failure.message ?? '')).toLowerCase();
         const _overflow = _errText !== '' && /context|too long|maximum|token limit|413|超长|超出/.test(_errText);
         const _maxTurns = Number(process.env.QQBOT_SESSION_MAX_TURNS || 60) || 60;
-        const _turnLimit = this.config.sessionRotateByTurns !== false && record.turns >= _maxTurns;
+        // 2026-11-25 提交 B：新的「带摘要会话轮换」(sessionRotate) 开着时，按轮数的兜底让位
+        //   （换档由 getOrCreate 的 maybeRotate 做，带摘要 + 空闲判断，避免同一回合连换两次档；
+        //    overflow 兜底仍然保留）。关着时这里用**文件里的**轮数兜底。
+        const _turnLimit = this.config.sessionRotate !== true
+            && this.config.sessionRotateByTurns !== false && _turnsNow >= _maxTurns;
         if ((_overflow || _turnLimit) && typeof this.manager?.forceRotate === 'function') {
             const _why = _overflow ? 'context-overflow' : 'turn-limit';
-            this.logger.warn?.(`im-qqbot: 换新档 key=${record.sessionKey} turns=${record.turns} reason=${_why}`);
+            this.logger.warn?.(`im-qqbot: 换新档 key=${record.sessionKey} turns=${_turnsNow} reason=${_why}`);
             void Promise.resolve(this.manager.forceRotate(record.scope, record.peerId ?? record.targetId, _why)).catch((e) => this.logger.warn?.(`im-qqbot: 换档失败: ${e instanceof Error ? e.message : String(e)}`));
         }
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
@@ -599,7 +637,21 @@ class OutboundRouter {
                     mdTarget = { apiCall: ga.apiCall.bind(ga) };
             }
             catch { /* ignore */ }
-            const outText = await rewriteLocalMarkdownImages(text, mdTarget);
+            // 2026-11-25 任务 C：「去鱼味」出站后处理（只削腔调；没命中词表时原样返回）
+            let body = text;
+            if (this.config.styleLayerOn !== false && this.config.stylePostProcessOn !== false) {
+                try {
+                    body = softenOutbound(text, {
+                        dataRoot: dataRootOf(this.config),
+                        config: this.config,
+                        logger: this.logger,
+                    }).text;
+                }
+                catch (err) {
+                    this.logger.debug?.('im-qqbot: style 后处理失败(用原文): ' + (err instanceof Error ? err.message : String(err)));
+                }
+            }
+            const outText = await rewriteLocalMarkdownImages(body, mdTarget);
             // 2026-10-21: 改写后含 qqbot-media 图片引用 → 必须走 markdown 通道(msg_type=2)，普通文本不渲染图片
             if (outText.indexOf('qqbot-media://') >= 0) {
                 try {

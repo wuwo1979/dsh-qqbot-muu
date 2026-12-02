@@ -7,6 +7,33 @@
  * ⚠️ 本地手改功能(配置化改造, 2026-09-03)。
  */
 import Schema from '@deepseek-ai/schemastery';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+// ── 可迁移性（2026-12-02）───────────────────────────────────────────────────
+// 这几个默认值以前写死成作者机器的 F:\qqbot / E:\Anaconda\envs\ai25。
+// 换台机器装插件时它们全指向不存在的路径，出图/本地模型直接静默失败。
+// 现在按「包根 → config/repo-root.json 指的仓库根」推导，Python 解释器按存在性挑：
+// 本机行为一字不变（仍然解析到 F:\qqbot\… 与 conda 的 python），换机器也能用。
+const PKG_ROOT = (() => {
+    try {
+        return resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
+    }
+    catch {
+        return process.cwd();
+    }
+})();
+const REPO_ROOT = (() => {
+    try {
+        const j = JSON.parse(readFileSync(join(PKG_ROOT, 'config', 'repo-root.json'), 'utf8'));
+        if (j && j.root && existsSync(String(j.root)))
+            return String(j.root);
+    }
+    catch { /* 没有指针就是源码直跑 */ }
+    return PKG_ROOT;
+})();
+const repoPath = (...segs) => join(REPO_ROOT, ...segs);
+const pythonDefault = (cands) => cands.find((p) => p === 'python' || (() => { try { return existsSync(p) } catch { return false } })()) || 'python';
 /**
  * 群聊默认常驻守则(表情包礼仪, P2 品味层)。
  * 由 qqbot 通道注入 agentBody(scope=group 时), 所有走 QQ 的 preset 通用, 不修改任何 persona。
@@ -53,6 +80,58 @@ export const REFERENCE_CONTEXT = [
     // 面板「让ai写」按钮本身就是**注入一条消息**, 路径/格式/做法全写在那条消息里, 零常驻开销。
 ].join('\n');
 // ── 共享字段子 schema(主 ConfigSchema 与 EditableConfigSchema 复用) ──
+/**
+ * 本地模型能力层（2026-11-25 主人任务）。
+ * ⚠️ 与上面的 `localModel`（单数，bge 小模型：价值评分/语义搜索）**不是一件事**，别合并。
+ * 这里是 asr/ocr/tts/llm/image 五个重能力的总闸+分闸，**默认全关**（主人要求「检测到需要再启用」）。
+ * 关着时 local_* 工具照样注册，但一调就回 disabled + 「在哪开」，不会去连后端。
+ */
+const localModelsSchema = Schema.object({
+    enabled: Schema.boolean().default(false)
+        .description('本地模型总开关(默认关): 关=local_asr/local_ocr/local_tts/local_llm/local_image 全部直接返回 disabled, 不连后端'),
+    asr: Schema.boolean().default(false).description('语音转文字(faster-whisper, localai /asr)分开关(默认关)'),
+    ocr: Schema.boolean().default(false).description('图片识别(PaddleOCR, localai /ocr)分开关(默认关)'),
+    tts: Schema.boolean().default(false).description('语音合成(localai /tts)分开关(默认关; 显存策略见 ttsIdleUnload/ttsNeedVramMb)'),
+    llm: Schema.boolean().default(false).description('本地大模型(localai /llm → strata 35B → 网关 8090 → ollama)分开关(默认关)'),
+    image: Schema.boolean().default(false).description('文生图(默认走 ai-toolkit 的 FLUX Q8 画质档; 退化到 sd_server 7861 / 8188-8189-7860)分开关(默认关)'),
+    localaiUrl: Schema.string().default('http://127.0.0.1:8188').description('localai 地址(asr/ocr/tts/llm 都走它)'),
+    ollamaUrl: Schema.string().default('http://127.0.0.1:11434').description('ollama 地址(LLM 兜底)'),
+    strataUrl: Schema.string().default('http://127.0.0.1:8080/v1').description('Strata/OpenAI 兼容地址(LLM 主力, 自动补 /v1)'),
+    strataModel: Schema.string().default('qwen3.6-35b-a3b-ud-q4_k_xl').description('Strata 模型名(调它时强制 enable_thinking=false, 否则狂吐思维链)'),
+    gatewayUrl: Schema.string().default('http://127.0.0.1:8090/v1').description('网关 8090 地址(OpenAI 兼容聚合, 自动补 /v1)'),
+    gatewayKey: Schema.string().default('').description('网关鉴权 key(Bearer)。留空=自动读本机 services/gateway/clients.json 或 QQBOT_GATEWAY_KEY（2026-11-29 起不再写死在包里）'),
+    gatewayModel: Schema.string().default('').description('网关默认模型名(留空=local-auto)'),
+    llmBackend: Schema.union(['auto', 'localai', 'strata', 'gateway', 'ollama']).default('auto').description('LLM 默认后端: auto=依次试 localai→strata→gateway→ollama'),
+    llmModel: Schema.string().default('').description('LLM 模型名(llm_backend=ollama 时必填; 留空=让调用方传)'),
+    llmTimeoutMs: Schema.number().default(120000).description('LLM 超时(ms, 默认 120s; 35B 冷启可能 60s+)'),
+    imageBackend: Schema.union(['toolkit', 'auto', 'sdserver', 'sdwebui', 'comfyui']).default('auto')
+        .description('出图后端: toolkit=scripts/ai-toolkit.py 的 FLUX Q8 画质档 / auto=toolkit→sdserver→旧端口'),
+    toolkitPython: Schema.string().default(pythonDefault(['E:/Anaconda/envs/ai25/python.exe', 'python'])).description('ai-toolkit 的 python(要能跑 torch/comfyui 客户端; 默认按本机存在性挑)'),
+    toolkitScript: Schema.string().default(repoPath('scripts', 'ai-toolkit.py')).description('ai-toolkit 脚本路径(CLI: image/video/text/serve, 只打一行 JSON)'),
+    toolkitUrl: Schema.string().default('http://127.0.0.1:8195').description('ai-toolkit HTTP 服务地址(serve --port 8195; GET /models 给统一模型注册表)'),
+    toolkitImageModel: Schema.string().default('krea').description('默认出图画质档: schnell 最快 / krea·dev8 最高(实测 krea 写实最好); 也可以是注册表里的出图模型 id'),
+    toolkitTimeoutMs: Schema.number().default(900000).description('工具箱出图超时(ms, 画质档冷启+24步可能 5-8 分钟)'),
+    sdServerUrl: Schema.string().default('http://127.0.0.1:7861').description('sd_server 地址(复用 draw 的 SD 推理服务)'),
+    sdPython: Schema.string().default(pythonDefault([repoPath('.venv-draw', 'Scripts', 'python.exe'), 'python'])).description('sd_server 的 python(.venv-draw; 默认按存在性挑)'),
+    sdScript: Schema.string().default(repoPath('qqbot-mod', 'scripts', 'sd_server.py')).description('sd_server 脚本路径'),
+    sdModel: Schema.string().default(repoPath('.models', 'counterfeit3', 'Counterfeit-V3.0_fix_fp16.safetensors')).description('SD 权重(safetensors 或 diffusers 目录)'),
+    sdWidth: Schema.number().default(768).description('出图默认宽(≥512)'),
+    sdHeight: Schema.number().default(768).description('出图默认高(≥512)'),
+    sdSteps: Schema.number().default(24).description('出图默认步数'),
+    sdBootWaitMs: Schema.number().default(180000).description('等 sd_server 就绪的上限(ms, 首次加载 30-90s)'),
+    sdPort: Schema.number().default(7861).description('自动拉起 sd_server 时用的端口'),
+    computeUrl: Schema.string().default('http://127.0.0.1:8199').description('算力面板地址(停/起 strata 用)'),
+    imageNeedVramMb: Schema.number().default(7000).description('出图前要求的空闲显存(MB), 不够先停 strata'),
+    ttsNeedVramMb: Schema.number().default(7000).description('TTS 前要求的空闲显存(MB), 不够先停 strata'),
+    ttsIdleUnload: Schema.boolean().default(false).description('TTS 合成完立即 /tts/unload?kill=1(把 5.2G 显存还回去; 默认 false=留着热用)'),
+    imagePorts: Schema.string().default('8188,8189,7860').description('出图后端探测端口(逗号分隔): 8188 通常被 localai 占, 真正出图多在 8189/7860'),
+    comfyCheckpoint: Schema.string().default('v1-5-pruned-emaonly.safetensors').description('ComfyUI checkpoint 文件名(探到 ComfyUI 时用它)'),
+    timeoutMs: Schema.number().default(60000).description('普通能力超时(ms, 默认 60s): ASR/OCR'),
+    heavyTimeoutMs: Schema.number().default(300000).description('重任务超时(ms, 默认 300s): 出图/TTS/大图 ASR'),
+    vramGuardNote: Schema.string().default('显存守卫：Strata 35B 常驻约占 20.5G；TTS 约 5.2G、SD 约 3-6G，冲突时先 /tts/unload?kill=1 或停 strata，别和 35B 抢卡')
+        .description('显存守卫提示语(local_status 里原样回给 AI, 提醒它别和 35B 抢卡)'),
+}).default({});
+
 /** 本地小模型(2026-09-13 主人定): 零 token 的本地语义能力(价值评分 / 表情包语义搜索), 模型缺失时静默降级 */
 const localModelSchema = Schema.object({
     enabled: Schema.boolean().default(true).description('智能回复(本地小模型, 省 token): 开=本地先筛(价值评分/表情包语义搜索); 模型缺失或加载失败自动关闭'),
@@ -337,6 +416,8 @@ export const EditableConfigSchema = Schema.object({
     imageHint: Schema.boolean().default(true).description('图片消息自动追加「看图」内置提示(默认开; 关掉=不再注入那条「把 URL 传给识图工具」)'),
     messageReference: Schema.boolean().default(true).description('引用消息(默认开): 入站消息带短消息号 + 引用消息附原文 + 注入引用指令; 出站支持 [rf:短号] 标签引用对方消息'),
     localModel: localModelSchema,
+    // 本地模型能力层(默认全关; 与上面的 localModel 小模型无关)
+    localModels: localModelsSchema,
     runtime: runtimeSchema,
     groupPrompt: Schema.string().default(DEFAULT_GROUP_PROMPT).description('群聊常驻守则(默认含表情包礼仪;可清空关闭)'),
     schedule: scheduleSchema,
@@ -370,6 +451,55 @@ const ConfigSchemaRaw = Schema.object({
     contextlessSmart: Schema.boolean().default(false)
         .description('无上下文模式·智能判断(与 contextlessWindow 互斥): 让 AI 自己判断话题并自主压缩/丢弃上下文，只留它自己的备忘'),
     contextMemoMaxItems: Schema.number().default(20).description('备忘条数上限(超出自动丢最旧)'),
+    // ── 2026-11-25 提交 A：上下文预算 + 摘要压缩（默认关，开了才动）──
+    ctxBudgetOn: Schema.boolean().default(false).description('上下文预算压缩(默认关): 估算超过 ctxBudgetTokens 就把更早的历史换成摘要(替换固定文本, 不丢 web 记录)'),
+    ctxBudgetTokens: Schema.number().default(12000).description('上下文预算(约 tokens): 超过才压缩; 中文按 字/3 估算'),
+    ctxKeepRecent: Schema.number().default(12).description('预算压缩时保留最近多少条消息原文'),
+    ctxSummaryMaxChars: Schema.number().default(600).description('压缩摘要最大字数(<=600)'),
+    // ── 2026-11-25 提交 B：QQ 会话轮换（默认开；阈值可在设置页/浮窗改）──
+    sessionRotate: Schema.boolean().default(true)
+        .description('QQ会话轮换(默认开): 轮数/上下文到阈值且中途空闲≥5分钟 → 出摘要换新会话(新会话首条带上一段要点/相关记忆)'),
+    maxTurnsPerSession: Schema.number().default(60).description('会话轮换: 旧版统一轮数(仅在场景判定不可用时兜底; 默认 60)'),
+    sessionRotateTokens: Schema.number().default(30000).description('会话轮换: 旧版统一 token 兜底(场景判定不可用时用; 默认 30000)'),
+    // ── 2026-11-25 任务 A：按场景自适应换档（任务型 250 轮 / 闲聊型 1000 轮；token 兜底）──
+    sessionRotateMode: Schema.union(['auto', 'task', 'chat']).default('auto')
+        .description('换档模式: auto=按最近 N 条的信号自动判任务型/闲聊型; task/chat=强制按该场景阈值'),
+    sessionRotateWindow: Schema.number().default(12).description('场景判定的观察窗口(最近 N 条消息, 默认 12)'),
+    sessionRotateTaskScore: Schema.number().default(3)
+        .description('判定任务型的分数阈值(默认 3): 工具调用0.9/代码块0.7/长消息0.9/文件路径0.8/反复追问…, 越高越保守'),
+    sessionRotateTaskTurns: Schema.number().default(250).description('任务型会话最多轮数(默认 250, 可调)'),
+    sessionRotateChatTurns: Schema.number().default(1000).description('闲聊型会话最多轮数(默认 1000, 可调)'),
+    sessionRotateTaskTokens: Schema.number().default(60000).description('任务型会话 token 兜底(默认 60000; 到轮数前先兜底)'),
+    sessionRotateChatTokens: Schema.number().default(100000).description('闲聊型会话 token 兜底(默认 100000)'),
+    sessionTitleAuto: Schema.boolean().default(true)
+        .description('新会话自动命名(默认开): 「群·<群名> 会话N」/「私聊·<昵称> 会话N」, 方便在 dsh 侧边栏检索'),
+    // ── 2026-11-25 提交 C：换档摘要真调模型（ollama 原生 / OpenAI 兼容；失败自动回退抽取式）──
+    sessionRotateSummarize: Schema.boolean().default(true)
+        .description('换档/预算压缩摘要走真模型(默认开): 调本地 ollama 或任意 OpenAI 兼容端点; 关掉则退回「摘句子」的抽取式'),
+    rotateSummaryUrl: Schema.string().default('').description('摘要主端点(留空=本机 ollama 11434): 任意 OpenAI 兼容(云端/本地 Strata/vLLM)或 ollama 地址都行'),
+    rotateSummaryModel: Schema.string().default('').description('摘要模型(留空=按可用最大自动挑; 云端填它给的模型名)'),
+    rotateSummaryTimeoutMs: Schema.number().default(20000).description('摘要超时(毫秒, 默认 20000): 超时/失败回退抽取式, 不卡入站'),
+    rotateSummaryKeepAlive: Schema.string().default('10m').description('摘要模型留显存的时长(默认 10m, 设 0 表示每次跑完立刻卸载)'),
+    rotateSummaryApiKey: Schema.string().default('')
+        .description('摘要端点 API Key(留空=不需要; 云端 OpenAI 兼容端点填这里, 只在后端用, 不回显到日志)'),
+    rotateSummaryProtocol: Schema.union(['auto', 'ollama', 'openai']).default('auto')
+        .description('摘要协议: auto=按 URL 猜; ollama=/api/generate; openai=/v1/chat/completions'),
+    rotateSummaryLocalUrl: Schema.string().default('http://127.0.0.1:11434')
+        .description('摘要降级用的本地 ollama 地址(主端点失败后走它, 本地兜底)'),
+    rotateSummaryLocalModel: Schema.string().default('').description('本地兜底模型(留空=按可用最大自动挑)'),
+    // ── 2026-11-25 任务 C：去鱼味 / 违禁词 / 梗指南 ──
+    styleLayerOn: Schema.boolean().default(true).description('风格层总开关(默认开): 去鱼味=提示词反例 + 出站削腔'),
+    stylePostProcessOn: Schema.boolean().default(true)
+        .description('出站后处理(默认开): 削「首先/其次/综上所述/希望对你有帮助/很高兴为你」等八股/客服/AI 腔; 代码块/链接/媒体标记不动'),
+    stylePromptOn: Schema.boolean().default(true).description('提示词侧去鱼味(默认开): 反例清单随群守则注入'),
+    styleKeepStreaming: Schema.boolean().default(false).description('开了去鱼味仍保留流式(默认关: 流式正文没法完整削腔)'),
+    styleDataDir: Schema.string().default('').description('风格词表目录(默认 {dataRoot}/.qqbot/style; 放 banned.json/filler.json/memes.json)'),
+    bannedWordsExtra: Schema.array(Schema.string()).default([]).description('额外违禁词(内联补充, 与 banned.json 合并生效)'),
+    memesOn: Schema.boolean().default(true)
+        .description('梗指南(默认开): 按情境在提示词里注入 1~2 条梗候选, 不贴切就不注入(宁缺毋滥)'),
+    memesMaxPerTurn: Schema.number().default(1).description('每轮最多注入几条梗候选(1~3, 默认 1)'),
+    memeRiskMax: Schema.union(['low', 'mid', 'high']).default('mid').description('梗的风险上限: low=只用安全的; mid=允许轻微阴阳(默认)'),
+
     access: Schema.object({
         c2cMode: Schema.union(['care', 'open', 'allowlist', 'disabled']).default('care').description('C2C访问模式（默认 care：只允许「特别关心的人」私聊，名单同人格体系的 group-tiers.json）'),
         c2cAllow: Schema.array(Schema.string()).default([]).description('C2C额外白名单（用户 openid；"*"=全部；care/allowlist 模式下叠加生效）'),
@@ -410,6 +540,8 @@ const ConfigSchemaRaw = Schema.object({
     imageHint: Schema.boolean().default(true).description('图片消息自动追加「看图」内置提示(默认开; 关掉=不再注入那条「把 URL 传给识图工具」)'),
     messageReference: Schema.boolean().default(true).description('引用消息(默认开): 入站消息带短消息号 + 引用消息附原文 + 注入引用指令; 出站支持 [rf:短号] 标签引用对方消息'),
     localModel: localModelSchema,
+    // 本地模型能力层(默认全关; 与上面的 localModel 小模型无关)
+    localModels: localModelsSchema,
     schedule: scheduleSchema,
     groupAdmin: groupAdminSchema,
     showToolResults: Schema.boolean().default(false).description('是否展示工具调用成功结果（工具错误始终展示）'),

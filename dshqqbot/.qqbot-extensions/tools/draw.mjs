@@ -49,6 +49,12 @@ export const description =
 export const inputSchema = {
   prompt: { type: 'string', required: true, description: '想画什么（中文就行，会翻成英文）' },
   size: { type: 'string', enum: ['square', 'wide', 'tall'], description: '画幅：square 方/wide 横/tall 竖（默认 square）' },
+  profile: {
+    type: 'string',
+    description: '档位（可选，只影响这一次）：不填=用配置里的默认档（krea≈90 秒）；'
+      + 'qwen-image=最强画质（Qwen-Image-2512，1024×1024，约 7~8 分钟，只有对方明确要"高质量/认真画"时才用）；'
+      + 'flux-hq=FLUX krea 画质档；flux-balanced=快档约 40~60 秒；flux-draft=草稿约 20 秒',
+  },
 };
 
 const SIZES = {
@@ -113,8 +119,23 @@ export async function run(args, env) {
     }
   } catch { /* 翻译抛错就用原文 */ }
 
-  const r = await draw(prompt, { width: size.width, height: size.height }, cfg);
+  // 档位：不填走 draw-config 的 activeProfile；填了就只切这一次（尺寸也交给该档，别用 512 覆盖 1024）
+  const useProfile = String(args?.profile || '').trim();
+  const drawOpts = {};
+  if (useProfile) drawOpts.profile = useProfile;
+  if (!useProfile || args?.size) {
+    drawOpts.width = size.width;
+    drawOpts.height = size.height;
+  }
+  const r = await draw(prompt, drawOpts, cfg);
   if (!r.ok) {
+    if (String(r.reason || '').startsWith('unknown-profile')) {
+      return {
+        ok: false,
+        error: '没有这个档位：' + useProfile,
+        hint: '可用档位：' + (r.profiles || []).join(' / ') + '（不填就用默认档）',
+      };
+    }
     const st = await status(cfg);
     return {
       ok: false,

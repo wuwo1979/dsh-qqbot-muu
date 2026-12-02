@@ -30,6 +30,26 @@ npm run release   # 一条龙：体检 → 提交 → 推 main → tag/Release �
 
 ## 1. 一键闸门做了什么
 
+> 2026-11-29 起所有「流程」收在 `scripts/flows.mjs`（`npm run flow -- list` 看全量）：
+>
+> ```bash
+> node scripts/flows.mjs doctor                  # 兼容性自检：注册表非空 / 仓库根有 .models / 模块 id 唯一 / 三份代码语法 / 安装副本注册表 / 产出目录 / 存储分区表
+> node scripts/flows.mjs version patch           # 版本号 + CHANGELOG 一起改（漏一处就是"版本没变但代码变了"）
+> node scripts/flows.mjs sync                    # = sync-plugin-copies（含 config/*.json 注册表 + 仓库根指针）
+> node scripts/flows.mjs security                # 安全 / 隐私审计（发布流程第 1 步，release-all 也会自动跑）
+> node scripts/flows.mjs storage stats           # 过程性文件占用（截图/OCR/转码/TTS 临时文件）
+> node scripts/flows.mjs clean --dry-run         # 按 TTL 清理过期过程文件（先演练，去掉 --dry-run 才真删）
+> node scripts/flows.mjs pet --count 2           # 桌宠皮肤候选：img2img 保角色 → 纯色背景抠成透明
+> ```
+>
+> **安全/隐私已进流程**：`scripts/security-check.mjs` 检查①源码明文凭证 ②git 是否跟踪凭证文件
+> ③.gitignore 覆盖 ④命令注入面（shell 拼接） ⑤面板路由是否绕过同源闸门 ⑥临时目录是否登记在
+> `config/storage.json`；报告写 `out/reports/security-<日期>.json`，`release-all` 第 1 步会跑，
+> 任何 hard 失败直接拦住发版。
+>
+> **为什么要有 doctor**：模型面板"一个模型都没有"的真实原因是副本里的 `config/models.registry.json` 被一次空扫描写成 `models: []`，
+> 而 `sync-plugin-copies` 当时没同步这一份。doctor 会把这两件事都点名，避免下次再靠猜。
+
 `scripts/release-check.mjs`（`--strict` 为发布模式）会检查四类东西：
 
 | 类别 | 检查内容 | 不通过会怎样 |
@@ -44,9 +64,11 @@ npm run release   # 一条龙：体检 → 提交 → 推 main → tag/Release �
 ## 2. 发布流程
 
 ```bash
-# 0) 改完代码、写好 CHANGELOG、把 package.json 版本 +1
+# 0) 改完代码；版本号与 CHANGELOG 用同一条命令改（2026-11-29 起）
+node scripts/flows.mjs version patch        # 自动 +1 并在 CHANGELOG 顶部插入本节模板
+node scripts/flows.mjs doctor               # 兼容性自检，全绿再往下
 node scripts/release-check.mjs --strict     # 或者 npm run release:check:strict
-node scripts/sync-plugin-copies.mjs         # 只在本机自用需要（把 dist/ 等同步进 .pnpm 副本）
+node scripts/flows.mjs sync                 # = sync-plugin-copies（含 config/modules.json、models.registry.json）
 
 # 1) 打包（可选，闸门里已经 dry-run 过一遍）
 npm pack

@@ -10,6 +10,7 @@ import { replaceBotMention, mentionsOthers } from '../shared/mention-clean.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { MK, QUOTE_BEGIN_ALL, QUOTE_END_ALL, findFirstMarker, findLastMarker, escapeBlockMarkers, stripBlockMarkers } from './markers.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
+import { takePendingIntro } from '../features/session-rotate.js';
 import { registerMsgIndex } from './msg-index.js';
 import { createValueScorer, appendScoreLog, OTHER_MENTION_PENALTY } from '../features/value-score.js';
 import { getStickerStore, computeDHash } from '../features/sticker-store.js';
@@ -305,6 +306,24 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     // ⚠️ 2026-09-13 修(主人问"你看到了吗"): 图片预检提示是在**下面的评分段**才追加到 agentBody 的,
     //    而这里 message 早就创建好了(用旧文本) → 提示改了变量却没进上下文。故 message 改为 let,
     //    评分段若追加过提示会重建一次(见后面 `message = createUserMessage(...)`)。
+    // ── 提交 B：会话轮换后的「上一段要点」前置（默认关，sessionRotate=true 才会有内容）──
+    //   轮换是在 getOrCreate 里发生的，这里拿到的 record 已经是新档 → 首条消息带上前缀，
+    //   让新会话开局就知道上一段聊了什么、有哪些相关记忆。取走即清，绝不会重复注入。
+    if (config.sessionRotate === true) {
+        try {
+            const _intro = takePendingIntro({
+                dataRoot: dataRootOf(config),
+                sessionKey: manager.sessionKey(scope, peerId),
+            });
+            if (_intro) {
+                agentBody = _intro + '\n\n' + agentBody;
+                traceContextless('[rotate] 已给新会话首条消息加前缀: ' + _intro.length + ' 字');
+            }
+        }
+        catch (err) {
+            logger.debug(`[rotate] intro 注入失败(忽略): ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
     let content = [{ type: 'text', text: agentBody }];
     let message = createUserMessage({
         content,
@@ -367,7 +386,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             //   它**不伪造 @**：`mentioned` 仍如实为 false ⇒ 上下文里不会多出假的 (@you)，
             //   聚合加权/点名豁免这些读 mentioned 的地方照旧不受影响。
             //   没有扩展调用 forceWake 时该值恒为 undefined ⇒ 下面三处判定与改动前**逐字一致**（零回归）。
-            const forced = mwState.qqInboundForceWake === true;
+            const forced = mwState.qqInboundForceWake === true || msg.forceWake === true;
             // 这条消息 @ 的是**别人**(不是她)吗？—— 2026-09-15 主人修正的扣分依据（判据见 mentionsOthers 的注释）
             const mentionedOthers = mentionsOthers(msg.mentions, mentioned);
             try {

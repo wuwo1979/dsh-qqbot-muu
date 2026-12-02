@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "platform": "bilibili",
   "bilibili": {
     "channel": "web",
@@ -21,7 +21,12 @@
     "enabled": true,
     "dryRun": true,
     "personaName": "小蓝",
-    "mentionNames": ["小蓝", "小蓝蓝", "鲸鱼娘", "咕噜"],
+    "mentionNames": [
+      "小蓝",
+      "小蓝蓝",
+      "鲸鱼娘",
+      "咕噜"
+    ],
     "keywords": [],
     "minGapMs": 8000,
     "maxPerMinute": 4,

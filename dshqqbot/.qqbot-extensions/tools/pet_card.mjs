@@ -123,8 +123,9 @@ export default {
     if (!existsSync(poseFile)) return { ok: false, msg: `立绘不存在：${poseFile}` };
     const credit = `${info.displayName || form} · ${info.title || ''}${outfit !== defaultOutfit(form) ? ' · ' + (outfitMeta.name || outfit) : ''}`;
     const text = String(args.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    // 落 {dataRoot}/pet-cards：宿主对 .qqbot 子目录有写限制（PIL 会 EPERM），别往里塞
-    const dir = join(root, 'pet-cards');
+    // 统一产出（2026-11-28）：形象卡也落 out/image/<yyyy-MM>/，不再散在 {dataRoot}/pet-cards
+    const ym = new Date().toISOString().slice(0, 7);
+    const dir = join(REPO, 'out', 'image', ym);
     try { mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
     const out = join(dir, `pet-${form}-${outfit}-${pose}-${Date.now()}.png`);
     // 这台机器上 python 子进程写不进 {dataRoot}（EPERM），所以先渲染到工作区暂存目录，再由 node 搬过去

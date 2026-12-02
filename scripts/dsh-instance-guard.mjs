@@ -17,10 +17,28 @@ import { createServer } from 'node:net'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+/** 2026-12-01：这个文件以前直接调 __repoRoot()，但那是 bootstrap 里的局部函数 —— 独立脚本里没有，
+ *  于是启动日志一直刷「单实例守护失败：__repoRoot is not defined」，旧进程没人清（会双回复）。
+ *  这里自己解析：环境变量 > 安装副本里的 repo-root 指针 > 脚本所在仓库根。 */
+function resolveRepoRoot() {
+  const envRoot = String(process.env.QQBOT_REPO_ROOT || process.env.QQBOT_ROOT || '').trim()
+  if (envRoot) return envRoot.replace(/\\/g, '/').replace(/\/+$/, '')
+  let root = ''
+  try { root = dirname(dirname(fileURLToPath(import.meta.url))) } catch { root = process.cwd() }
+  try {
+    const j = JSON.parse(readFileSync(join(root, 'config', 'repo-root.json'), 'utf8'))
+    if (j && j.root) return String(j.root).replace(/\\/g, '/').replace(/\/+$/, '')
+  } catch { /* 没有指针就用脚本位置 */ }
+  return String(root || process.cwd()).replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+const DATA_ROOT = String(process.env.QQBOT_MEMORY_DATA_ROOT || '').trim()
+  || (resolveRepoRoot() + '/dshqqbot')
 
 export const LOCK_PORT = Number(process.env.DSH_GUARD_PORT || 4789)
-export const LOCK_FILE = process.env.DSH_GUARD_LOCK || __repoRoot() + '/dshqqbot/.qqbot/dsh-instance.json'
+export const LOCK_FILE = process.env.DSH_GUARD_LOCK || DATA_ROOT + '/.qqbot/dsh-instance.json'
 
 const isWin = process.platform === 'win32'
 

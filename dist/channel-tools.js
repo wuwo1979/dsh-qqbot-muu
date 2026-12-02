@@ -8,11 +8,15 @@
  * 复制进共享 node_modules，也不得在 dependencies 里自带 dsh-tools(避免双包)。
  */
 import { defineTool } from '@deepseek-ai/dsh-tools';
+// 本地模型能力（2026-11-25 主人任务）：能力层纯 node，工具装配由本文件注入 defineTool。
+// 开关默认全关；关着时工具直接返回 disabled，不会去连后端。
+import { buildLocalModelTools } from './features/local-models.js';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './features/md-media.js';
 import { setMaterialTargetFactory } from './features/md-media-rewrite.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
+import { findSettingsFile as findQqSettingsFile } from './shared/settings-io.js';
 import { getStickerStore } from './features/sticker-store.js';
 import { autoTagImage } from './features/sticker-tagger.js';
 import { isStickerGateDenied } from './features/sticker-gate.js';
@@ -2302,16 +2306,10 @@ export async function apply(ctx) {
         },
         execute: async (args) => {
             try {
-                const prof = process.env.DSH_PROFILE || 'web';
-                const base = join(homedir(), '.dsh', 'qqbot-settings', prof);
-                let file = join(base, 'im-qqbot-2.json');
-                if (!existsSync(file)) {
-                    const cands = existsSync(base) ? readdirSync(base).filter((f) => /^im-qqbot-.*\.json$/.test(f)) : [];
-                    if (cands.length === 0)
-                        return { ok: false, msg: '找不到设置文件: ' + base, keywords: [] };
-                    cands.sort((a, b) => statSync(join(base, b)).mtimeMs - statSync(join(base, a)).mtimeMs);
-                    file = join(base, String(cands[0]));
-                }
+                // 2026-12-01：DSH 0.14 设置目录搬到 %APPDATA%/dsh-desktop/harness，profile 也不再固定 web
+                const file = findQqSettingsFile('im-qqbot-2') || findQqSettingsFile('im-qqbot');
+                if (!file || !existsSync(file))
+                    return { ok: false, msg: '找不到设置文件（已尝试新/旧 dsh 设置目录）', keywords: [] };
                 const raw = JSON.parse(readFileSync(file, 'utf8'));
                 const ga = (raw.groupAdmin = (raw.groupAdmin || {}));
                 const ar = (ga.autoRecall = Object.assign({ enabled: false, mode: 'keep', keywords: [], kinds: [], muteSeconds: 0, dryRun: false }, (ga.autoRecall || {})));
@@ -2936,6 +2934,19 @@ export async function apply(ctx) {
         { name: 'sticker_untagged', tool: untaggedStickerTool },
         { name: 'schedule_timer', tool: scheduleTimerTool },
         { name: 'schedule_cancel', tool: scheduleCancelTool },
+        // ── 本地模型能力（local_asr / local_ocr / local_tts / local_llm / local_image / local_status）
+        //    默认全部关着：总开关 localModels.enabled=false 时这六个工具照样注册，
+        //    但一调就回 disabled + 「在哪开」，主人要求「检测到需要再启用」。
+        ...(() => {
+            try {
+                return buildLocalModelTools(defineTool);
+            }
+            catch (e) {
+                const msg = e instanceof Error ? e.message : String(e);
+                ctx.logger?.warn?.(`[channel-tools] 本地模型工具装配失败: ${msg}`);
+                return [];
+            }
+        })(),
     ];
     for (const t of toolDefs) {
         try {

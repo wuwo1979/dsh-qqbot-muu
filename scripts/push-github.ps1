@@ -1,4 +1,4 @@
-param([string]$Branch = 'main')
+﻿param([string]$Branch = 'main')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $tokenPath = Join-Path $root 'secrets\github.txt'

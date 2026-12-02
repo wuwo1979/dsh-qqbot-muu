@@ -53,9 +53,14 @@ export const CONFIG_NAME = 'local-llm-config.json';
 
 export const DEFAULTS = {
   enabled: true,
+  // provider：ollama（默认，/api/chat）| openai（任意 OpenAI 兼容 /v1/chat/completions：
+  //   Strata 8080 / vLLM / LM Studio / 云端中转都算）。留空 = 看 baseUrl 自动判断。
+  provider: 'ollama',
   // Ollama 默认监听；若用户改了 OLLAMA_HOST 需要同步改这里
   baseUrl: 'http://127.0.0.1:11434',
-  model: 'qwen2.5:7b',
+  // provider=openai 时如果端点要 key，填这里（本地 Strata 留空即可）
+  apiKey: '',
+  model: 'dolphin3:8b',
   // 单次生成超时（实测 qwen2.5:7b 热态 0.27s、冷启 7.3s，留足余量）
   timeoutMs: 12000,
   // 生成上限：小蓝的回复本来就 ≤50 字，48 token 够了（中文约 1 字 ≈ 1 token）
@@ -164,6 +169,23 @@ function urlOf(cfg, path) {
   return base + path;
 }
 
+/**
+ * 走 OpenAI 兼容协议吗？
+ *   provider 显式写了就听它的；没写就看 baseUrl 是不是以 /v1 结尾
+ *   （Strata 8080/v1、LM Studio 1234/v1、各种中转都是这个形状）。
+ */
+export function useOpenAI(cfg) {
+  const p = String((cfg && cfg.provider) || '').toLowerCase();
+  if (p === 'openai') return true;
+  if (p === 'ollama') return false;
+  return /\/v1$/.test(String((cfg && cfg.baseUrl) || '').replace(/\/+$/, ''));
+}
+
+function authHeaders(cfg) {
+  const k = String((cfg && cfg.apiKey) || '').trim();
+  return k ? { authorization: 'Bearer ' + k } : {};
+}
+
 // ── 判定日志（面板要靠它显示"这条是谁答的"）─────────────────────
 /**
  * 为什么要有日志：本地代答不生效时，界面上**什么都看不出来**（用户实测反馈
@@ -236,7 +258,8 @@ let _health = { key: '', at: 0, ok: false, models: [], error: null };
 export async function health(cfg, force = false) {
   const now = Date.now();
   const ttl = Number(cfg && cfg.healthTtlMs) || DEFAULTS.healthTtlMs;
-  const key = String(urlOf(cfg, '/api/tags'));
+  const oa = useOpenAI(cfg);
+  const key = String(urlOf(cfg, oa ? '/models' : '/api/tags'));
   if (!force && _health.at && _health.key === key && now - _health.at < ttl) {
     return { ..._health, hasModel: _health.models.includes(String(cfg?.model || DEFAULTS.model)) };
   }
@@ -244,12 +267,14 @@ export async function health(cfg, force = false) {
   let models = [];
   let error = null;
   try {
-    const res = await timedFetch(urlOf(cfg, '/api/tags'), { method: 'GET' }, 2500);
+    const res = await timedFetch(key, { method: 'GET', headers: authHeaders(cfg) }, 2500);
     if (!res.ok) {
       error = 'HTTP ' + res.status;
     } else {
       const j = await res.json();
-      models = Array.isArray(j?.models) ? j.models.map((m) => String(m?.name || '')).filter(Boolean) : [];
+      models = oa
+        ? (Array.isArray(j?.data) ? j.data.map((m) => String(m?.id || '')).filter(Boolean) : [])
+        : (Array.isArray(j?.models) ? j.models.map((m) => String(m?.name || '')).filter(Boolean) : []);
       ok = true;
     }
   } catch (e) {
@@ -282,43 +307,66 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
   ensureWatcher(() => c.residency || DEFAULTS.residency);
   const keepAlive = keepAliveFor({ residency: { ...DEFAULTS.residency, ...(c.residency || {}) } });
   try {
-    const body = {
-      model: wantModel,
-      messages: Array.isArray(messages) ? messages : [],
-      stream: false,
-      // Ollama 的结构化输出：写脚本时传 'json'，解析成功率明显高
-      ...(format ? { format } : {}),
-      // ★ 2026-10-26：不再无条件常驻。没被 pin → '0'（显存立刻释放），
-      //   被游戏/配音 pin 住 → '10m'（多轮不冷启）。见 lib/model-policy.mjs
-      keep_alive: keepAlive,
-      options: {
-        temperature: typeof temperature === 'number' ? temperature : c.temperature,
-        top_p: c.topP,
-        top_k: 40,
-        min_p: 0.05,
-        num_predict: typeof maxTokens === 'number' ? maxTokens : c.maxTokens,
-        // 小模型容易发散，压低重复惩罚让它更像人说话
-        repeat_penalty: 1.15,
-      },
-    };
-    const res = await timedFetch(urlOf(c, '/api/chat'), {
+    const oa = useOpenAI(c);
+    const msgs = Array.isArray(messages) ? messages : [];
+    const temp = typeof temperature === 'number' ? temperature : c.temperature;
+    const cap = typeof maxTokens === 'number' ? maxTokens : c.maxTokens;
+    // OpenAI 兼容端（Strata 8080 / vLLM / LM Studio / 中转）走 /v1/chat/completions；
+    // 老的 Ollama 路径保持原样，两边字段名不同但都只依赖 Node 自带 fetch。
+    const body = oa
+      ? {
+          model: wantModel,
+          messages: msgs,
+          stream: false,
+          temperature: temp,
+          top_p: c.topP,
+          max_tokens: cap,
+          ...(format === 'json' ? { response_format: { type: 'json_object' } } : {}),
+        }
+      : {
+          model: wantModel,
+          messages: msgs,
+          stream: false,
+          // Ollama 的结构化输出：写脚本时传 'json'，解析成功率明显高
+          ...(format ? { format } : {}),
+          // ★ 2026-10-26：不再无条件常驻。没被 pin → '0'（显存立刻释放），
+          //   被游戏/配音 pin 住 → '10m'（多轮不冷启）。见 lib/model-policy.mjs
+          keep_alive: keepAlive,
+          options: {
+            temperature: temp,
+            top_p: c.topP,
+            top_k: 40,
+            min_p: 0.05,
+            num_predict: cap,
+            // 小模型容易发散，压低重复惩罚让它更像人说话
+            repeat_penalty: 1.15,
+          },
+        };
+    const res = await timedFetch(urlOf(c, oa ? '/chat/completions' : '/api/chat'), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...authHeaders(c) },
       body: JSON.stringify(body),
     }, typeof timeoutMs === 'number' ? timeoutMs : c.timeoutMs);
     if (!res.ok) {
-      const hint = res.status === 404 ? '模型不存在(需要 ollama pull ' + wantModel + ')' : 'HTTP ' + res.status;
+      const hint = res.status === 404
+        ? (oa ? '模型不存在(端点没这个模型: ' + wantModel + ')' : '模型不存在(需要 ollama pull ' + wantModel + ')')
+        : 'HTTP ' + res.status;
       noteUse('chat', wantModel);
       return { ok: false, error: hint, ms: Date.now() - started, model: wantModel };
     }
     const j = await res.json();
     noteUse('chat', wantModel);
-    const text = String(j?.message?.content || '').trim();
-    // Ollama 在非流式响应里回传真实 token 数：prompt_eval_count / eval_count
-    const usage = {
-      promptTokens: Number(j?.prompt_eval_count) || 0,
-      completionTokens: Number(j?.eval_count) || 0,
-    };
+    const text = String(oa ? (j?.choices?.[0]?.message?.content || '') : (j?.message?.content || '')).trim();
+    // 两边都回真实 token 数：Ollama 用 prompt_eval_count/eval_count，OpenAI 用 usage.*
+    const usage = oa
+      ? {
+          promptTokens: Number(j?.usage?.prompt_tokens) || 0,
+          completionTokens: Number(j?.usage?.completion_tokens) || 0,
+        }
+      : {
+          promptTokens: Number(j?.prompt_eval_count) || 0,
+          completionTokens: Number(j?.eval_count) || 0,
+        };
     if (!text) return { ok: false, error: 'empty', ms: Date.now() - started, model: wantModel, usage };
     return { ok: true, text, ms: Date.now() - started, model: wantModel, usage };
   } catch (e) {
@@ -359,6 +407,8 @@ export async function warmup(cfg, model) {
 export async function unload(cfg, model) {
   try {
     const c = cfg || loadConfig(dataRootOf());
+    // OpenAI 兼容端没有「卸载模型」的概念（Strata/vLLM 自己管显存），直接跳过
+    if (useOpenAI(c)) return { ok: false, error: 'not-supported-by-provider' };
     const m = String(model || c.model || '').trim();
     if (!m) return { ok: false, error: 'no-model' };
     const ac = new AbortController();

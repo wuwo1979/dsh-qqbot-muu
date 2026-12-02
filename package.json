@@ -1,6 +1,6 @@
 {
   "name": "dsh-qqbot-muu",
-  "version": "0.1.15",
+  "version": "0.1.20",
   "description": "独立的 DSH QQ 桌宠助手插件：统一记忆库/印象卡、人格注入、表情包视觉打标、三形态桌宠+公网受限链接、逐帧视频流水线、B站运营（自持底盘，零 @zaofan 依赖）",
   "type": "module",
   "main": "./entry.js",
@@ -39,6 +39,7 @@
     "voice-convert.mjs",
     "dist/**",
     "client/**",
+    "config/modules.json",
     "scripts/**",
     "dshqqbot/.qqbot-extensions/**",
     "!dshqqbot/.qqbot-extensions/data/**",
@@ -106,6 +107,12 @@
     "release:check:strict": "node scripts/release-check.mjs --strict",
     "prepublishOnly": "node scripts/release-check.mjs --strict",
     "ci": "node scripts/release-all.mjs --check",
-    "release": "node scripts/release-all.mjs"
+    "release": "node scripts/release-all.mjs",
+    "flow": "node scripts/flows.mjs",
+    "doctor": "node scripts/flows.mjs doctor",
+    "security": "node scripts/security-check.mjs",
+    "storage": "node scripts/storage.mjs stats",
+    "clean": "node scripts/storage.mjs clean",
+    "sync": "node scripts/flows.mjs sync"
   }
 }

@@ -419,10 +419,185 @@ window.__ModuleLoader__.load({
           { t: 'custom', render: function (ctx) { return h(GroupAdminPanel, { key: 'ga-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
         ],
       },
+      {
+        id: 'rotate', icon: '⑩', kw: '换档 会话 轮换 摘要 压缩 上下文 记忆 rotate 长期', title: '换新会话 & 多级记忆(聊久了自动换档, 不丢事)',
+        desc: '聊够 N 轮(或上下文太大)且中途空闲≥5 分钟, 她会「换一个新会话」接着聊:'
+          + '先把这段聊的写进摘要(在聊什么 / 你的稳定偏好 / 还没做完的事), 记进长期记忆, 新会话第一条只带摘要+相关记忆, 不再把整段历史拖过去。'
+          + '摘要默认调本机 ollama 写(失败或 20 秒没动静就退回「摘句子」, 不会卡住回消息)。改完点保存即生效; 换摘要模型/地址需重启 qqbot 进程。',
+        fields: [
+          { k: 'sessionRotate', kw: '换档 会话 轮换 自动 新会话 rotate 开', t: 'bool', label: '开启「聊够轮数自动换新会话」(不勾=一直用同一个会话)', def: true },
+          {
+            k: 'sessionRotateMode', kw: '换档 模式 自动 强制 任务 闲聊 scenario auto task chat', t: 'radio', label: '换档模式:', def: 'auto',
+            options: [
+              { v: 'auto', label: '自动判场景(推荐: 任务型 250 轮 / 闲聊型 1000 轮)' },
+              { v: 'task', label: '强制任务型(250 轮)' },
+              { v: 'chat', label: '强制闲聊型(1000 轮)' },
+            ],
+          },
+          { k: 'sessionRotateTaskTurns', kw: '任务型 轮数 250 干活 写代码', t: 'num', label: '任务型最多多少轮(默认 250; 有工具/代码/路径/反复追问的会话)', def: 250 },
+          { k: 'sessionRotateChatTurns', kw: '闲聊型 轮数 1000 纯聊天 能聊久点', t: 'num', label: '闲聊型最多多少轮(默认 1000; 短句/表情/没工具的往来)', def: 1000 },
+          { k: 'sessionRotateTaskTokens', kw: '任务型 token 兜底 60000', t: 'num', label: '任务型 token 兜底(默认 60000, 超了照样换)', def: 60000 },
+          { k: 'sessionRotateChatTokens', kw: '闲聊型 token 兜底 100000', t: 'num', label: '闲聊型 token 兜底(默认 100000)', def: 100000 },
+          { k: 'sessionTitleAuto', kw: '会话 标题 命名 群名 昵称 窗口', t: 'bool', label: '新会话自动命名「群·<群名> 会话N」/「私聊·<昵称> 会话N」(方便侧边栏检索)', def: true },
+          { k: 'sessionRotateWindow', kw: '判定 窗口 最近 条数 信号', t: 'num', label: '场景判定看最近几条消息(默认 12)', def: 12 },
+          { k: 'sessionRotateTaskScore', kw: '判定 阈値 分数 保守 信号 加权', t: 'num', label: '判定任务型的分数阈值(默认 3, 调高=更不容易算任务型)', def: 3 },
+          { k: 'maxTurnsPerSession', kw: '轮数 旧版 兜底 阈值 maxTurns', t: 'num', label: '旧版统一轮数(仅场景判定失效时兜底, 默认 60)', def: 60 },
+          { k: 'sessionRotateTokens', kw: 'token 旧版 兜底 太大 上下文', t: 'num', label: '旧版统一 token 兜底(同上, 默认 30000)', def: 30000 },
+          { k: 'ctxBudgetOn', kw: '预算 压缩 摘要 上下文 太长 裁剪', t: 'bool', label: '开启「上下文预算压缩」(超预算就把更早的历史换成摘要)', def: true },
+          { k: 'ctxBudgetTokens', kw: '预算 token 多少 压缩', t: 'num', label: '上下文预算是多少 tokens(默认 12000)', def: 12000 },
+          { k: 'ctxKeepRecent', kw: '保留 最近 几条 原文', t: 'num', label: '压缩时保留最近几条原文(默认 12)', def: 12 },
+          { k: 'ctxSummaryMaxChars', kw: '摘要 字数 上限', t: 'num', label: '压缩摘要最多多少字(默认 600)', def: 600 },
+          { k: 'sessionRotateSummarize', kw: '摘要 模型 ollama 真模型 关', t: 'bool', label: '换档摘要用真模型写(不勾=退回「摘句子」)', def: true },
+          {
+            k: 'rotateSummaryProtocol', kw: '摘要 协议 openai 兼容 chat completions ollama 云端', t: 'radio', label: '摘要协议:', def: 'auto',
+            options: [
+              { v: 'auto', label: '自动按地址猜(推荐)' },
+              { v: 'openai', label: 'OpenAI 兼容 /v1/chat/completions' },
+              { v: 'ollama', label: 'ollama 原生 /api/generate' },
+            ],
+          },
+          { k: 'rotateSummaryUrl', kw: '摘要 地址 端点 ollama 云端 strata vllm openai 兼容', t: 'str', label: '摘要主端点(留空=本机 ollama; 云端填 https://…/v1 就行)', wide: true, def: '' },
+          { k: 'rotateSummaryModel', kw: '摘要 模型 名字 大模型 云端', t: 'str', label: '摘要模型(留空=按可用最大自动挑, 不再写死 8B)', wide: true, def: '' },
+          { k: 'rotateSummaryApiKey', kw: '摘要 api key 密钥 云端 token', t: 'str', label: '摘要端点 API Key(留空=不需要; 只给后端用)', wide: true, def: '' },
+          { k: 'rotateSummaryLocalUrl', kw: '本地 兜底 ollama 地址 降级', t: 'str', label: '本地兜底 ollama 地址(主端点失败时走它, 默认 11434)', wide: true, def: 'http://127.0.0.1:11434' },
+          { k: 'rotateSummaryLocalModel', kw: '本地 兜底 模型 降级', t: 'str', label: '本地兜底模型(留空=按可用最大自动挑)', wide: true, def: '' },
+          { k: 'rotateSummaryTimeoutMs', kw: '超时 秒 卡住 回退', t: 'num', label: '摘要超时毫秒(超时立刻回退抽取式, 默认 20000)', def: 20000 },
+          { k: 'rotateSummaryKeepAlive', kw: '显存 卸载 保留 keep_alive', t: 'str', label: '摘要模型留显存多久(默认 10m, 0=跑完就卸)', def: '10m', hint: '降级顺序: 主端点(云端) → 本地 ollama 大模型 → 抽取式；每次走了哪条都会写进日志([summarize] path=…)。' },
+        ],
+      },
+      {
+        id: 'style', icon: '⑪', kw: '风格 去鱼味 去AI味 腔调 违禁词 词表 梗 梗指南 meme banned filler 说话', title: '风格层: 去鱼味 / 违禁词 / 梗指南',
+        desc: '治「鱼八股味、AI 味」：① 提示词侧给反例清单；② 出站把「首先/其次/综上所述/希望对你有帮助/很高兴为你/话不多说/值得一提的是/总的来说」这类八股腔、客服腔削掉（代码块/链接/图片标记一个都不动）。'
+          + '词表落在 {数据根}/.qqbot/style/（banned.json 违禁词、filler.json 八股词、memes.json 梗库），改文件即热加载，不用重启。'
+          + '梗指南默认关：开了只按当前情境挑 1~2 条塞进提示词，不贴切就不塞，免得硬玩梗。',
+        fields: [
+          { k: 'styleLayerOn', kw: '风格层 总开关 去鱼味 去AI味 开', t: 'bool', label: '开启风格层(默认开)', def: true },
+          { k: 'stylePostProcessOn', kw: '后处理 削腔 八股 客服腔 AI腔 出站', t: 'bool', label: '出站后处理: 削八股/客服/AI 腔(默认开)', def: true, hint: '只删腔调词，不按语义改写；代码块、行内代码、URL、[MEDIA:]/[STICKER:]/[rf:] 全部原样保护。全削没了会保留原文，不会吞消息。' },
+          { k: 'stylePromptOn', kw: '提示词 反例 清单 注入 守则', t: 'bool', label: '提示词侧去鱼味: 给反例清单(默认开)', def: true },
+          { k: 'styleKeepStreaming', kw: '流式 保留 streaming 代价', t: 'bool', label: '仍保留流式输出(默认关: 流式正文没法完整削腔)', def: false },
+          { k: 'styleDataDir', kw: '词表 目录 路径 data dir', t: 'str', label: '词表目录(默认 {数据根}/.qqbot/style)', wide: true, def: '' },
+          { k: 'bannedWordsExtra', kw: '违禁词 额外 补 自定义 禁用词', t: 'list', label: '额外违禁词(逗号分隔, 与 banned.json 合并)', wide: true, def: [] },
+          { k: 'memesOn', kw: '梗 梗指南 meme 玩梗 开', t: 'bool', label: '开启梗指南(默认开: 只在情境贴切时塞 1~2 条，宁缺毋滥)', def: true },
+          { k: 'memesMaxPerTurn', kw: '梗 条数 每轮 最多', t: 'num', label: '每轮最多注入几条梗(默认 1, 上限 3)', def: 1 },
+          {
+            k: 'memeRiskMax', kw: '梗 风险 慎用 阴阳 上限', t: 'radio', label: '梗的风险上限:', def: 'mid',
+            options: [
+              { v: 'low', label: '只用安全的(不阴阳)' },
+              { v: 'mid', label: '允许轻微阴阳(推荐)' },
+              { v: 'high', label: '全放(慎用)' },
+            ],
+          },
+          { k: 'note-style', t: 'note', label: '词表格式(改完保存即热加载)', hint: 'filler.json: {"softeners":[{"p":"首先，","to":""}]}\nbanned.json: {"banned":[{"w":"人工智能","to":"","mode":"strip"}]} (mode: replace 替换 / strip 删掉 / flag 只记账)\nmemes.json: {"memes":[{"id":"pofang","meme":"破防了","origin":"直播间梗","when":["绷不住","被戳中"],"risk":"low","tags":["情绪"]}]}' },
+        ],
+      },
+      {
+        id: 'local', icon: '⑫', kw: '本地模型 本地 模型 asr ocr tts 语音 识别 合成 出图 文生图 llm 显存 localai ollama strata comfyui sd 开关',
+        title: '⑫ 本地模型: ASR / OCR / TTS / LLM / 出图(默认全关)',
+        desc: '把本机跑得动的东西接成她的工具(local_asr / local_ocr / local_tts / local_llm / local_image / local_status / local_models)。'
+          + '最上面的「🗂 模型库」= 本机全部模型（语言/出图/生视频/音频）的唯一清单，也是「新模型该放哪」的说明书：'
+          + '放进去点「重新扫描」就能在这里选到，语言模型还能一键填进 Strata/ollama 栏位。'
+          + '默认全关 —— 一个都不开时这六个工具照样在, 但一调直接回「disabled」并告诉她来这儿开, 不连后端、不抢显存。'
+          + '要用哪个就开总开关 + 对应分开关, 保存后重启 qqbot 才生效。'
+          + '出图默认复用 draw 那套 sd_server(7861 / Counterfeit-V3), 没有就按需自动拉起; 探不到就报 image_backend_unavailable, 绝不返回假图。'
+          + 'LLM 可选 auto/localai/strata 35B/网关 8090/ollama; TTS 会先 /tts/unload?kill=1, 显存不够才停 strata。',
+        fields: [
+          { k: 'localModels.enabled', kw: '本地模型 总开关 总闸 开 关', t: 'bool', label: '开启本地模型总开关(默认关; 关=下面五个全都不生效)', def: false, hint: '关着时 local_* 六个工具全部直接返回 disabled, 不连任何后端。' },
+          { k: 'note-model-lib-top', t: 'note', label: '模型库已移到页面最上方', hint: '「🗂 模型库」现在是设置页第一张卡片（不用往下翻）：语言/出图/视频/音频一个清单，每个模型都有「启用/停用」开关，语言模型可一键填进下面的 Strata / ollama 栏位。' },
+          { k: 'localModels.asr', kw: 'asr 语音转文字 听写 whisper 语音', t: 'bool', label: '语音转文字 ASR(faster-whisper, localai /asr)', def: false },
+          { k: 'localModels.ocr', kw: 'ocr 图片识别 文字 截图 paddle', t: 'bool', label: '图片识别 OCR(PaddleOCR, localai /ocr)', def: false },
+          { k: 'localModels.tts', kw: 'tts 语音合成 说话 发声 朗读', t: 'bool', label: '语音合成 TTS(localai /tts; 会先 kill 旧 worker 腾显存)', def: false },
+          { k: 'localModels.llm', kw: 'llm 大模型 补写 扩写 翻译 本地', t: 'bool', label: '本地大模型 LLM(localai /llm → strata 35B → 网关 8090 → ollama)', def: false },
+          { k: 'localModels.image', kw: 'image 出图 文生图 画图 comfyui sd webui sdserver 画', t: 'bool', label: '文生图 Image(默认 sd_server 7861 / Counterfeit-V3)', def: false, hint: '她日常画图仍走 draw 工具; 这个是她自己调本地 SD 的后门。' },
+          { k: 'localModels.localaiUrl', kw: '地址 端口 8188 localai 端点', t: 'str', label: 'localai 地址(ASR/OCR/TTS/LLM 都走它, 默认 8188)', wide: true, def: 'http://127.0.0.1:8188' },
+          { k: 'localModels.ollamaUrl', kw: '地址 端口 11434 ollama 兜底', t: 'str', label: 'ollama 地址(LLM 兜底, 默认 11434)', wide: true, def: 'http://127.0.0.1:11434' },
+          { k: 'localModels.strataUrl', kw: '地址 端口 8080 strata v1 openai 兼容', t: 'str', label: 'Strata 地址(LLM 主力, 默认 8080/v1, 会自动补 /v1)', wide: true, def: 'http://127.0.0.1:8080/v1' },
+          { k: 'localModels.strataModel', kw: '模型 名字 35b qwen3 常驻 显存', t: 'str', label: 'Strata 模型名(调它时强制关思考)', wide: true, def: 'qwen3.6-35b-a3b-ud-q4_k_xl' },
+          { k: 'localModels.gatewayUrl', kw: '网关 8090 gateway 地址 openai 聚合', t: 'str', label: '网关地址(默认 8090/v1, 会自动补 /v1)', wide: true, def: 'http://127.0.0.1:8090/v1' },
+          { k: 'localModels.gatewayKey', kw: '网关 key 密钥 鉴权', t: 'str', label: '网关 key(Bearer)', wide: true, def: '' },
+          { k: 'localModels.gatewayModel', kw: '网关 模型 名字 local-auto', t: 'str', label: '网关模型名(留空=local-auto)', wide: true, def: '' },
+          {
+            k: 'localModels.llmBackend', kw: '后端 顺序 auto localai strata gateway 网关 ollama', t: 'radio', label: 'LLM 默认后端:', def: 'auto',
+            options: [
+              { v: 'auto', label: '自动依次试(推荐: localai→strata→网关→ollama)' },
+              { v: 'localai', label: '只走 localai /llm' },
+              { v: 'strata', label: '只走 Strata 35B(自动关思考)' },
+              { v: 'gateway', label: '只走网关 8090(带 key)' },
+              { v: 'ollama', label: '只走 ollama(需填模型名)' },
+            ],
+          },
+          { k: 'localModels.llmModel', kw: '模型 名字 ollama 必填', t: 'str', label: 'LLM 模型名(走 ollama 时必填)', wide: true, def: '' },
+          { k: 'localModels.llmTimeoutMs', kw: '超时 llm 120 冷启 35b', t: 'num', label: 'LLM 超时毫秒(默认 120000, 35B 冷启可能 60s+)', def: 120000 },
+          {
+            k: 'localModels.imageBackend', kw: '出图后端 toolkit ai-toolkit sdserver auto sdwebui comfyui', t: 'radio', label: '出图后端:', def: 'auto',
+            options: [
+              { v: 'toolkit', label: 'ai-toolkit 工具箱(FLUX Q8 画质档, 推荐)' },
+              { v: 'auto', label: '工具箱 → sd_server 7861 → 旧端口(逐级退化)' },
+              { v: 'sdserver', label: '只用 sd_server 7861(SD1.5, 快但画质一般)' },
+              { v: 'sdwebui', label: '只用 SD WebUI /sdapi' },
+              { v: 'comfyui', label: '只用 ComfyUI /prompt(扫 imagePorts)' },
+            ],
+          },
+          { k: 'localModels.toolkitPython', kw: 'python 解释器 ai-toolkit torch', t: 'str', label: 'ai-toolkit 的 python（留空=自动探测）', wide: true, def: '' },
+          { k: 'localModels.toolkitScript', kw: '脚本 ai-toolkit.py 路径 工具箱', t: 'str', label: 'ai-toolkit 脚本路径（留空=仓库内 scripts/ai-toolkit.py）', wide: true, def: '' },
+          {
+            k: 'localModels.toolkitImageModel', kw: '画质档 schnell dev dev8 krea qwen flux qwen-image', t: 'radio', label: '默认画质档:', def: 'krea',
+            options: [
+              { v: 'qwen', label: 'qwen=Qwen-Image-2512(20B DiT, 中文/画内文字/审美最强, 20步, ~12G)' },
+              { v: 'krea', label: 'krea Q8(28 步, FLUX 写实/电影感, 实测稳)' },
+              { v: 'dev8', label: 'dev Q8(24 步, 稳, 细节略平)' },
+              { v: 'dev', label: 'dev Q4(20 步, 省显存)' },
+              { v: 'schnell', label: 'schnell(4 步, 最快, 约 1 分钟)' },
+            ],
+          },
+          { k: 'localModels.toolkitTimeoutMs', kw: '超时 工具箱 出图', t: 'num', label: '工具箱出图超时毫秒(默认 900000)', def: 900000 },
+          { k: 'localModels.sdServerUrl', kw: 'sd_server 7861 出图 地址 draw', t: 'str', label: 'sd_server 地址(默认 7861)', wide: true, def: 'http://127.0.0.1:7861' },
+          { k: 'localModels.sdPython', kw: 'python 解释器 venv draw', t: 'str', label: 'sd_server 的 python(.venv-draw，留空=自动)', wide: true, def: '' },
+          { k: 'localModels.sdScript', kw: '脚本 sd_server.py 路径', t: 'str', label: 'sd_server 脚本路径（留空=仓库内 qqbot-mod/scripts）', wide: true, def: '' },
+          { k: 'localModels.sdModel', kw: '模型 权重 counterfeit safetensors 路径', t: 'str', label: 'SD 权重路径(safetensors 或 diffusers 目录)', wide: true, def: '' },
+          { k: 'localModels.sdWidth', kw: '宽 尺寸 768 出图', t: 'num', label: '出图默认宽(≥512, 默认 768)', def: 768 },
+          { k: 'localModels.sdHeight', kw: '高 尺寸 768 出图', t: 'num', label: '出图默认高(≥512, 默认 768)', def: 768 },
+          { k: 'localModels.sdSteps', kw: '步数 steps 24', t: 'num', label: '出图默认步数(默认 24)', def: 24 },
+          { k: 'localModels.sdBootWaitMs', kw: '等 sd_server 就绪 超时 加载', t: 'num', label: '等 sd_server 就绪上限毫秒(默认 180000)', def: 180000 },
+          { k: 'localModels.computeUrl', kw: '算力面板 8199 停 strata 腾显存', t: 'str', label: '算力面板地址(默认 8199, 用来停 strata)', wide: true, def: 'http://127.0.0.1:8199' },
+          { k: 'localModels.imageNeedVramMb', kw: '显存 出图 需要 7000', t: 'num', label: '出图前空闲显存门槛 MB(默认 7000, 不够先停 strata)', def: 7000 },
+          { k: 'localModels.ttsNeedVramMb', kw: '显存 tts 需要 7000', t: 'num', label: 'TTS 前空闲显存门槛 MB(默认 7000, 不够先停 strata)', def: 7000 },
+          { k: 'localModels.ttsIdleUnload', kw: 'tts 用完卸载 显存 还回去', t: 'bool', label: 'TTS 合成完立即卸载 worker(默认关; 开=每次多等加载)', def: false },
+          { k: 'localModels.imagePorts', kw: '端口 出图 8188 8189 7860 探测', t: 'str', label: '旧出图端口(逗号分隔, auto 兜底用)', wide: true, def: '8188,8189,7860' },
+          { k: 'localModels.comfyCheckpoint', kw: 'comfyui checkpoint 模型 safetensors', t: 'str', label: 'ComfyUI checkpoint 文件名', wide: true, def: 'v1-5-pruned-emaonly.safetensors' },
+          { k: 'localModels.timeoutMs', kw: '超时 秒 60 普通', t: 'num', label: '普通能力超时毫秒(默认 60000)', def: 60000 },
+          { k: 'localModels.heavyTimeoutMs', kw: '超时 秒 300 出图 重 tts', t: 'num', label: '出图/TTS/重任务超时毫秒(默认 300000)', def: 300000 },
+          { k: 'localModels.vramGuardNote', kw: '显存 20.5g 35b 抢卡 守卫 提示', t: 'str', label: '显存守卫提示语(local_status 会原样回给她)', wide: true, def: '显存守卫：Strata 35B 常驻约占 20.5G；TTS 约 5.2G、SD 约 3-6G，冲突时先 /tts/unload?kill=1 或停 strata，别和 35B 抢卡' },
+          { k: 'note-local', t: 'note', label: '改完要重启', hint: '开关和端点改动保存后需要重启 qqbot(DSH 重载插件)才生效; 只改提示语(vramGuardNote)不用。\nTTS 会先 POST /tts/unload?kill=1 再合成, 显存不够时经 8199 停 strata(不自动重启); 样例见 F:\\qqbot\\out\\_samples\\。' },
+        ],
+      },
+      {
+        id: 'features', icon: '⑬', kw: '功能开关 模块开关 模块中心 总闸 开 关 停用 关闭 画图 语音 记忆 直播 b站 主动 分享 本地代答 搭话 陪玩 桌宠 创作台 面试官 modules',
+        title: '⑬ 模块中心: 每个模块一个总闸（立刻生效）',
+        desc: '模块清单在 config/modules.json（前后端唯一来源）：这一页、浮窗标签、host 的 /modules 路由都读它，加功能只改注册表。'
+          + '关掉某个模块 ⇒ 它整块不工作，浮窗里对应的标签**一起消失**（不是置灰），不在后台偷偷占显存/发东西。'
+          + '开启状态写在各自扩展的 enabled 字段（draw/voice/memory/live/bili-ops/alive/share/local-llm），'
+          + '没有扩展配置文件的模块（视频创作台 / 桌宠 / 小游戏 / 面试官）记在 {数据根}/.qqbot/modules.state.json。'
+          + '改完**立刻生效**，不用重启；「恢复默认」按注册表里的默认值一键回到出厂状态。'
+          + '本地模型的细分闸门在 ⑫ 的第一行。',
+        fields: [
+          { k: 'custom-feature-switches', t: 'custom', label: '模块总闸', render: function () { return h(FeatureSwitches, null) } },
+        ],
+      },
+      {
+        id: 'inject', icon: '⑭', kw: '注入 上下文 记忆 性格 印象 世界书 违禁词 屏蔽词 禁用词 缓存 清理 token inject banned persona',
+        title: '⑭ 上下文注入 / 违禁词 / 缓存清理',
+        desc: '这一页决定「每轮到底往她脑子里塞什么」：'
+          + '长期记忆、印象熟识度、世界书、旧识画像、说话习惯、心情、约定、反重复、表情包提醒、情绪回响、信条 —— 每类一个勾，不勾就永远不注入。'
+          + '默认策略：新会话第一条把勾选的块整套注入一次，之后只发变化（增量），性格/印象默认一个会话只强调一次，避免每轮重复烧 token。'
+          + '下方还能加「她绝不会说出口的违禁词」（立即热加载），以及清理截图/OCR/转码这类过期过程文件（模型权重、记忆库、聊天台账不动）。',
+        fields: [
+          { k: 'custom-inject', t: 'custom', label: '注入与清理', render: function (ctx) { return h(ContextInjectPanel, { key: 'ci-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
+        ],
+      },
     ]
 
     // 分区导航的短名(完整标题太长)
-    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理' }
+    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', rotate: '⑩ 换档记忆', style: '⑪ 风格与梗', local: '⑫ 本地模型', features: '⑬ 模块中心', inject: '⑭ 注入/清理' }
 
     // ── 搜索（2026-10-10 主人定）：上栏=精确(字面)，下栏=模糊/语义 ───────────────
     // 语义侧**程序算**、零依赖、离线即时：字符 bigram ＋ IDF 加权余弦；
@@ -576,6 +751,591 @@ window.__ModuleLoader__.load({
       return h('div', null, body, h(HintBlock, { text: f.hint }))
     }
 
+    // ── 模型库（2026-11-27）：本机全部模型的唯一清单 ──────────────────────────
+    // 数据来自 host 的 /api/qqbot-settings/models/registry（背后是 scripts/model-registry.py），
+    // 语言/出图/生视频/音频/OCR 一个入口，顺带把"新模型该放哪"直接写在面板上。
+    // 只有**真能生效**的项才给「填入」按钮（语言→strataModel/llmModel，出图→四档画质键），
+    // 其他只给路径，避免出现"点了也没用"的假按钮。
+    var IMAGE_TIER_OF = {
+      'qwen-image-2512-Q4_K_M': 'qwen',
+      'qwen-image-2512-Q5_K_M': 'qwen',
+      'qwen-image-2512-Q6_K': 'qwen',
+      'flux1-krea-dev-Q8_0': 'krea',
+      'flux1-dev-Q8_0': 'dev8',
+      'flux1-dev-Q4_K_S': 'dev',
+      'flux1-schnell-Q6_K': 'schnell',
+    }
+    var KIND_LABEL = { llm: '🧠 语言模型', image: '🎨 出图', video: '🎬 生视频', audio: '🎤 音频/语音', ocr: '🔎 OCR' }
+    function ModelLibrary(props) {
+      var ctx = props.ctx
+      var [d, setD] = useState(null)
+      var [err, setErr] = useState('')
+      var [busy, setBusy] = useState(false)
+      var [tip, setTip] = useState('')
+      function load(refresh) {
+        setBusy(true)
+        fetch('/api/qqbot-settings/models/registry' + (refresh ? '?refresh=1' : ''), { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (j) {
+            if (j && j.ok) { setD(j); setErr('') } else { setErr((j && (j.error || j.hint)) || '读取失败') }
+          })
+          .catch(function (e) { setErr(String((e && e.message) || e)) })
+          .then(function () { setBusy(false) })
+      }
+      useEffect(function () { load(false) }, [])
+      function fill(k, v) {
+        ctx.set(k, v)
+        setTip('已填入 ' + k + ' = ' + v + '（记得点下面的保存）')
+      }
+      function toggle(r) {
+        var next = !r.enabled
+        setBusy(true)
+        fetch('/api/qqbot-settings/models/enable', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ id: r.id, enabled: next }),
+        }).then(function (x) { return x.json().catch(function () { return null }) }).then(function (j) {
+          if (!j || !j.ok) { setErr((j && (j.error || j.hint)) || '切换失败'); return }
+          setD(function (prev) {
+            if (!prev) return prev
+            var ms = (prev.models || []).map(function (m) { return m.id === r.id ? Object.assign({}, m, { enabled: next }) : m })
+            return Object.assign({}, prev, { models: ms })
+          })
+          setTip((next ? '已启用 ' : '已停用 ') + (r.display || r.id) + '（dsh / qqbot / 工具箱共用这张表）')
+        }).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy(false) })
+      }
+      function enableAll() {
+        setBusy(true)
+        fetch('/api/qqbot-settings/models/enable', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ all: true }),
+        }).then(function (x) { return x.json() }).then(function (j) {
+          if (j && j.ok) load(false); else setErr((j && j.error) || '操作失败')
+        }).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy(false) })
+      }
+      var btn = { fontSize: 11, padding: '1px 8px', marginLeft: 6, cursor: 'pointer' }
+      var head = h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', margin: '4px 0 8px' } },
+        h('b', { style: { fontSize: 13 } }, '🗂 模型库（本机全部模型）'),
+        h('span', { style: { fontSize: 12, color: T.text3 } },
+          d ? ('共 ' + (d.models || []).length + ' 个 · 启用 ' + ((d.enabled_counts && d.enabled_counts.on) || 0) + ' · 合计 ' + d.total_gb + 'GB · ' + (d.source === 'scan' ? '刚扫的' : '缓存'))
+            : (busy ? '读取中…' : '')),
+        h('button', { style: btn, className: 'qqs-btn', onClick: function () { load(true) }, disabled: busy }, busy ? '扫描中…' : '🔄 重新扫描'),
+        h('button', { style: btn, className: 'qqs-btn', onClick: enableAll, disabled: busy }, '✅ 全部启用'),
+        tip ? h('span', { style: { fontSize: 11, color: T.success } }, tip) : null)
+      if (err) {
+        return h('div', null, head, h('div', { style: { fontSize: 12, color: T.danger, lineHeight: 1.7 } },
+          '读不到模型注册表：' + err,
+          h('div', { style: { color: T.text3, marginTop: 4 } }, '在仓库根跑一次：E:\\Anaconda\\envs\\ai25\\python.exe scripts\\model-registry.py --write，然后点「重新扫描」')))
+      }
+      if (!d) return h('div', null, head, h('div', { style: { fontSize: 12, color: T.text3 } }, '读取中…'))
+      var byKind = {}
+      ;(d.models || []).forEach(function (m) { (byKind[m.kind] = byKind[m.kind] || []).push(m) })
+      var order = ['llm', 'image', 'video', 'audio', 'ocr'].filter(function (k) { return byKind[k] })
+      var sections = order.map(function (k) {
+        var rows = byKind[k]
+        return h('div', { key: k, style: { margin: '10px 0 0' } },
+          h('div', { style: { fontSize: 12, fontWeight: 600, color: T.text2, margin: '6px 0 4px' } }, (KIND_LABEL[k] || k) + '（' + rows.length + '）'),
+          h(DataTable, {
+            rows: rows,
+            cols: [
+              {
+                key: 'display', title: '模型（真名）', render: function (v, r) {
+                  var name = v || r.id
+                  return h('div', { title: r.path },
+                    h('div', { style: { fontWeight: 600, color: r.enabled === false ? T.text3 : T.text, textDecoration: r.enabled === false ? 'line-through' : 'none' } }, name),
+                    h('div', { style: { fontSize: 10, color: T.text3 } }, r.id + (r.parts > 1 ? ' · ' + r.parts + ' 片' : '') + (r.enabled === false ? ' · 已停用' : '')))
+                },
+              },
+              { key: 'role', title: '用途', width: 96, render: function (v) { return h('span', { style: { fontSize: 11, color: T.text2 } }, v || '') } },
+              { key: 'backend', title: '后端', width: 66 },
+              { key: 'size_gb', title: 'GB', width: 52 },
+              { key: 'quant', title: '量化', width: 58 },
+              {
+                key: '_act', title: '操作', width: 186, render: function (v, r) {
+                  var out = []
+                  out.push(h('button', { key: 'tg', className: 'qqs-btn', style: btn, onClick: function () { toggle(r) } }, r.enabled === false ? '启用' : '停用'))
+                  if (k === 'llm' && r.backend === 'strata') {
+                    out.push(h('button', { key: 'st', className: 'qqs-btn', style: btn, onClick: function () { fill('localModels.strataModel', r.id) }, title: '填进「Strata 模型名」，保存后用它当本地大模型' }, '设为 Strata'))
+                  }
+                  if (k === 'llm' && r.backend === 'ollama') {
+                    out.push(h('button', { key: 'ol', className: 'qqs-btn', style: btn, onClick: function () { fill('localModels.llmModel', r.id) } }, '设为 ollama'))
+                  }
+                  if (k === 'image' && IMAGE_TIER_OF[r.id]) {
+                    out.push(h('button', { key: 'im', className: 'qqs-btn', style: btn, onClick: function () { fill('localModels.toolkitImageModel', IMAGE_TIER_OF[r.id]) } }, '设为 ' + IMAGE_TIER_OF[r.id]))
+                  }
+                  return h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 2 } }, out)
+                },
+              },
+            ],
+          }))
+      })
+      var guide = d.placement || {}
+      var guideBox = h('div', { style: { marginTop: 12, padding: '8px 10px', background: T.cardHi, border: '1px solid ' + T.borderLight, borderRadius: T.radius } },
+        h('div', { style: { fontSize: 12, fontWeight: 600, color: T.text2, marginBottom: 4 } }, '新模型放哪（放进去重新扫描就能选到）'),
+        Object.keys(guide).map(function (k2) {
+          return h('div', { key: k2, style: { fontSize: 11, color: T.text3, lineHeight: 1.75 } },
+            h('span', { style: { color: T.primary, fontFamily: 'monospace' } }, '.models/' + k2), ' — ' + guide[k2])
+        }),
+        h('div', { style: { fontSize: 11, color: T.text3, marginTop: 6, lineHeight: 1.75 } },
+          '⚠️ 出图/生视频模型必须落在上面列出的子目录名里（unet / checkpoints / clip / text_encoders / vae / loras），'
+          + 'ComfyUI 的 extra_model_paths.yaml 只认这些名字；语言模型只要 GGUF 放 llm/gguf 就会被扫到，'
+          + 'ollama 的模型由 OLLAMA_MODELS=F:\\qqbot\\.models\\llm\\ollama 统一管。'),
+        h('div', { style: { fontSize: 11, color: T.text3, marginTop: 6, lineHeight: 1.75 } },
+          '🔌 外部客户端（DSH / LM Studio / 任意 OpenAI 兼容）接本地模型：把 Base URL 填 ',
+          h('span', { style: { fontFamily: 'monospace', color: T.primary } }, 'http://127.0.0.1:8090/v1'),
+          '、API Key 留空即可（2026-11-29 起不再写死：自动读本机 services/gateway/clients.json，'
+          + '或在下面「网关 key」里手填；也能用环境变量 QQBOT_GATEWAY_KEY），模型名用 ',
+          h('span', { style: { fontFamily: 'monospace', color: T.primary } }, 'companion'),
+          '（35B 陪伴）/ ',
+          h('span', { style: { fontFamily: 'monospace', color: T.primary } }, 'coder'),
+          '（Qwen3.8-Flash-Next）/' + 'local-auto（自动挑）。网关 8090 起来后三条都在。'))
+      return h('div', null, head, sections, guideBox)
+    }
+
+    // ── 模型中心（2026-11-29）────────────────────────────────────────────────
+    // 主人最痛的一条："我下了一堆模型，面板里只能选 8b / 0.5b，一个都选不了。"
+    // 根因是三个下拉各读各的数据源，而且只读 ollama 的 /api/tags。现在：
+    //   · 选项来自 host 的 /models/choices（注册表 → "真能生效的选项"，含 strata 35B）
+    //   · 选择写回 host 的 /models/pick（host 决定落 local-llm-config.json 还是 draw-config.json）
+    //   · 语音复用 tts-engines（方案 + 音色 + 试听），和浮窗同一套接口
+    // 这里不做任何"猜 provider/端口"的事，全部由 host 返回的 apply/note 决定。
+    var MC_SEL = { flex: 1, minWidth: 220, padding: '4px 8px', fontSize: T.fsSm, border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card, color: T.text }
+    function ModelCenter() {
+      var [d, setD] = useState(null)
+      var [tts, setTts] = useState(null)
+      var [err, setErr] = useState('')
+      var [busy, setBusy] = useState('')
+      var [tip, setTip] = useState('')
+      var [aud, setAud] = useState('')
+      var [audErr, setAudErr] = useState('')
+      var [sel, setSel] = useState({ llm: '', image: '', engine: '', voice: '' })
+      var [style, setStyle] = useState(null)   // 画风后缀（风格统一）：null=还没读出来
+      var [showAll, setShowAll] = useState(false) // 是否显示「不可用」模型（默认关，见 groupedSelect）
+
+      function load() {
+        setBusy('load')
+        Promise.all([
+          fetch('/api/qqbot-settings/models/choices', { credentials: 'same-origin' }).then(function (r) { return r.json() }),
+          fetch('/api/qqbot-settings/tts-engines', { credentials: 'same-origin' }).then(function (r) { return r.json() }).catch(function () { return null }),
+        ]).then(function (arr) {
+          var c = arr[0], t = arr[1]
+          if (c && c.ok) {
+            setD(c); setErr('')
+            setSel(function (s) { return Object.assign({}, s, { llm: s.llm || (c.llm && c.llm.current) || '', image: s.image || (c.image && c.image.current) || '' }) })
+            setStyle(function (s) { return s === null ? String((c.image && c.image.style && c.image.style.suffix) || '') : s })
+          } else setErr((c && (c.error || c.hint)) || '读取失败')
+          if (t && t.ok) {
+            setTts(t)
+            var curE = (t.current && t.current.engine) || 'gsv'
+            setSel(function (s) { return Object.assign({}, s, { engine: s.engine || curE, voice: s.voice || (t.current && t.current.voice) || '' }) })
+          }
+        }).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy('') })
+      }
+      useEffect(function () { load() }, [])
+
+      function pickModel(kind) {
+        var id = sel[kind]
+        if (!id) { setTip('先在下拉里选一个'); return }
+        setBusy(kind); setTip(''); setErr('')
+        fetch('/api/qqbot-settings/models/pick', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ kind: kind, id: id }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          if (!j || !j.ok) { setErr((j && j.error) || '切换失败'); return }
+          setTip('✓ ' + (j.note || '已切换') + '（' + JSON.stringify(j.applied || {}) + '）')
+          load()
+        }).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy('') })
+      }
+      function saveVoice() {
+        var eng = sel.engine || ''
+        if (!eng) { setTip('先选语音方案'); return }
+        setBusy('voice'); setTip(''); setErr('')
+        fetch('/api/qqbot-settings/tts-engines', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ engine: eng, voice: sel.voice || '' }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          if (!j || !j.ok) { setErr((j && j.error) || '保存失败'); return }
+          setTip('✓ 语音已切到 ' + eng + (sel.voice ? ' / ' + sel.voice : '') + (j.note ? '（' + j.note + '）' : '') + ' · 下一条生效')
+          load()
+        }).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy('') })
+      }
+      function saveStyle() {
+        setBusy('style'); setTip(''); setErr('')
+        fetch('/api/qqbot-settings/models/pick', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ kind: 'image', id: 'style', styleSuffix: String(style || '') }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          if (!j || !j.ok) { setErr((j && j.error) || '保存失败'); return }
+          setTip('✓ ' + (j.note || '画风已更新'))
+        }).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy('') })
+      }
+      function audition() {
+        var v = sel.voice
+        if (!v) { setTip('先选音色'); return }
+        if (sel.engine === 'edge') { setAudErr('edge 是云端音色，服务器上没有本地样本可试听；切到本地方案（gsv/index/…）才能试听'); return }
+        setBusy('aud'); setAud(''); setAudErr('')
+        fetch('/api/qqbot-settings/tts-preview', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ voice: v, engine: sel.engine || '' }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          if (j && j.ok && j.url) { setAud(j.url); setTip('▶ 正在播放 ' + v + (j.cached ? '（预录样本，秒播）' : '')) }
+          else setAudErr((j && (j.error || j.hint)) || '合成失败（本地适配层没起？）')
+        }).catch(function (e) { setAudErr(String((e && e.message) || e)) }).then(function () { setBusy('') })
+      }
+
+      function groupedSelect(options, value, onChange, placeholder, filterOff) {
+        var groups = []
+        var byG = {}
+        var list = (options || [])
+        // 2026-12-01：语言模型下拉默认不列「不可用」的（本机没下载/没起的），
+        //   否则一屏十几条灰的，真正能选的只有两三个。选中项无论可用与否都保留。
+        if (filterOff && !showAll) {
+          list = list.filter(function (o) { return o.ready || o.id === value })
+        }
+        ;(list || []).forEach(function (o) {
+          var g = o.group || '其他'
+          if (!byG[g]) { byG[g] = []; groups.push(g) }
+          byG[g].push(o)
+        })
+        return h('select', { style: MC_SEL, value: value || '', onChange: function (e) { onChange(e.target.value) } },
+          h('option', { value: '' }, placeholder || '(未选)'),
+          groups.map(function (g) {
+            return h('optgroup', { key: g, label: g + '（' + byG[g].filter(function (o) { return o.ready }).length + ' 可选）' },
+              byG[g].map(function (o) {
+                var suffix = o.ready
+                  ? ((o.sizeGb ? ' · ' + o.sizeGb + 'GB' : '') + (o.quant ? ' · ' + o.quant : ''))
+                  : ' · 不可选（' + (o.note || '') + '）'
+                return h('option', { key: o.id, value: o.id, disabled: !o.ready }, o.label + suffix)
+              }))
+          }))
+      }
+      function row(label, sub, children) {
+        return h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 10, padding: '7px 0', borderBottom: '1px solid ' + T.borderLight, flexWrap: 'wrap' } },
+          h('div', { style: { width: 130, flexShrink: 0, paddingTop: 3 } },
+            h('div', { style: { fontSize: T.fsSm, fontWeight: 600, color: T.text } }, label),
+            sub ? h('div', { style: { fontSize: 10, color: T.text3, lineHeight: 1.5 } }, sub) : null),
+          h('div', { style: { flex: 1, minWidth: 260, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } }, children))
+      }
+
+      var head = h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', margin: '0 0 6px' } },
+        h('b', { style: { fontSize: 13 } }, '🎛 模型中心（选谁来回话 / 谁来画图 / 语音怎么读）'),
+        h('span', { style: { fontSize: 11, color: T.text3 } }, d ? ('注册表 ' + d.registry.total + ' 个模型 · ' + (d.registry.root || '') + ' · ollama ' + (d.ollama.up ? d.ollama.count + ' 个在线' : '离线') + ' · 网关 ' + (d.gateway && d.gateway.port) + (d.gateway && d.gateway.up ? ' 在线' : ' 离线') + (d.registry.stale ? ' · 用的是缓存' : '')) : '读取中…'),
+        h(SButton, { variant: 'ghost', size: 'sm', disabled: busy === 'load', onClick: load }, busy === 'load' ? '读取中…' : '🔄 刷新'))
+      if (err) return h('div', null, head, h(StatusBar, { tone: 'danger' }, '模型清单读不到：' + err + '（host 没重启时这两个接口不存在；也可能是注册表还没生成）'))
+      if (!d) return h('div', null, head, h('div', { style: { fontSize: 12, color: T.text3 } }, '读取中…'))
+
+      var llmCur = (d.llm.options || []).find(function (o) { return o.id === d.llm.current })
+      var imgCur = (d.image.options || []).find(function (o) { return o.id === d.image.current })
+      var engines = (tts && tts.engines) || []
+      var curEngine = engines.find(function (e) { return e.id === sel.engine })
+      var voiceList = (curEngine && curEngine.voices) || []
+      var curRaw = d.llm.currentRaw || {}
+
+      return h('div', null,
+        head,
+        h('div', { style: { fontSize: 11, color: T.text3, lineHeight: 1.6, margin: '0 0 6px' } },
+          '这里选的是真正生效的配置（host 会写进 local-llm-config.json / draw-config.json），不是摆设。'
+          + '当前代答：' + (llmCur ? llmCur.label : (curRaw.model || '未设')) + '（' + (curRaw.provider || '?') + ' · ' + (curRaw.baseUrl || '?') + '）'
+          + ' ｜ 当前画图档：' + (imgCur ? imgCur.label : '未设')),
+        row('谁来回话', '本地代答（零 token）', [
+          groupedSelect(d.llm.options, sel.llm, function (v) { setSel(function (s) { return Object.assign({}, s, { llm: v }) }) }, '(默认 dolphin3:8b)', true),
+          h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'llm', onClick: function () { pickModel('llm') } }, busy === 'llm' ? '切换中…' : '应用'),
+          (d.llm.options || []).some(function (o) { return !o.ready })
+            ? h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: T.text3, cursor: 'pointer' }, title: '默认只列本机真能跑的；勾上才显示没下载/没起的条目' },
+                h('input', { type: 'checkbox', checked: showAll, onChange: function (e) { setShowAll(!!e.target.checked) } }),
+                '显示不可用（' + (d.llm.options || []).filter(function (o) { return !o.ready }).length + '）')
+            : null,
+        ]),
+        row('谁来画图', 'ComfyUI 画质档', [
+          groupedSelect(d.image.options, sel.image, function (v) { setSel(function (s) { return Object.assign({}, s, { image: v }) }) }, '(用 draw-config 里当前档)'),
+          h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'image', onClick: function () { pickModel('image') } }, busy === 'image' ? '切换中…' : '应用'),
+        ]),
+        row('画风统一', '所有出图共用的后缀', [
+          h('input', {
+            className: 'qqs-inp', style: { flex: 1, minWidth: 220, padding: '4px 8px', fontSize: T.fsSm },
+            placeholder: ', anime illustration, best quality, clean line art…',
+            value: style === null ? '' : style,
+            onChange: function (e) { setStyle(e.target.value) },
+          }),
+          h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'style', onClick: saveStyle }, busy === 'style' ? '保存中…' : '保存画风'),
+        ]),
+        row('谁来生视频', '暂只读（写在 gen-video.py）', [
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            ((d.video && d.video.options) || []).length
+              ? d.video.options.map(function (v) {
+                return h('span', { key: v.id, title: v.note, style: { fontSize: 11, color: T.text2, background: T.cardHi, border: '1px solid ' + T.border, borderRadius: 4, padding: '2px 8px' } }, v.label + (v.sizeGb ? ' · ' + v.sizeGb + 'GB' : ''))
+              })
+              : h('span', { style: { fontSize: 11, color: T.text3 } }, '注册表里没扫到生视频主模型')),
+        ]),
+        row('语音怎么读', 'TTS 方案 + 音色', [
+          h('select', {
+            style: Object.assign({}, MC_SEL, { minWidth: 180 }), value: sel.engine || '',
+            onChange: function (e) { setSel(function (s) { return Object.assign({}, s, { engine: e.target.value, voice: '' }) }) },
+          },
+            h('option', { value: '' }, '(未选)'),
+            engines.map(function (e) {
+              return h('option', { key: e.id, value: e.id }, e.label + (e.up ? ' · 在线' : ' · 没起') + (e.sizeGB ? ' · ' + e.sizeGB + 'GB' : ''))
+            })),
+          h('select', {
+            style: Object.assign({}, MC_SEL, { minWidth: 170 }), value: sel.voice || '',
+            onChange: function (e) { setSel(function (s) { return Object.assign({}, s, { voice: e.target.value }) }) },
+          },
+            h('option', { value: '' }, '(用该方案的默认音色)'),
+            voiceList.map(function (v) { return h('option', { key: v, value: v }, v) })),
+          h(SButton, { variant: 'ghost', size: 'sm', disabled: busy === 'aud', onClick: audition }, busy === 'aud' ? '合成中…' : '▶ 试听'),
+          h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'voice', onClick: saveVoice }, busy === 'voice' ? '保存中…' : '保存'),
+        ]),
+        aud ? h('audio', { controls: true, autoPlay: true, src: aud, style: { width: '100%', marginTop: 6 } }) : null,
+        audErr ? h(StatusBar, { tone: 'warn' }, '试听失败：' + audErr + '（本地适配层 9881 没起时先切 edge）') : null,
+        tip ? h('div', { style: { fontSize: 11, color: T.success, lineHeight: 1.6, marginTop: 6 } }, tip) : null,
+        h('div', { style: { fontSize: 10, color: T.text3, lineHeight: 1.6, marginTop: 6 } },
+          '为什么有些模型是灰的：strata 模型要先写进 services/compute/strata-serve-*.json 的 model_name 才能被网关调用；'
+          + '单文件 GGUF 要先 ollama create 导入；出图模型只要有权重就能选（会自动建一档）。'
+          + '模型启停与全部清单在下面「🗂 模型库」。'))
+    }
+
+    // ── 模块中心（2026-11-28 v2）：qqbot 各模块的总闸 ─────────────────────────
+    // 数据来自 host 的 /api/qqbot-settings/modules（= config/modules.json 唯一注册表）：
+    //   清单 / 分组 / 顺序 / 默认值 / "关掉之后的实际后果" 全在注册表里声明，
+    //   这一页只负责渲染，不再硬编码任何能力名（加功能只改 modules.json）。
+    // 设计参考：VS Code contributes.configuration（声明式 + 分组 + 顺序）、
+    //   Home Assistant config entry（默认关闭 / 可卸载）、GitLab feature management（写明启停后果）。
+    function FeatureSwitches() {
+      var [d, setD] = useState(null)
+      var [err, setErr] = useState('')
+      var [busy, setBusy] = useState('')
+      var [q, setQ] = useState('')
+      // 2026-12-01 主人反馈「这一页内容重复、冗余堆积」：每个模块的长说明 + 启停后果
+      //   默认收起，只留「名字 + 状态 + 开关」；点名字才展开那块长文案。
+      var [openIds, setOpenIds] = useState({})
+      function load() {
+        fetch('/api/qqbot-settings/modules', { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (j) { if (j && j.ok) setD(j); else setErr((j && j.error) || '读取失败') })
+          .catch(function (e) { setErr(String((e && e.message) || e)) })
+      }
+      useEffect(load, [])
+      function applyOne(f, want) {
+        return fetch('/api/qqbot-settings/modules', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ id: f.id, enabled: want }),
+        }).then(function (x) { return x.json().catch(function () { return null }) }).then(function (j) {
+          if (!j || !j.ok) throw new Error((j && j.error) || '切换失败')
+          setD(function (prev) {
+            if (!prev) return prev
+            return Object.assign({}, prev, {
+              modules: (prev.modules || []).map(function (x) { return x.id === f.id ? Object.assign({}, x, { enabled: want }) : x }),
+            })
+          })
+        })
+      }
+      function toggle(f) {
+        if (!f.toggleable) return
+        setBusy(f.id); setErr('')
+        applyOne(f, !f.enabled).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy('') })
+      }
+      // 恢复注册表默认：只对"可开关且当前值≠默认值"的模块发请求，一个个来（避免并发写同一份配置）
+      function restoreDefaults() {
+        var mods = (d && d.modules) || []
+        var todo = mods.filter(function (f) { return f.toggleable && f.enabled !== f.default })
+        if (!todo.length) { setErr(''); return }
+        setBusy('__all__'); setErr('')
+        todo.reduce(function (p, f) {
+          return p.then(function () { return applyOne(f, f.default) })
+        }, Promise.resolve()).catch(function (e) { setErr(String((e && e.message) || e)) }).then(function () { setBusy('') })
+      }
+      if (err && !d) return h('div', { style: { fontSize: 12, color: T.danger } }, '模块开关读取失败：' + err + '（host 还没重启？重启 DSH 后 /api/qqbot-settings/modules 才存在）')
+      if (!d) return h('div', { style: { fontSize: 12, color: T.text3 } }, '读取中…')
+      var mods = d.modules || []
+      var groups = d.groups && d.groups.length ? d.groups : [{ id: 'core', name: '全部' }]
+      var t = q.trim().toLowerCase()
+      var shown = t ? mods.filter(function (m) {
+        return ((m.name || '') + ' ' + (m.desc || '') + ' ' + m.id).toLowerCase().indexOf(t) >= 0
+      }) : mods
+      var onCount = mods.filter(function (m) { return m.enabled }).length
+      return h('div', null,
+        err ? h(StatusBar, { tone: 'danger' }, err) : null,
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '0 0 6px' } },
+          h('input', {
+            className: 'qqs-inp', placeholder: '搜模块（画图 / 直播 / 记忆…）', value: q,
+            onChange: function (e) { setQ(e.target.value) },
+            style: { flex: 1, minWidth: 180, padding: '4px 8px', fontSize: T.fsSm },
+          }),
+          h('span', { style: { fontSize: 11, color: T.text3 } }, onCount + ' / ' + mods.length + ' 已开'),
+          h(SButton, { variant: 'ghost', size: 'sm', disabled: busy === '__all__', onClick: restoreDefaults }, busy === '__all__' ? '恢复中…' : '恢复默认')),
+        h('div', { style: { fontSize: 11, color: T.text3, margin: '0 0 8px', lineHeight: 1.6 } },
+          '清单：config/modules.json（唯一来源）。改完立刻生效，不用重启；关掉的模块连浮窗标签一起消失。'),
+        shown.length === 0 ? h(Empty, { icon: '🔍', text: '没有匹配的模块' }) : null,
+        groups.map(function (g) {
+          var list = shown.filter(function (m) { return (m.group || 'core') === g.id })
+          if (!list.length) return null
+          return h('div', { key: g.id, style: { margin: '4px 0 14px' } },
+            h('div', { style: { fontSize: 12, fontWeight: 700, color: T.text2, margin: '0 0 2px' } }, (g.icon ? g.icon + ' ' : '') + (g.name || g.id)),
+            g.desc ? h('div', { style: { fontSize: 10, color: T.text3, margin: '0 0 4px', lineHeight: 1.5 } }, g.desc) : null,
+            list.map(function (f) {
+              var on = !!f.enabled
+              var locked = !f.toggleable
+              var external = f.managed === 'external'
+              var badge = locked
+                ? (external ? '外部插件' : '基础能力')
+                : null
+              return h('div', { key: f.id, style: { display: 'flex', alignItems: 'flex-start', gap: 10, padding: '7px 8px', borderBottom: '1px solid ' + T.borderLight, opacity: locked ? .8 : 1 } },
+                h('span', { style: { fontSize: 16, flexShrink: 0, opacity: on ? 1 : .45 } }, f.icon || '▫'),
+                h('span', { style: { width: 7, height: 7, borderRadius: '50%', marginTop: 6, background: on ? T.success : T.text3, flexShrink: 0 } }),
+                h('div', { style: { flex: 1, minWidth: 0 } },
+                  h('div', {
+                    onClick: function () {
+                      setOpenIds(function (m) { var n = Object.assign({}, m); n[f.id] = !m[f.id]; return n })
+                    },
+                    title: '点一下展开/收起这个模块的说明',
+                    style: { fontSize: 13, color: T.text, fontWeight: on ? 600 : 400, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, cursor: 'pointer', userSelect: 'none' },
+                  },
+                    h('span', null, f.name),
+                    badge ? h('span', { style: { fontSize: 10, color: T.text3, border: '1px solid ' + T.border, borderRadius: 4, padding: '0 4px' } }, badge) : null,
+                    (!on && (f.dock || []).length) ? h('span', { style: { fontSize: 10, color: T.warn, background: T.warnBg, border: '1px solid ' + T.warn + '44', borderRadius: 4, padding: '0 4px' } }, '浮窗已隐藏') : null,
+                    h('span', { style: { fontSize: 10, color: T.text3, fontWeight: 400 } }, openIds[f.id] ? '收起 ▴' : '说明 ▾')),
+                  openIds[f.id]
+                    ? h('div', null,
+                        h('div', { style: { fontSize: 11, color: T.text3, lineHeight: 1.6 } }, f.desc),
+                        f.effect ? h('div', { style: { fontSize: 10, color: on ? T.text3 : T.warn, lineHeight: 1.6, marginTop: 1 } }, (on ? '开启时：' : '关掉后：') + f.effect) : null)
+                    : null),
+                h(SButton, {
+                  variant: locked ? 'ghost' : (on ? 'primary' : 'ghost'), size: 'sm',
+                  disabled: locked || busy === f.id, onClick: function () { toggle(f) },
+                }, locked ? (external ? '插件页管理' : '常开') : busy === f.id ? '切换中…' : (on ? '已开启' : '已关闭')))
+            }))
+        }),
+        // 目录归属（只读）：来自 modules.json 的 paths，用来回答"这个文件夹是干什么的"，
+        //   也当作以后整理目录时的清单来源；不在这里做任何移动/删除。
+        (d.paths && d.paths.length) ? h('details', { style: { margin: '6px 0 0', borderTop: '1px solid ' + T.borderLight, paddingTop: 8 } },
+          h('summary', { style: { cursor: 'pointer', fontSize: 12, color: T.text2, fontWeight: 600 } }, '📁 目录归属（' + d.paths.length + ' 项，只读）'),
+          h('div', { style: { margin: '6px 0 0' } },
+            d.paths.map(function (p) {
+              return h('div', { key: p.path, style: { display: 'flex', gap: 10, padding: '4px 0', borderBottom: '1px solid ' + T.borderLight, alignItems: 'flex-start' } },
+                h('code', { style: { fontSize: 11, color: T.primary, flexShrink: 0, fontFamily: 'ui-monospace,Consolas,monospace', minWidth: 110 } }, p.path),
+                h('span', { style: { fontSize: 11, color: T.text3, lineHeight: 1.6 } }, p.role))
+            })))
+          : null)
+    }
+
+    // ── 连接状态卡（2026-12-01）──────────────────────────────────────────────
+    // 主人报「QQ 明明理论上能连，实际一直连不上，也不会自动换 IP」：
+    //   旧面板根本没有"连接"这一项，离线了只能靠猜。这里把 gateway 落盘的
+    //   bot-status.json（online/why/detail）+ 最近启动日志 + 当前出口 IP 是否已进白名单摊开，
+    //   并给两个一键操作：立即重连 / 修白名单后重连（host → scripts/qq-whitelist.py --headless）。
+    function ConnectionCard(props) {
+      var ns = (props && props.ns) || ''
+      var nsq = ns ? '?ns=' + encodeURIComponent(ns) : ''
+      var [d, setD] = useState(null)
+      var [err, setErr] = useState('')
+      var [msg, setMsg] = useState('')
+      var [busy, setBusy] = useState('')
+      var [openLog, setOpenLog] = useState(false)
+      function load() {
+        return fetch('/api/qqbot-settings/connection' + nsq, { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (j) { if (j && j.ok) { setD(j); setErr('') } else setErr((j && (j.error || j.hint)) || '读取失败') })
+          .catch(function (e) { setErr(String((e && e.message) || e)) })
+      }
+      useEffect(function () {
+        load()
+        var t = setInterval(load, 30000)
+        return function () { clearInterval(t) }
+      }, [])
+      function act(kind) {
+        setBusy(kind); setMsg('')
+        fetch('/api/qqbot-settings/connection/' + kind, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify({ ns: ns }),
+        }).then(function (r) { return r.json().catch(function () { return null }) })
+          .then(function (j) { setMsg((j && (j.note || j.error)) || '已发送请求'); setTimeout(load, 2000) })
+          .catch(function (e) { setMsg('失败：' + ((e && e.message) || e)) })
+          .then(function () { setBusy('') })
+      }
+      var online = !!(d && d.online)
+      var why = (d && d.why) || ''
+      var reason = ''
+      if (!d && err) reason = '连接状态读不到：' + err
+      else if (!d) reason = '读取中…'
+      else if (online) reason = '已连上 QQ 网关' + (why === 'resumed' ? '（断线重连恢复）' : '')
+      else if (why === 'credential-invalid') reason = 'AppSecret / AppID 无效 → 到「账号」里重填 QQ 后台给的 AppSecret（改完这里点「立即重连」）'
+      else if (why === 'ip-whitelist') reason = '出口 IP 不在 QQ 白名单 → 点「修白名单后重连」'
+      else if (why === 'start-failed' || why === 'bot-error') reason = '连接失败：' + ((d && d.detail) || '原因未记录')
+      else if (why === '') reason = '还没有连接记录（插件没启动过，或状态文件被清）'
+      else reason = '离线（' + why + '）' + ((d && d.detail) ? '：' + d.detail : '')
+      var tone = online ? 'success' : (d && why === 'credential-invalid' ? 'danger' : 'warn')
+      var ipTxt = d ? (d.ip || '（探测失败）') : '…'
+      var wlTxt = d ? (!d.appliedIp ? '未知' : (d.ipOk ? '已包含' : '未包含（最近记录 ' + d.appliedIp + '）')) : '…'
+      return h('div', { id: 'qqs-g-connection' },
+        h(StatusBar, {
+          tone: tone,
+          action: { label: busy === 'reconnect' ? '重连中…' : '立即重连', onClick: function () { if (busy) return; act('reconnect') } },
+        }, 'QQ 连接：' + (online ? '在线' : '离线') + ' · ' + reason),
+        h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', fontSize: 11, color: T.text3, margin: '-2px 0 6px' } },
+          h('span', null, '公网 IP：' + ipTxt),
+          h('span', { style: { color: (d && d.ipOk === false) ? T.danger : T.text3 } }, '白名单：' + wlTxt),
+          d && d.at ? h('span', null, '状态时间：' + String(d.at).replace('T', ' ').slice(0, 19)) : null,
+          h(SButton, { variant: 'ghost', size: 'sm', disabled: !!busy, onClick: function () { act('fix') } }, busy === 'fix' ? '修复中…' : '修白名单后重连'),
+          h('span', { onClick: function () { setOpenLog(!openLog) }, style: { cursor: 'pointer', color: T.primary, fontWeight: 600 } }, openLog ? '收起启动日志 ▴' : '看启动日志 ▾'),
+          msg ? h('span', { style: { color: T.text2 } }, msg) : null),
+        openLog ? h('pre', {
+          style: {
+            fontSize: 10, lineHeight: 1.5, maxHeight: 180, overflow: 'auto', margin: '0 0 8px',
+            background: T.cardSolid, border: '1px solid ' + T.border, borderRadius: T.radius, padding: '6px 8px',
+            whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: T.text2,
+          },
+        }, (d && d.log) ? d.log : '（还没有启动日志；插件重启后每次连接都会写一行）') : null)
+    }
+
+    // ── 身份核对卡（2026-12-01）──────────────────────────────────────────────
+    // 「同一个人的记忆被拆成好几份」是这次记忆错乱的实测原因：
+    //   早期私聊用 QQ 号当 scope、后来是 openid、微信桥又是 wxid —— 三份记忆互不相认。
+    //   这里把 scripts/openid-audit.mjs 的只读核对结果摊开：谁有哪些身份键、各有多少记录、
+    //   哪些昵称对上了多个身份（=可能被当成两个人 / 两个人被当成一个）。
+    function IdentityAuditCard(props) {
+      var ns = (props && props.ns) || ''
+      var nsq = ns ? '?ns=' + encodeURIComponent(ns) : ''
+      var [d, setD] = useState(null)
+      var [err, setErr] = useState('')
+      var [busy, setBusy] = useState(false)
+      var [open, setOpen] = useState(false)
+      function run() {
+        setBusy(true); setErr('')
+        fetch('/api/qqbot-settings/identity-audit' + nsq, { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (j) { if (j && j.ok) { setD(j); setOpen(true) } else setErr((j && j.error) || '核对失败') })
+          .catch(function (e) { setErr(String((e && e.message) || e)) })
+          .then(function () { setBusy(false) })
+      }
+      var cell = { padding: '3px 6px', borderBottom: '1px solid ' + T.borderLight, fontSize: 11, whiteSpace: 'nowrap' }
+      var head = Object.assign({}, cell, { color: T.text3, fontWeight: 600 })
+      return h('div', { id: 'qqs-g-identity', style: { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius, marginBottom: 10 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', cursor: 'pointer' }, onClick: function () { setOpen(!open) } },
+          h('span', { style: { fontSize: 13, fontWeight: 600, color: T.text, flex: 1 } }, '身份核对（openid ↔ 记录）'),
+          h('span', { style: { fontSize: 11, color: T.text3 } },
+            d ? ('scope ' + d.stats.scopes + ' · 身份 ' + d.stats.people + ' · 可疑 ' + d.issues.length) : '还没核对'),
+          h(SButton, { size: 'sm', variant: 'ghost', disabled: busy, onClick: function (e) { e.stopPropagation(); run() } }, busy ? '核对中…' : '开始核对'),
+          h('span', { style: { fontSize: 10, color: T.text3 } }, open ? '收起 ▴' : '展开 ▾')),
+        err ? h('div', { style: { padding: '0 12px 8px', fontSize: 11, color: T.danger } }, err) : null,
+        (open && d) ? h('div', { style: { padding: '0 12px 10px' } },
+          h('div', { style: { fontSize: 11, color: T.text3, marginBottom: 4 } }, '一个人出现多行 = 他的记忆被拆在几个身份键下（QQ号 / openid / wxid 各一份），群里认得出、私聊认不出。'),
+          h('table', { style: { width: '100%', borderCollapse: 'collapse' } },
+            h('thead', null, h('tr', null,
+              h('th', { style: head }, '身份键'), h('th', { style: head }, '昵称'),
+              h('th', { style: head }, 'scope 数'), h('th', { style: head }, '消息'), h('th', { style: head }, 'scope 记忆'))),
+            h('tbody', null, (d.people || []).slice(0, 12).map(function (p) {
+              return h('tr', { key: p.id },
+                h('td', { style: Object.assign({}, cell, { fontFamily: 'ui-monospace,monospace', color: p.pseudo ? T.warn : T.text2 }) }, (p.pseudo ? '⚠ ' : '') + String(p.id).slice(0, 22)),
+                h('td', { style: cell }, (p.names || []).join(' / ') || '-'),
+                h('td', { style: cell }, String((p.scopes || []).length)),
+                h('td', { style: cell }, String(p.chat)),
+                h('td', { style: cell }, String(p.mem)))
+            }))),
+          (d.issues || []).length ? h('div', { style: { marginTop: 8 } },
+            (d.issues || []).slice(0, 6).map(function (it, i) {
+              return h('div', { key: 'i' + i, style: { fontSize: 11, lineHeight: 1.7, color: it.level === 'warn' ? T.warn : T.text3 } }, '· ' + it.msg)
+            })) : h('div', { style: { fontSize: 11, color: T.success, marginTop: 6 } }, '没发现身份分裂。')) : null)
+    }
+
     function SettingsPage(props) {
       var close = props && props.close
       // 多账号: 当前操作账号的 settings 命名空间(主=im-qqbot 不带参, 其它=实例 id)
@@ -587,6 +1347,8 @@ window.__ModuleLoader__.load({
       var [q, setQ] = useState('')                // 搜索词(上栏: 精确)
       var [q2, setQ2] = useState('')              // 搜索词(下栏: 模糊/语义)
       var [folded, setFolded] = useState({})      // 分组折叠
+      var [libOpen, setLibOpen] = useState(false)  // 顶部「模型库」卡片（2026-12-01 默认收起：和模型中心重复，需要时点开）
+      var [swOpen, setSwOpen] = useState(false)    // 顶部「模块总闸」默认收起（第一屏留给连接状态 + 模型中心）
 
       // 读取后只做**必要的类型规整**(渲染安全), 其余原样保留 ⇒ diff 才准
       function tidy(v) {
@@ -679,12 +1441,35 @@ window.__ModuleLoader__.load({
       }).filter(Boolean)
 
       var chips = h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', margin: '0 0 10px' } },
+        h('span', {
+          key: 'conn', onClick: function () { jump('connection') },
+          style: { fontSize: 12, color: T.success, background: T.successBg, border: '1px solid ' + T.success + '44', borderRadius: 999, padding: '3px 10px', cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 600 },
+        }, '🔌 连接状态'),
+        h('span', {
+          key: 'identity', onClick: function () { jump('identity') },
+          style: { fontSize: 12, color: T.warn, background: T.warnBg, border: '1px solid ' + T.warn + '44', borderRadius: 999, padding: '3px 10px', cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 600 },
+        }, '🪪 身份核对'),
+        h('span', {
+          key: 'model-lib', onClick: function () { jump('model-lib') },
+          style: { fontSize: 12, color: 'var(--qqs-primary-fg,#6b5ae6)', background: T.primaryBg, border: '1px solid ' + T.primaryBorder, borderRadius: 999, padding: '3px 10px', cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 600 },
+        }, '🗂 模型库'),
         FGROUPS.map(function (g) {
           return h('span', {
             key: g.id, onClick: function () { jump(g.id) },
             style: { fontSize: 12, color: T.text2, background: T.cardHi, border: '1px solid ' + T.border, borderRadius: 999, padding: '3px 10px', cursor: 'pointer', whiteSpace: 'nowrap' },
           }, GSHORT[g.id] || (g.icon + ' ' + g.title))
         }))
+
+      // ── 顶部「模型库」卡片（2026-11-28）：主人一直找不到模型入口 → 提到第一屏，默认展开 ──
+      var libCard = h('div', { id: 'qqs-g-model-lib', style: { background: T.card, border: '1px solid ' + T.primaryBorder, borderRadius: T.radiusLg, marginBottom: 12, overflow: 'hidden' } },
+        h('div', {
+          onClick: function () { setLibOpen(!libOpen) },
+          style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '10px 14px', borderBottom: libOpen ? '1px solid ' + T.borderLight : 'none', userSelect: 'none' },
+        },
+          h('span', { style: { fontSize: 14, fontWeight: 700, color: T.text } }, '🗂 模型库（本机全部模型 · 可启停 / 可切换）'),
+          h('span', { style: { flex: 1 } }),
+          h('span', { style: { fontSize: 12, color: T.text3 } }, libOpen ? '▾' : '▸')),
+        libOpen ? h('div', { style: { padding: '10px 14px 14px' } }, h(ModelLibrary, { ctx: ctx })) : null)
 
       var toolbar = h('div', { style: { margin: '0 0 10px' } },
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 } },
@@ -711,11 +1496,45 @@ window.__ModuleLoader__.load({
           q2 ? h('span', { onClick: function () { setQ2('') }, style: { fontSize: 12, color: T.text3, cursor: 'pointer' } }, '清空') : null,
           h('span', { style: { fontSize: 11, color: T.text3, whiteSpace: 'nowrap' } }, '程序算的相似度 · 本地即时')))
 
-      return h('div', { style: { maxWidth: 720 } },
+      // ── 顶部「模块总闸」卡片（2026-11-29）：主人反复说"根本没有开关" —— 之前它在 ⑬ 最底部，
+      //   现在放到第一屏、默认展开，和模型中心并排；⑬ 仍然保留（同一份数据，两个入口）。
+      var switchCard = h('div', { id: 'qqs-g-modules-top', style: { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radiusLg, marginBottom: 12, overflow: 'hidden' } },
+        h('div', {
+          onClick: function () { setSwOpen(!swOpen) },
+          style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '10px 14px', borderBottom: swOpen ? '1px solid ' + T.borderLight : 'none', userSelect: 'none' },
+        },
+          h('span', { style: { fontSize: 14, fontWeight: 700, color: T.text } }, '⚙ 模块总闸（每个功能一个开关 · 立刻生效）'),
+          h('span', { style: { flex: 1 } }),
+          h('span', { style: { fontSize: 12, color: T.text3 } }, swOpen ? '▾' : '▸')),
+        swOpen ? h('div', { style: { padding: '10px 14px 14px' } }, h(FeatureSwitches)) : null)
+
+      // ── 顶部「模型中心」卡片（2026-11-29）：选谁来回话 / 谁来画图 / 语音怎么读
+      var modelCard = h('div', { id: 'qqs-g-model-center', style: { background: T.card, border: '1px solid ' + T.primaryBorder, borderRadius: T.radiusLg, marginBottom: 12, overflow: 'hidden' } },
+        h('div', { style: { padding: '10px 14px 12px' } }, h(ModelCenter)))
+
+      var chipsBar = h('div', {
+        style: {
+          position: 'sticky', top: 0, zIndex: 30, padding: '6px 0 8px', margin: '0 0 8px',
+          background: 'var(--qqs-card-solid,#f4f5f8)', borderBottom: '1px solid ' + T.border,
+        },
+      }, chips)
+
+      // ── 顶部「连接状态」卡片（2026-12-01）：在线/离线 + 原因 + IP 白名单 + 一键自愈 ──
+      var connCard = h('div', { style: { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radiusLg, padding: '10px 14px 12px', marginBottom: 12 } },
+        h(ConnectionCard, { ns: _acctNs || '' }))
+      // ── 身份核对卡（默认收起，点「开始核对」才跑）──
+      var auditCard = h(IdentityAuditCard, { ns: _acctNs || '' })
+
+      return h('div', { style: { maxWidth: 760 } },
         h('h2', { style: { margin: '0 0 6px' } }, 'QQ 机器人设置'),
-        h('p', { style: { fontSize: 12, color: T.text3, margin: '0 0 10px' } }, '改完点「保存」立刻生效(不用重启)。看不懂的项放着别动就行;想恢复"不限制"就把数字填 0、勾选取消、列表清空。只提交你改过的字段——没碰的项不会被动。'),
+        h('p', { style: { fontSize: 12, color: T.text3, margin: '0 0 10px' } }, '改完点「保存」立刻生效(不用重启)。上面是连接状态；「模块总闸」和「模型中心」点标题栏展开；下面才是逐项细则。只提交你改过的字段——没碰的项不会被动。'),
+        chipsBar,
+        connCard,
+        auditCard,
+        switchCard,
+        modelCard,
+        libCard,
         toolbar,
-        chips,
         visible.length ? visible : h(Empty, { icon: '🔍', text: '没有匹配「' + q + '」的设置项' }),
         h('div', { style: { margin: '14px 0', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
           h(SButton, { variant: 'primary', onClick: doSave }, dirtyN ? ('保存(' + dirtyN + ' 项改动)') : '保存'),
@@ -948,6 +1767,271 @@ window.__ModuleLoader__.load({
           h('input', { className: 'qqs-inp', style: { width: 100, padding: '3px 8px', border: '1px solid ' + T.border, borderRadius: T.radius }, placeholder: '备注(可选)', value: bindName, onChange: function (e) { setBindName(e.target.value) } }),
           h(SButton, { variant: 'primary', size: 'sm', onClick: doBind }, '绑定'),
           msg ? h('span', { style: { fontSize: T.fsSm, color: T.success } }, msg) : null))
+    }
+
+    // ── 2026-11-30 上下文与注入 / 违禁词 / 缓存清理（设置页 ⑭）──
+    //   配置写 {dataRoot}/.qqbot-extensions/memory-config.json（扩展侧热读，不用重启）；
+    //   违禁词写 {dataRoot}/.qqbot/style/banned.json（风格层按 mtime 热加载）；
+    //   缓存走 scripts/storage.mjs（唯一实现，面板只触发）。
+    function ContextInjectPanel(props) {
+      var nsq = props && props.ns ? '?ns=' + encodeURIComponent(props.ns) : ''
+      var [cfg, setCfg] = useState(null)
+      var [words, setWords] = useState([])
+      var [newWord, setNewWord] = useState('')
+      var [wordMode, setWordMode] = useState('strip')
+      var [wordTo, setWordTo] = useState('')
+      var [memes, setMemes] = useState([])
+      var [memesOn, setMemesOn] = useState(null)
+      var [newMeme, setNewMeme] = useState('')
+      var [newMemeWhen, setNewMemeWhen] = useState('')
+      var [newMemeRisk, setNewMemeRisk] = useState('low')
+      var [db, setDb] = useState(null)
+      var [stats, setStats] = useState(null)
+      var [msg, setMsg] = useState('')
+      var [busy, setBusy] = useState('')
+      var INJ = [
+        ['memory', '长期记忆召回'], ['persona', '印象 / 熟识度 / 性格'], ['worldbook', '世界书设定'],
+        ['pastProfile', '旧识画像'], ['style', '学来的说话习惯'], ['mood', '当下心情'],
+        ['promise', '约定 / 承诺'], ['echo', '反重复（她刚说过的）'], ['sticker', '表情包提醒'],
+        ['moodEcho', '情绪回响'], ['bedrock', '信条（底层守则）'],
+      ]
+      function load() {
+        fetch('/api/qqbot-settings/ext-config?which=memory' + (nsq ? '&' + nsq.slice(1) : '')).then(function (r) { return r.json() }).then(function (d) {
+          if (!d || !d.ok) { setMsg((d && d.error) || '读取记忆配置失败'); return }
+          setCfg(d.config || {})
+        }).catch(function (e) { setMsg('读取失败: ' + e.message) })
+        fetch('/api/qqbot-settings/style-words' + nsq).then(function (r) { return r.json() }).then(function (d) {
+          if (d && d.ok) setWords(d.words || [])
+        }).catch(function () { })
+        fetch('/api/qqbot-settings/memes' + nsq).then(function (r) { return r.json() }).then(function (d) {
+          if (d && d.ok) { setMemes(d.memes || []); setMemesOn(d.memesOn === undefined ? null : d.memesOn) }
+        }).catch(function () { })
+      }
+      function loadStats() {
+        fetch('/api/qqbot-settings/storage-stats').then(function (r) { return r.json() }).then(function (d) {
+          if (d && d.ok) setStats(d.data || [])
+        }).catch(function () { })
+      }
+      function loadDb() {
+        setBusy('db')
+        fetch('/api/qqbot-settings/db-health' + nsq).then(function (r) { return r.json() }).then(function (d) {
+          setBusy('')
+          if (d && d.ok) setDb(d.health || null); else setMsg((d && d.error) || '记忆库体检失败')
+        }).catch(function (e) { setBusy(''); setMsg('体检失败: ' + e.message) })
+      }
+      useEffect(function () { load(); loadStats(); loadDb() }, [])
+      function injOn(k) { var inj = (cfg && cfg.inject) || {}; return inj[k] !== false }
+      function setInj(k, v) {
+        var c = Object.assign({}, cfg || {})
+        var inj = Object.assign({}, c.inject || {})
+        inj[k] = !!v
+        c.inject = inj
+        setCfg(c)
+      }
+      function setTop(k, v) { var c = Object.assign({}, cfg || {}); c[k] = v; setCfg(c) }
+      function saveCfg() {
+        if (!cfg) return
+        setBusy('save'); setMsg('')
+        var inj = {}
+        INJ.forEach(function (x) { inj[x[0]] = injOn(x[0]) })
+        inj.personaOnce = injOn('personaOnce')
+        inj.deltaOnly = injOn('deltaOnly')
+        var g = cfg.memoryGuard || {}
+        var patch = {
+          inject: inj,
+          injectBudgetChars: Math.max(400, Number(cfg.injectBudgetChars) || 1200),
+          memoryGuard: { enabled: g.enabled !== false, redactForNonOwner: g.redactForNonOwner !== false, blockDumpRequests: g.blockDumpRequests !== false },
+        }
+        fetch('/api/qqbot-settings/ext-config', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ which: 'memory' }, props.ns ? { ns: props.ns } : {}, { patch: patch })) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok) { setCfg(d.config || cfg); setMsg('已保存 ✓ 下一条消息生效') }
+            else setMsg((d && d.error) || '保存失败')
+          }).catch(function (e) { setBusy(''); setMsg('保存失败: ' + e.message) })
+      }
+      function addWord() {
+        var w = String(newWord || '').trim()
+        if (!w) { setMsg('先输入要屏蔽的词'); return }
+        setBusy('word'); setMsg('')
+        var payload = { op: 'add', word: w, mode: wordMode }
+        if (wordMode === 'replace') payload.to = String(wordTo || '')
+        fetch('/api/qqbot-settings/style-words', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign(payload, props.ns ? { ns: props.ns } : {})) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok) { setWords(d.words || []); setNewWord(''); setWordTo(''); setMsg('违禁词已加入 ✓ 立即生效') }
+            else setMsg((d && d.error) || '添加失败')
+          }).catch(function (e) { setBusy(''); setMsg('添加失败: ' + e.message) })
+      }
+      function delWord(w) {
+        setBusy('word-' + w)
+        fetch('/api/qqbot-settings/style-words', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ op: 'remove', word: w }, props.ns ? { ns: props.ns } : {})) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok) setWords(d.words || []); else setMsg((d && d.error) || '删除失败')
+          }).catch(function (e) { setBusy(''); setMsg('删除失败: ' + e.message) })
+      }
+      function cleanNow() {
+        setBusy('clean'); setMsg('')
+        fetch('/api/qqbot-settings/cache-clean', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dryRun: false }) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok && d.data) {
+              var mb = Math.round((Number(d.data.freed) || 0) / 1024 / 1024)
+              setMsg('已清理 ' + (d.data.count || 0) + ' 个文件，释放约 ' + mb + ' MB')
+              loadStats()
+            } else setMsg((d && d.error) || '清理失败')
+          }).catch(function (e) { setBusy(''); setMsg('清理失败: ' + e.message) })
+      }
+      // ── 梗库：开关 / 加 / 删（梗文件与违禁词同目录，风格层按 mtime 热加载）──
+      function toggleMemes() {
+        var on = !(memesOn === true)
+        setBusy('meme-on'); setMsg('')
+        fetch('/api/qqbot-settings/memes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ op: 'toggle', on: on }, props.ns ? { ns: props.ns } : {})) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok) { setMemesOn(d.memesOn === true); setMsg(d.memesOn ? '梗指南已开 ✓ 情境贴切时才会用' : '梗指南已关 ✓ 她不再玩梗') }
+            else setMsg((d && d.error) || '切换失败')
+          }).catch(function (e) { setBusy(''); setMsg('切换失败: ' + e.message) })
+      }
+      function addMeme() {
+        var m = String(newMeme || '').trim()
+        if (!m) { setMsg('先输入梗本体，如：破防了'); return }
+        setBusy('meme'); setMsg('')
+        var when = String(newMemeWhen || '').split(/[,，、\s]+/).filter(Boolean)
+        fetch('/api/qqbot-settings/memes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ op: 'add', memes: [{ meme: m, when: when, risk: newMemeRisk }] }, props.ns ? { ns: props.ns } : {})) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok) { setMemes(d.memes || []); setNewMeme(''); setNewMemeWhen(''); setMsg('梗已入库 ✓ 立即生效') }
+            else setMsg((d && d.error) || '添加失败')
+          }).catch(function (e) { setBusy(''); setMsg('添加失败: ' + e.message) })
+      }
+      function delMeme(id, meme) {
+        setBusy('meme-' + id); setMsg('')
+        fetch('/api/qqbot-settings/memes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ op: 'remove', ids: [id, meme] }, props.ns ? { ns: props.ns } : {})) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok) { setMemes(d.memes || []); setMsg('已卸载这条梗') }
+            else setMsg((d && d.error) || '删除失败')
+          }).catch(function (e) { setBusy(''); setMsg('删除失败: ' + e.message) })
+      }
+      function maintainDb(vacuum) {
+        setBusy('db-fix'); setMsg('')
+        fetch('/api/qqbot-settings/db-maintain', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ vacuum: !!vacuum, keep: 5 }, props.ns ? { ns: props.ns } : {})) })
+          .then(function (r) { return r.json() }).then(function (d) {
+            setBusy('')
+            if (d && d.ok && d.result) {
+              setMsg('记忆库维护完成：检查点' + (d.result.checkpoint ? '✓' : '-') + ' · 备份' + (d.result.backup ? '✓' : '-') + ' · 保留 ' + (d.result.kept || 0) + ' 份')
+              loadDb(); loadStats()
+            } else setMsg((d && d.error) || '维护失败')
+          }).catch(function (e) { setBusy(''); setMsg('维护失败: ' + e.message) })
+      }
+      var box = { border: '1px solid ' + T.border, borderRadius: T.radius, padding: '10px 12px', margin: '10px 0', background: T.bg2 || 'transparent' }
+      var row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', margin: '4px 0' }
+      var hint = { fontSize: T.fsSm, color: T.text3 }
+      var injRows = INJ.map(function (x) {
+        return h('label', { key: x[0], style: { display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 168, fontSize: T.fsSm, cursor: 'pointer' } },
+          h('input', { type: 'checkbox', checked: injOn(x[0]), onChange: function (e) { setInj(x[0], e.target.checked) } }), x[1])
+      })
+      var totalBytes = 0
+      ;(stats || []).forEach(function (s) { totalBytes += Number(s.bytes) || 0 })
+      var statRows = (stats || []).map(function (s) {
+        return h('div', { key: s.id, style: { ...row, justifyContent: 'space-between' } },
+          h('span', { style: { fontSize: T.fsSm } }, s.name + (s.autoClean ? '' : '（只统计）')),
+          h('span', { style: hint }, (s.files || 0) + ' 个 · ' + (Math.round((Number(s.bytes) || 0) / 1024 / 1024 * 10) / 10) + ' MB'))
+      })
+      return h('div', null,
+        msg ? h('div', { style: { fontSize: T.fsSm, color: /失败|缺少/.test(msg) ? T.danger : T.success, margin: '4px 0' } }, msg) : null,
+        h('div', { style: box },
+          h('div', { style: { fontWeight: 700, fontSize: T.fs } }, '🧩 每轮注入什么（按你的喜好勾）'),
+          h('div', { style: hint }, '新会话第一条会把这些块整套注入一次，之后只注入变化的部分（省 token）。不勾 = 这类内容永远不注入。'),
+          h('div', { style: { margin: '8px 0', display: 'flex', flexWrap: 'wrap', gap: 6 } }, injRows),
+          h('div', { style: row },
+            h('label', { style: { fontSize: T.fsSm, display: 'inline-flex', gap: 4, alignItems: 'center' } },
+              h('input', { type: 'checkbox', checked: injOn('personaOnce'), onChange: function (e) { setInj('personaOnce', e.target.checked) } }),
+              '性格/印象一个会话只强调一次（推荐）')),
+          h('div', { style: row },
+            h('label', { style: { fontSize: T.fsSm, display: 'inline-flex', gap: 4, alignItems: 'center' } },
+              h('input', { type: 'checkbox', checked: injOn('deltaOnly'), onChange: function (e) { setInj('deltaOnly', e.target.checked) } }),
+              '增量注入（相同的记忆/块不重复发）')),
+          h('div', { style: row },
+            h('span', { style: { fontSize: T.fsSm } }, '每条消息注入总字数上限'),
+            h('input', { className: 'qqs-inp', type: 'number', min: 400, step: 100, style: { width: 110, padding: '2px 6px' }, value: Number(cfg && cfg.injectBudgetChars) || 1200, onChange: function (e) { setTop('injectBudgetChars', Number(e.target.value) || 1200) } }),
+            h('span', { style: hint }, '默认 1200；越小越省 token')),
+          h('div', { style: row },
+            h('span', { style: { fontSize: T.fsSm, fontWeight: 600 } }, '记忆审查'),
+            h('label', { style: { fontSize: T.fsSm, display: 'inline-flex', gap: 4, alignItems: 'center' } },
+              h('input', { type: 'checkbox', checked: ((cfg && cfg.memoryGuard) || {}).enabled !== false, onChange: function (e) { var g = Object.assign({}, (cfg && cfg.memoryGuard) || {}); g.enabled = e.target.checked; setTop('memoryGuard', g) } }),
+              '开启（非主人套记忆时遮蔽手机号/证件/地址等，不一刀切）')),
+          h('div', { style: row },
+            h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'save', onClick: saveCfg }, busy === 'save' ? '保存中…' : '保存注入设置')))
+        ,
+        h('div', { style: box },
+          h('div', { style: { fontWeight: 700, fontSize: T.fs } }, '🚫 违禁词（她绝不会说出口的词）'),
+          h('div', { style: hint }, '与插件里的「额外违禁词」合并生效；词表落 .qqbot/style/banned.json，改完立即热加载。模式：删掉=从回复里抹掉 / 替换=换成指定词 / 只提醒=留着但记一笔。'),
+          h('div', { style: { margin: '6px 0', display: 'flex', flexWrap: 'wrap', gap: 6 } },
+            (words || []).map(function (w) {
+              var txt = typeof w === 'string' ? w : (w && w.w) || ''
+              if (!txt) return null
+              var md = (typeof w === 'object' && w && w.mode) || 'strip'
+              var mdLabel = md === 'flag' ? '只提醒' : (md === 'replace' ? '→' + ((w && w.to) || '空') : '删掉')
+              return h('span', { key: txt, style: { display: 'inline-flex', alignItems: 'center', gap: 4, border: '1px solid ' + T.border, borderRadius: 999, padding: '1px 8px', fontSize: T.fsSm } },
+                txt,
+                h('span', { style: { fontSize: 10, color: T.text3 } }, mdLabel),
+                h('span', { style: { cursor: 'pointer', color: T.danger, fontWeight: 700 }, title: '删除', onClick: function () { if (busy !== 'word-' + txt) delWord(txt) } }, '×'))
+            }),
+            (!words || words.length === 0) ? h('span', { style: hint }, '还没有自定义违禁词') : null),
+          h('div', { style: row },
+            h('input', { className: 'qqs-inp', style: { width: 200, padding: '3px 8px' }, placeholder: '输入要屏蔽的词，如：作为AI', value: newWord, onChange: function (e) { setNewWord(e.target.value) }, onKeyDown: function (e) { if (e.key === 'Enter') addWord() } }),
+            h('select', { className: 'qqs-inp', style: { padding: '3px 6px', fontSize: T.fsSm }, value: wordMode, onChange: function (e) { setWordMode(e.target.value) } },
+              h('option', { value: 'strip' }, '删掉'),
+              h('option', { value: 'replace' }, '替换'),
+              h('option', { value: 'flag' }, '只提醒')),
+            wordMode === 'replace' ? h('input', { className: 'qqs-inp', style: { width: 120, padding: '3px 8px' }, placeholder: '换成什么', value: wordTo, onChange: function (e) { setWordTo(e.target.value) } }) : null,
+            h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'word', onClick: addWord }, '加入违禁词')))
+        ,
+        h('div', { style: box },
+          h('div', { style: { fontWeight: 700, fontSize: T.fs } }, '🎭 梗库（她掌握的梗）'),
+          h('div', { style: row },
+            h('label', { style: { fontSize: T.fsSm, display: 'inline-flex', gap: 4, alignItems: 'center' } },
+              h('input', { type: 'checkbox', checked: memesOn === true, disabled: busy === 'meme-on', onChange: toggleMemes }),
+              '开启梗指南'),
+            h('span', { style: hint }, memesOn === null ? '（当前未单独设置，沿用插件配置）' : (memesOn ? '情境贴切时才塞 1 条，宁缺毋滥' : '已关：她不会主动玩梗'))),
+          h('div', { style: { margin: '6px 0', display: 'flex', flexWrap: 'wrap', gap: 6 } },
+            (memes || []).map(function (m) {
+              var id = String((m && m.id) || '')
+              var name = String((m && m.meme) || '')
+              if (!name) return null
+              return h('span', { key: id || name, title: (m.origin || '') + (m.when && m.when.length ? '｜场景：' + m.when.join('/') : ''), style: { display: 'inline-flex', alignItems: 'center', gap: 4, border: '1px solid ' + T.border, borderRadius: 999, padding: '1px 8px', fontSize: T.fsSm } },
+                name,
+                h('span', { style: { fontSize: 10, color: (m.risk === 'high' ? T.danger : (m.risk === 'mid' ? T.warn : T.text3)) } }, m.risk || 'low'),
+                h('span', { style: { cursor: 'pointer', color: T.danger, fontWeight: 700 }, title: '卸载这条梗', onClick: function () { if (busy !== 'meme-' + id) delMeme(id, name) } }, '×'))
+            }),
+            (!memes || memes.length === 0) ? h('span', { style: hint }, '库里还没有梗（全部载入后才会按情境挑）') : null),
+          h('div', { style: row },
+            h('input', { className: 'qqs-inp', style: { width: 150, padding: '3px 8px' }, placeholder: '梗本体，如：破防了', value: newMeme, onChange: function (e) { setNewMeme(e.target.value) } }),
+            h('input', { className: 'qqs-inp', style: { width: 200, padding: '3px 8px' }, placeholder: '适用场景（逗号分隔）如：被戳中,绷不住', value: newMemeWhen, onChange: function (e) { setNewMemeWhen(e.target.value) }, onKeyDown: function (e) { if (e.key === 'Enter') addMeme() } }),
+            h('select', { className: 'qqs-inp', style: { padding: '3px 6px', fontSize: T.fsSm }, value: newMemeRisk, onChange: function (e) { setNewMemeRisk(e.target.value) } },
+              h('option', { value: 'low' }, '安全'),
+              h('option', { value: 'mid' }, '轻微阴阳'),
+              h('option', { value: 'high' }, '慎用')),
+            h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'meme', onClick: addMeme }, '装入梗库')))
+        ,
+        h('div', { style: box },
+          h('div', { style: { fontWeight: 700, fontSize: T.fs } }, '🗄 记忆库体检 / 备份'),
+          h('div', { style: hint }, db ? ('schema v' + db.schemaVersion + ' · 完整性 ' + (db.integrity || '-') + ' · 记忆 ' + ((db.tables && db.tables.mem) || 0) + ' 条 / 台账 ' + ((db.tables && db.tables.chat) || 0) + ' 条 · 碎片 ' + Math.round((Number(db.freeRatio) || 0) * 100) + '% · ' + (db.verdict || '')) : '正在体检…'),
+          h('div', { style: row },
+            h(SButton, { variant: 'primary', size: 'sm', disabled: busy === 'db-fix', onClick: function () { maintainDb(false) } }, busy === 'db-fix' ? '维护中…' : '检查点 + 备份(留5份)'),
+            h(SButton, { variant: 'ghost', size: 'sm', onClick: loadDb }, '重新体检'),
+            db && db.healthy === false ? h(SButton, { variant: 'danger', size: 'sm', disabled: busy === 'db-fix', onClick: function () { maintainDb(true) } }, '整理碎片(VACUUM)') : null))
+        ,
+        h('div', { style: box },
+          h('div', { style: { fontWeight: 700, fontSize: T.fs } }, '🧹 缓存清理（截图/OCR/转码这些过程文件）'),
+          h('div', { style: hint }, '只清 config/storage.json 里登记、且过了保留期的过程性文件；模型权重、记忆库、聊天台账都不动。当前占用约 ' + (Math.round(totalBytes / 1024 / 1024 * 10) / 10) + ' MB。'),
+          h('div', { style: { margin: '6px 0' } }, statRows.length ? statRows : h('div', { style: hint }, '正在统计…')),
+          h('div', { style: row },
+            h(SButton, { variant: 'danger', size: 'sm', disabled: busy === 'clean', onClick: cleanNow }, busy === 'clean' ? '清理中…' : '清理过期缓存'),
+            h(SButton, { variant: 'ghost', size: 'sm', onClick: loadStats }, '刷新占用')))
+      )
     }
 
     var API_LIST = '/api/qqbot-settings/stickers'
@@ -2351,6 +3435,32 @@ function ensureDockCss9() {
   ;(document.head || document.documentElement).appendChild(st)
 }
 try { ensureDockCss9() } catch (e) {}
+// [qqbot-mod] dock-theme-unify（2026-11-28）：
+//   浮窗与设置页原来各有一套色板（浮窗深海蓝绿、设置页紫色 token），切暗色主题时浮窗不变色。
+//   这里把浮窗的 --q-* 令牌**映射到设置页同一份 --qqs-***（QQS_THEME_CSS），
+//   以后再调主题只改一处，两边同时变；球面（大肥鱼）不动，保留辨识度。
+var DOCK_CSS10 = "#qqs-dock-panel{"
+  + "--q-bg:var(--qqs-dock-body,#f5f6f8);--q-surface:var(--qqs-dock-panel,#ffffff);"
+  + "--q-surface-2:var(--qqs-card-hi,#fafafa);--q-sunken:var(--qqs-card-solid,#f4f5f8);"
+  + "--q-line:var(--qqs-border,#e2e5ea);--q-line-soft:var(--qqs-border-light,#eef0f3);"
+  + "--q-text:var(--qqs-text,#1f2329);--q-text-2:var(--qqs-text2,#4e5560);--q-dim:var(--qqs-text3,#8a919c);"
+  + "--q-accent:var(--qqs-primary-fg,#6b5ae6);--q-accent-soft:var(--qqs-primary-bg,#7c6cf01a);"
+  + "background:var(--qqs-dock-panel,#ffffff)!important;border-color:var(--qqs-border,#e2e5ea)!important}"
+  + "#qqs-dock-panel .dk-h{background:var(--qqs-card,#ffffff)!important;color:var(--qqs-text,#1f2329)!important;border-bottom-color:var(--qqs-border,#e2e5ea)!important}"
+  + "#qqs-dock-panel .dk-tab{background:var(--qqs-toolbar,#f7f8fa)!important;border-color:var(--qqs-border,#e2e5ea)!important}"
+  + "#qqs-dock-panel .dk-tab button{color:var(--qqs-text2,#4e5560)!important}"
+  + "#qqs-dock-panel .dk-tab button.on{background:var(--qqs-card,#ffffff)!important;color:var(--qqs-primary-fg,#6b5ae6)!important;box-shadow:0 1px 4px rgba(16,20,32,.10)!important}"
+  + "#qqs-dock-panel .dk-msg{color:var(--qqs-text3,#8a919c)!important}"
+function ensureDockCss10() {
+  try {
+    if (document.getElementById('qqs-dock-css10')) return
+    var st = document.createElement('style')
+    st.id = 'qqs-dock-css10'
+    st.textContent = DOCK_CSS10
+    document.head.appendChild(st)
+  } catch (e) {}
+}
+try { ensureDockCss10() } catch (e) {}
       // 幂等(2026-09-07): 宿主重启/client 重连若触发重复初始化, 先移除旧 dock 再建, 保证始终只有一个悬浮球
       var oldWrap = document.getElementById('qqs-dock-wrap')
       if (oldWrap) { try { oldWrap.remove() } catch (e) { if (oldWrap.parentNode) oldWrap.parentNode.removeChild(oldWrap) } }
@@ -2661,6 +3771,8 @@ try { ensureDockCss9() } catch (e) {}
         bindPanelResize()
         panel.style.left = 'auto'; panel.style.top = 'auto'; panel.style.right = 'auto'; panel.style.bottom = 'auto'
         renderPanel()
+        // 每次打开都刷一次模块开关（在设置页关掉某模块后，这里立刻少一个标签）
+        try { if (typeof loadModules === 'function') loadModules() } catch (eLM2) {}
         // 等一帧内容渲染完再定位(offsetWidth/offsetHeight 才准确)
         setTimeout(layoutPanel, 0)
       }
@@ -3217,11 +4329,15 @@ try { ensureDockCss9() } catch (e) {}
           + '<select class="qqs-inp" id="dk-llm-model" style="min-width:170px">'
           + models.map(function (m) { return '<option value="' + esc(m) + '"' + (m === curM ? ' selected' : '') + '>' + esc(m) + '</option>' }).join('')
           + '</select>'
+          // 2026-12-01 主人反馈「选择模型里一堆不可选」：默认只列真能跑的，其余收进这个开关
+          + '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#868e96;cursor:pointer" title="默认只列本机真能跑的模型；勾上才显示注册表里有、但没下载或没起的条目"><input type="checkbox" id="dk-llm-showall"' + (state.llmShowAll ? ' checked' : '') + '><span id="dk-llm-offcount">显示不可用</span></label>'
           + '<button class="dk-btn ok" id="dk-llm-save" style="font-size:12px;padding:1px 10px">💾 保存</button>'
           + '<span class="dk-msg" id="dk-llm-hint2" style="color:#2f9e44"></span>'
           + '</div>'
         html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">谁来答：<b>简单消息</b>=碎句/打招呼这类才走本地；<b>简单+闲聊</b>=废话也本地答（更省 token）；<b>尽量本地</b>=除任务型全本地。本地约 0.1 秒、<b>不花云端 token</b>；主人说的话和任务型提问永远走云端。任务型（找资源/写代码/查东西）不会交给小模型。</div>'
         // [qqbot-mod] 2026-10-28: 「📋 最近判定」整块挪到「⚙ 会话设置」页（主人指定），这里不再重复
+        // 2026-11-29：voice 模块关掉时整块语音设置不渲染（不然"关了还在显示"）
+        if (modOn('voice', true)) {
         html += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:14px 0 2px;gap:8px;align-items:center;flex-wrap:wrap">'
           + '<span>🎤 语音（偶尔发语音条）</span>'
           + '<span class="dk-msg" id="dk-vc-state" style="font-size:11px;color:#999">（读取中…）</span>'
@@ -3230,18 +4346,17 @@ try { ensureDockCss9() } catch (e) {}
           + '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer"><input type="checkbox" id="dk-vc-on"' + (v.mode === 'off' ? '' : ' checked') + '> 启用</label>'
           + '<span style="font-size:12px;color:#666">概率</span>'
           + '<input class="qqs-inp" id="dk-vc-prob" type="number" step="0.05" min="0" max="1" style="width:72px" value="' + esc(prob) + '">'
-          + '<span style="font-size:12px;color:#666">后端</span>'
-          + '<select class="qqs-inp" id="dk-vc-provider" style="min-width:150px">'
-          + [['edge', 'edge 在线（微软接口）'], ['http', '本地模型（GSV/Breeze）']].map(function (p) { return '<option value="' + p[0] + '"' + (String(v.provider || 'edge') === p[0] ? ' selected' : '') + '>' + p[1] + '</option>' }).join('')
-          + '</select>'
           + '<span style="font-size:12px;color:#666">音色</span>'
           + '<select class="qqs-inp" id="dk-vc-voice" style="min-width:170px"></select>'
+          + '<button class="dk-btn" id="dk-vc-audition" style="font-size:12px;padding:1px 10px">▶ 试听</button>'
           + '<button class="dk-btn ok" id="dk-vc-save" style="font-size:12px;padding:1px 10px">💾 保存</button>'
           + '<span class="dk-msg" id="dk-vc-hint2" style="color:#2f9e44"></span>'
           + '</div>'
-        
-        html += '<div id="dk-tts-engines" style="margin:6px 0 4px;font-size:12px">（语音方案读取中…）</div>'
-html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">本地模型=本机 GPT-SoVITS(9880)/Breeze(7860) 经适配层(9881)合成，零 token、不联网；服务没起会合成失败，就先切回 edge。概率 0.35 = 大约三条里有一条。</div>'
+        // 2026-11-29：原来这里是四张带"速度/适合场景"长文案的大卡片，主人要求跟选模型一样只看小卡片。
+        //   现在是一排胶囊（引擎名 + 状态点），点一下就切，说明文字收进 title。
+        html += '<div id="dk-tts-engines" style="margin:2px 0 4px;font-size:12px">（语音引擎读取中…）</div>'
+        html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">引擎决定"用谁合成"，音色决定"像谁"；点引擎小卡片立刻切换，音色改完点保存。概率 0.35 = 大约三条里有一条发语音。</div>'
+        }
         html += '<div id=dk-tool-card>'
           + '<div><b>🛠 最近工具报错（只在面板看，不发群）</b> '
           + '<button class=dk-btn id=dk-tool-reflog>🔄 刷新</button></div>'
@@ -3311,10 +4426,67 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         var stEl = panel ? panel.querySelector('#dk-llm-state') : null
         if (onEl) onEl.checked = c.enabled !== false
         if (mdEl) {
-          var cur = String(c.model || 'qwen2.5:0.5b')
-          var list = (c.models && c.models.length) ? c.models.slice() : []
-          if (list.indexOf(cur) < 0) list.unshift(cur)
-          mdEl.innerHTML = list.map(function (m) { return '<option value="' + esc(m) + '"' + (m === cur ? ' selected' : '') + '>' + esc(m) + '</option>' }).join('')
+          // 2026-11-29：下拉改成「注册表里真能生效的全部模型」（/models/choices），
+          //   原来只列 ollama /api/tags（服务没起就只剩 8b / 0.5b），strata 35B 永远不出现。
+          var ch = state.llmChoices
+          var opts = (ch && ch.ok && ch.llm && ch.llm.options) ? ch.llm.options : null
+          if (opts && opts.length) {
+            var curId = (ch.llm && ch.llm.current) || ''
+            if (!curId && c.model) {
+              var hit0 = null
+              opts.forEach(function (o) { if (!hit0 && o.ready && o.apply && o.apply.model === String(c.model)) hit0 = o })
+              curId = hit0 ? hit0.id : String(c.model)
+            }
+            var groups = [], byG = {}
+            // 2026-12-01：默认只渲染 ready 的条目；不可用的收进「显示不可用（N）」开关，
+            //   避免历史注册表里的存量模型（本机根本没下载）把选择器灌满噪声。
+            var nOff = opts.filter(function (o) { return !o.ready }).length
+            var showAll = !!state.llmShowAll
+            var shown = showAll ? opts.slice() : opts.filter(function (o) { return o.ready })
+            if (!showAll && curId && !shown.some(function (o) { return o.id === curId })) {
+              var curObj = opts.filter(function (o) { return o.id === curId })[0]
+              if (curObj) shown.unshift(curObj)   // 当前选中的那条必须留着，否则下拉会显示成"未选"
+            }
+            shown.forEach(function (o) {
+              var g = o.group || '其他'
+              if (!byG[g]) { byG[g] = []; groups.push(g) }
+              byG[g].push(o)
+            })
+            mdEl.innerHTML = '<option value="">(未选 · 当前 ' + esc(String((ch.llm.currentRaw && ch.llm.currentRaw.model) || c.model || '默认')) + ')</option>'
+              + groups.map(function (g) {
+                return '<optgroup label="' + esc(g + '（' + byG[g].filter(function (o) { return o.ready }).length + ' 可选）') + '">'
+                  + byG[g].map(function (o) {
+                    var suffix = o.ready ? ((o.sizeGb ? ' · ' + o.sizeGb + 'GB' : '') + (o.quant ? ' · ' + o.quant : '')) : ' · 不可选'
+                    return '<option value="' + esc(o.id) + '"' + (o.id === curId ? ' selected' : '') + (o.ready ? '' : ' disabled')
+                      + ' title="' + esc(o.note || '') + '">' + esc(o.label + suffix) + '</option>'
+                  }).join('') + '</optgroup>'
+              }).join('')
+            var offEl = panel ? panel.querySelector('#dk-llm-offcount') : null
+            if (offEl) offEl.textContent = nOff ? ('显示不可用（' + nOff + '）') : '显示不可用'
+            var swEl = panel ? panel.querySelector('#dk-llm-showall') : null
+            if (swEl) swEl.checked = showAll
+            var curOpt = null
+            opts.forEach(function (o) { if (!curOpt && o.id === curId) curOpt = o })
+            if (curOpt && curOpt.note) mdEl.setAttribute('title', curOpt.note)
+          } else {
+            // 2026-11-30：/models/choices 还没回来（或 host 没重启）时，也别只给一个当前值。
+            //   注册表里的语言模型全部列出来，后面标 backend，选中后由 /models/pick 解析。
+            var cur = String(c.model || 'qwen2.5:0.5b')
+            var regMap = {}
+            ;(c.regLlms || []).forEach(function (m) { if (m && m.id) regMap[String(m.id)] = String(m.backend || '') })
+            state.regLlms = c.regLlms || []
+            var list = []
+            ;(c.models || []).forEach(function (id) { if (id && list.indexOf(id) < 0) list.push(id) })
+            Object.keys(regMap).forEach(function (id) { if (list.indexOf(id) < 0) list.push(id) })
+            if (cur && list.indexOf(cur) < 0) list.unshift(cur)
+            mdEl.innerHTML = list.map(function (id) {
+              var bk = regMap[id] ? ' · ' + regMap[id] : ''
+              return '<option value="' + esc(id) + '"' + (id === cur ? ' selected' : '') + '>' + esc(id + bk) + '</option>'
+            }).join('')
+            if (!list.length || (list.length === 1 && list[0] === cur)) {
+              mdEl.setAttribute('title', '只读到 1 个模型：模型注册表没读到（检查 config/models.registry.json）或 ollama 没在这个端口')
+            }
+          }
         }
         if (stEl) {
           var s = c.loaded ? (c.serverUp ? ('● 服务在线 · ' + ((c.models || []).length) + ' 个模型') : '○ 服务离线（本地不接管, 全部走云端）') : '（读取中…）'
@@ -3351,11 +4523,9 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         var onEl = panel ? panel.querySelector('#dk-vc-on') : null
         var prEl = panel ? panel.querySelector('#dk-vc-prob') : null
         var vcEl = panel ? panel.querySelector('#dk-vc-voice') : null
-        var pvEl = panel ? panel.querySelector('#dk-vc-provider') : null
         var stEl = panel ? panel.querySelector('#dk-vc-state') : null
         if (onEl) onEl.checked = v.mode !== 'off'
         if (prEl) prEl.value = (v.prob === 0 || v.prob) ? v.prob : 0.35
-        if (pvEl) pvEl.value = String(v.provider || 'edge')
         var isLocal = String(v.provider || 'edge') === 'http'
         if (stEl) {
           var up = !!(v.localTts && v.localTts.up)
@@ -3376,11 +4546,22 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         }
       }
 
+      function loadLlmChoices() {
+        if (state.llmChoicesBusy) return
+        state.llmChoicesBusy = true
+        api('models/choices', '', 20000).then(function (j) {
+          state.llmChoicesBusy = false
+          state.llmChoices = (j && j.ok) ? j : null
+          if (state.tab === 'llm' && open) { try { extFillLocal() } catch (e) {} }
+        }).catch(function () { state.llmChoicesBusy = false })
+      }
+
       function loadExtCfg() {
+        try { loadLlmChoices() } catch (eC) {}
         api('ext-config', 'which=local').then(function (d) {
           var c = (state.extLocal || {})
           if (d && d.ok) {
-            c = { loaded: true, enabled: (d.config || {}).enabled !== false, model: (d.config || {}).model || 'qwen2.5:0.5b', who: (d.config || {}).whoAnswers || 'simple', serverUp: !!(d.ollama && d.ollama.up), models: (d.ollama && d.ollama.models) || [] }
+            c = { loaded: true, enabled: (d.config || {}).enabled !== false, model: (d.config || {}).model || 'qwen2.5:0.5b', who: (d.config || {}).whoAnswers || 'simple', serverUp: !!(d.ollama && d.ollama.up), models: (d.ollama && d.ollama.models) || [], regLlms: (d.registry && d.registry.llms) || [] }
           } else { c.loaded = true; c.serverUp = false }
           state.extLocal = c
           extFillLocal()
@@ -3413,8 +4594,42 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         var onEl = panel ? panel.querySelector('#dk-llm-on') : null
         var mdEl = panel ? panel.querySelector('#dk-llm-model') : null
         var whEl = panel ? panel.querySelector('#dk-llm-who') : null
+        var patch = { enabled: !!(onEl && onEl.checked), whoAnswers: whEl ? whEl.value : 'simple' }
+        var picked = mdEl ? String(mdEl.value || '') : ''
+        var ch = state.llmChoices
+        var opt = null
+        if (picked && ch && ch.ok && ch.llm && ch.llm.options) {
+          ch.llm.options.forEach(function (o) { if (!opt && o.id === picked) opt = o })
+        }
+        if (opt && opt.apply) {
+          // 选了具体模型 ⇒ 连同 provider / baseUrl 一起写（strata 经网关 8090，ollama 直连 11434）
+          patch.model = opt.apply.model
+          patch.provider = opt.apply.provider
+          patch.baseUrl = opt.apply.baseUrl
+        } else if (picked) {
+          patch.model = picked
+        }
         if (h) h.textContent = '保存中…'
-        apiPost('ext-config', { ns: state.ns || undefined, which: 'local', patch: { enabled: !!(onEl && onEl.checked), model: mdEl ? mdEl.value : '', whoAnswers: whEl ? whEl.value : 'simple' } }).then(function (d) {
+        // 2026-11-29：选了注册表里的模型就走 /models/pick —— 由 host 决定 provider/baseUrl，
+        //   并且**顺带写上网关 key**（key 不出现在浏览器里，避免把凭证塞进前端响应）。
+        // 2026-11-30：即使 /models/choices 没回来，只要值是注册表里的 id 也走 pick（host 会自己解析后端）。
+        var isRegModel = picked && (state.regLlms || []).some(function (m) { return m && m.id === picked })
+        var applyModel = (opt && opt.id)
+          ? apiPost('models/pick', { ns: state.ns || undefined, kind: 'llm', id: opt.id }).then(function (r) {
+            if (!r || !r.ok) throw new Error((r && r.error) || '切换模型失败')
+          })
+          : (isRegModel
+            ? apiPost('models/pick', { ns: state.ns || undefined, kind: 'llm', id: picked }).then(function (r) {
+              if (!r || !r.ok) throw new Error((r && r.error) || '切换模型失败')
+            })
+            : Promise.resolve())
+        applyModel.catch(function (e) {
+          if (h) h.textContent = '模型切换失败: ' + ((e && e.message) || e)
+        }).then(function () {
+          var keep = { enabled: patch.enabled, whoAnswers: patch.whoAnswers }
+          if (!opt && picked && !isRegModel) keep.model = picked   // 只有"手填的裸模型名"才直接写 model
+          return apiPost('ext-config', { ns: state.ns || undefined, which: 'local', patch: keep })
+        }).then(function (d) {
           if (d && d.ok) {
             var c = state.extLocal || {}
             c.enabled = (d.config || {}).enabled !== false
@@ -3435,75 +4650,60 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         var onEl = panel ? panel.querySelector('#dk-vc-on') : null
         var prEl = panel ? panel.querySelector('#dk-vc-prob') : null
         var vcEl = panel ? panel.querySelector('#dk-vc-voice') : null
-        var pvEl = panel ? panel.querySelector('#dk-vc-provider') : null
+        // 2026-11-29：后端不再单独选（那正是"冗余"的来源）。引擎由上面那排小卡片决定，
+        //   统一走 /tts-engines（它一次写 provider + model + voice + mode + prob，不会互相打回）。
+        var eng = (state.ttsEngines && state.ttsEngines.current && state.ttsEngines.current.engine) || 'edge'
         if (h) h.textContent = '保存中…'
-        var provider = pvEl ? pvEl.value : 'edge'
-        var patch = { mode: (onEl && onEl.checked) ? 'sometimes' : 'off', prob: prEl ? (parseFloat(prEl.value) || 0) : 0.35, voice: vcEl ? vcEl.value : '', provider: provider }
-        if (provider === 'http') {
-          // [qqbot-mod] engine-keep（主人 2026-10-27）：这里原来写死 model='gpt-sovits'，
-          //   于是在「本地模型」页选了 index/breeze 也被这一保存动作打回 gsv（后端 9880）——
-          //   表现就是"我设了新的也没用，永远是 9880"。现在只在没设过 model 时才给默认值。
-          var _curM = (state.extVoice && state.extVoice.model) || (state.contact && state.contact.engine) || 'gsv'
-          patch.model = _curM
-          patch.endpoint = (state.extVoice && state.extVoice.endpoint) || 'http://127.0.0.1:9881/v1/audio/speech'
+        var payload = {
+          engine: eng,
+          voice: vcEl ? vcEl.value : '',
+          mode: (onEl && onEl.checked) ? 'sometimes' : 'off',
+          prob: prEl ? (parseFloat(prEl.value) || 0) : 0.35,
         }
-        apiPost('ext-config', { ns: state.ns || undefined, which: 'voice', patch: patch }).then(function (d) {
+        apiPost('tts-engines', payload).then(function (d) {
           if (d && d.ok) {
-            var c = d.config || {}
-            var v = state.extVoice || {}
-            v.mode = c.mode || 'sometimes'
-            v.prob = c.prob
-            v.provider = c.provider || 'edge'
-            v.model = c.model || ''
-            v.endpoint = c.endpoint || ''
-            v.voice = c.voice || v.voice
-            v.loaded = true
-            state.extVoice = v
-            extFillVoice()
-            if (h) h.textContent = '已保存 ✓ 下一条回复生效'
+            if (h) h.textContent = '已保存 ✓ 下一条回复生效（' + eng + (payload.voice ? ' / ' + payload.voice : '') + '）'
+            loadExtCfg()
+            loadTtsEngines()
           } else if (h) h.textContent = '保存失败: ' + ((d && d.error) || '未知响应')
         })
       }
 
 
-      // [[qqbot-mod] panel-v3] ② 语音方案：把四套引擎的端口/模型大小/速度摊开，点一下真写 voice-config.json
+      // [[qqbot-mod] panel-v3] ② 语音引擎：一排小卡片（名字 + 状态点），选中的高亮。
+      //   2026-11-29 主人要求「不要那一堆说明文字，跟选模型一样用小卡片」——
+      //   速度/适用场景收进 title，界面上只留"能不能用 + 点了就切"。
       function ttsEngineRows(d) {
         var cur = (d && d.current) || {}
         var eng = (d && d.engines) || []
-        return eng.map(function (e) {
-          var on = String(cur.engine || '') === e.id
-          var upTxt = e.id === 'edge' ? '在线接口' : (e.up ? '● 在线' : '○ 没起')
-          var upCol = e.id === 'edge' ? '#868e96' : (e.up ? '#2f9e44' : '#e8590c')
-          return '<label style="display:flex;gap:6px;align-items:flex-start;padding:5px 7px;border:1px solid ' + (on ? '#4d6bfe' : '#e9ecef') + ';border-radius:8px;margin:0 0 5px;cursor:pointer;background:' + (on ? '#f3f6ff' : '#fff') + '">'
-            + '<input type="radio" name="dk-tts-engine" value="' + esc(e.id) + '"' + (on ? ' checked' : '') + ' style="margin-top:2px">'
-            + '<span style="flex:1;min-width:0">'
-            + '<b style="font-size:12.5px">' + esc(e.label) + '</b> '
-            + '<span style="color:' + upCol + ';font-size:11px">' + upTxt + (e.port ? (' :' + e.port) : '') + '</span>'
-            + (e.sizeGB ? ' <span style="color:#868e96;font-size:11px">· 模型 ' + e.sizeGB + 'GB</span>' : ' <span style="color:#868e96;font-size:11px">· 不占盘</span>')
-            + '<div style="color:#495057;font-size:11px">' + esc(e.speed) + '</div>'
-            + '<div style="color:#868e96;font-size:11px">' + esc(e.use) + '</div>'
-            + '</span></label>'
-        }).join('')
+        return '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
+          + eng.map(function (e) {
+            var on = String(cur.engine || '') === e.id
+            var dot = e.id === 'edge' ? '#868e96' : (e.up ? '#2f9e44' : '#e8590c')
+            var tip = [e.label, e.id === 'edge' ? '在线接口' : (e.up ? '在线' : '没起'), e.speed, e.use].filter(Boolean).join(' · ')
+            return '<button class="dk-btn" data-engine="' + esc(e.id) + '" title="' + esc(tip) + '"'
+              + ' style="display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:999px;font-size:12px;'
+              + 'border:1px solid ' + (on ? '#4d6bfe' : '#dee2e6') + ';background:' + (on ? '#edf2ff' : '#fff') + ';'
+              + 'color:' + (on ? '#3b5bdb' : '#495057') + ';font-weight:' + (on ? '600' : '400') + '">'
+              + '<span style="width:6px;height:6px;border-radius:50%;background:' + dot + ';flex:none"></span>'
+              + esc(e.label) + (e.port ? '<span style="color:#adb5bd;font-size:10px">:' + e.port + '</span>' : '')
+              + '</button>'
+          }).join('')
+          + '</div>'
       }
       async function loadTtsEngines() {
         var box = panel ? panel.querySelector('#dk-tts-engines') : null
         if (!box) return
         try {
           var d = await api('tts-engines', '')
-          if (!d || !d.ok) { box.textContent = '语音方案读取失败：' + ((d && d.error) || '?'); return }
+          if (!d || !d.ok) { box.textContent = '语音引擎读取失败：' + ((d && d.error) || '?'); return }
           state.ttsEngines = d
-          box.innerHTML = '<div style="font-weight:700;font-size:13px;margin:0 0 4px">🎚 语音合成方案（选一个 → 保存）</div>'
-            + ttsEngineRows(d)
-            + '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
-            + '<button class="dk-btn ok" id="dk-tts-apply" style="font-size:12px;padding:1px 10px">✔ 用这个方案</button>'
-            + '<button class="dk-btn" id="dk-tts-probe" style="font-size:12px;padding:1px 10px">🔄 重新探测</button>'
-            // [qqbot-mod] vram-soft 2026-10-28：6GB 卡上 IndexTTS 要 5300MB 而整机空闲上限只有 ~5.1GB，
-            // strict 门槛物理上永远达不到 → 每次都滑档。开这个 = 显存不够也强启，超出部分走
-            // Windows 共享显存（CUDA Sysmem Fallback），慢但能出声。
-            + '<label style="display:inline-flex;gap:4px;align-items:center;font-size:11px;cursor:pointer;user-select:none" title="Windows 会把显存装不下的权重溢到共享显存（内存），不会 OOM——慢但能出声。6GB 卡上想用 IndexTTS-2.5 必开。">'
-            + '<input type="checkbox" id="dk-tts-vramsoft"' + (d.vramSoft ? ' checked' : '') + '> 显存不够也强启（共享显存兜底）</label>'
+          box.innerHTML = ttsEngineRows(d)
+            + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px">'
+            + '<label style="display:inline-flex;gap:4px;align-items:center;font-size:11px;cursor:pointer;user-select:none" title="Windows 会把显存装不下的权重溢到共享显存（内存），不会 OOM——慢但能出声。">'
+            + '<input type="checkbox" id="dk-tts-vramsoft"' + (d.vramSoft ? ' checked' : '') + '> 显存不够也强启</label>'
+            + '<button class="dk-btn" id="dk-tts-probe" style="font-size:11px;padding:1px 8px">🔄 重新探测</button>'
             + '<span class="dk-msg" id="dk-tts-hint" style="font-size:11px"></span></div>'
-            + '<div style="font-size:11px;color:#868e96;line-height:1.6;margin-top:2px">适配层 ' + esc((d.adapter && d.adapter.endpoint) || '') + ' · ' + ((d.adapter && d.adapter.up) ? '在工作' : '没起') + '；方案切换只改 voice-config.json，下一条语音生效。</div>'
           var vs = box.querySelector('#dk-tts-vramsoft')
           if (vs) vs.onchange = async function () {
             var hint = box.querySelector('#dk-tts-hint')
@@ -3512,30 +4712,28 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
               var r = await apiPost('tts-engines', { vramSoft: !!vs.checked })
               if (hint) {
                 hint.style.color = (r && r.ok) ? '#2f9e44' : '#e03131'
-                hint.textContent = (r && r.ok) ? ((r.note || (vs.checked ? '已开启' : '已关闭')) + ' · 若适配层正在跑会自动按新策略重启') : ('失败：' + ((r && r.error) || '?'))
+                hint.textContent = (r && r.ok) ? ((r.note || (vs.checked ? '已开启' : '已关闭'))) : ('失败：' + ((r && r.error) || '?'))
               }
-              if (d) d.vramSoft = !!vs.checked
             } catch (e) { if (hint) { hint.style.color = '#e03131'; hint.textContent = '失败：' + ((e && e.message) || e) } }
           }
-          var ap = box.querySelector('#dk-tts-apply')
-          if (ap) ap.onclick = async function () {
-            var sel = box.querySelector('input[name="dk-tts-engine"]:checked')
-            var id = sel ? sel.value : ''
-            var hint = box.querySelector('#dk-tts-hint')
-            if (!id) { if (hint) hint.textContent = '先选一个方案'; return }
-            if (hint) hint.textContent = '保存中…'
-            try {
-              var r = await apiPost('tts-engines', { engine: id })
-              if (hint) {
-                hint.style.color = (r && r.ok) ? '#2f9e44' : '#e03131'
-                hint.textContent = (r && r.ok) ? ('已切到 ' + id + (r.note ? ('（' + r.note + '）') : '') + ' · 下一条生效') : ('失败：' + ((r && r.error) || '?'))
-              }
-              loadTtsEngines()
-            } catch (e) { if (hint) hint.textContent = '失败：' + ((e && e.message) || e) }
-          }
+          Array.prototype.forEach.call(box.querySelectorAll('[data-engine]'), function (btn) {
+            btn.onclick = async function () {
+              var id = btn.getAttribute('data-engine')
+              var hint = box.querySelector('#dk-tts-hint')
+              if (hint) { hint.style.color = '#868e96'; hint.textContent = '切换中…' }
+              try {
+                var r = await apiPost('tts-engines', { engine: id })
+                if (hint) {
+                  hint.style.color = (r && r.ok) ? '#2f9e44' : '#e03131'
+                  hint.textContent = (r && r.ok) ? ('已切到 ' + id + ' · 下一条生效') : ('失败：' + ((r && r.error) || '?'))
+                }
+                if (r && r.ok) { await loadExtCfg(); await loadTtsEngines() }
+              } catch (e) { if (hint) { hint.style.color = '#e03131'; hint.textContent = '失败：' + ((e && e.message) || e) } }
+            }
+          })
           var pb = box.querySelector('#dk-tts-probe')
           if (pb) pb.onclick = function () { loadTtsEngines() }
-        } catch (e) { box.textContent = '语音方案读取失败：' + ((e && e.message) || e) }
+        } catch (e) { box.textContent = '语音引擎读取失败：' + ((e && e.message) || e) }
       }
 
       // [qqbot-mod] contact-move（主人 2026-10-27）
@@ -3595,11 +4793,11 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         api('contact', { ns: state.ns || undefined }).then(function (d) {
           state.contact = (d && d.ok) ? d : (state.contact || {})
           state.contact.contactErr = (d && d.ok) ? '' : ((d && (d.error || d.reason)) || '联系方式读取失败')
-          if (state.tab === 'out') paintBody()
+          if (state.tab === 'roster' || state.tab === 'out') paintBody()
         }).catch(function (e) {
           state.contact = state.contact || {}
           state.contact.contactErr = '联系方式读取失败: ' + (e && e.message ? e.message : '?')
-          if (state.tab === 'out') paintBody()
+          if (state.tab === 'roster' || state.tab === 'out') paintBody()
         })
       }
 
@@ -3678,48 +4876,63 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         var rb = panel.querySelector('#dk-voice-audition-refresh')
         if (rb) rb.onclick = function () { state.voices = null; loadVoices() }
         var audio = panel.querySelector('#dk-voice-audio')
+        if (!audio) {
+          // 音色库那块没渲染时（没有候选音色），这里补一个播放器，保证试听键永远能用
+          audio = document.createElement('audio')
+          audio.id = 'dk-voice-audio'
+          audio.controls = true
+          audio.style.display = 'none'
+          audio.style.width = '100%'
+          var host = panel.querySelector('#dk-tts-engines')
+          if (host && host.parentNode) host.parentNode.insertBefore(audio, host.nextSibling)
+        }
         var hint = panel.querySelector('#dk-voice-audition-hint')
-        Array.prototype.forEach.call(panel.querySelectorAll('[data-audition]'), function (btn) {
-          btn.onclick = function () {
-            var v = btn.getAttribute('data-audition')
-            btn.disabled = true
-            var old = btn.textContent
-            if (hint) hint.textContent = '（' + v + '：先找预录样本…）'
-            // [qqbot-mod] 2026-10-28 主人要求「直接播放预先合成好的」：先直取预录样本（GET 音频本身，
-            //   404 才回落到真合成）。样本早就全量生成好了，这里应该 100% 秒播。
-            var direct = '/api/qqbot-settings/tts-preview-file?voice=' + encodeURIComponent(v) + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '') + '&t=' + Date.now()
-            var finish = function (src, note) {
-              btn.disabled = false
-              if (hint) hint.textContent = note
-              if (audio) {
-                audio.style.display = 'block'
-                audio.src = src
-                try { var pp = audio.play(); if (pp && pp.catch) pp.catch(function () { /* 自动播放被挡就手动点播放器 */ }) } catch (eP) { }
-              }
-            }
-            var probe = new Audio()
-            var to = setTimeout(function () { fallbackSynth() }, 4000)
-            probe.oncanplaythrough = function () { clearTimeout(to); finish(direct, '（⚡ 预录样本 · 秒播）') }
-            probe.onerror = function () { clearTimeout(to); fallbackSynth() }
-            probe.src = direct
-            function fallbackSynth() {
-              btn.disabled = true
-              if (hint) hint.textContent = '（' + v + ' 没有预录样本，真合成中…首次起服务要等）'
-              apiPost('tts-preview', { ns: state.ns || undefined, voice: v }).then(function (d) {
-                btn.disabled = false
-                btn.textContent = old
-                if (!d || !d.ok) {
-                  if (hint) hint.textContent = '合成失败：' + ((d && (d.error || d.reason)) || '?')
-                  return
-                }
-                finish(d.url, (d.cached ? '（⚡ 预录样本 · 秒播）' : '（' + v + ' ' + Math.round((d.ms || 0) / 100) / 10 + 's · 已存为预录样本，下次秒播）'))
-              }).catch(function (e2) {
-                btn.disabled = false
-                btn.textContent = old
-                if (hint) hint.textContent = '合成失败：' + (e2 && e2.message ? e2.message : '?')
-              })
+        // 统一的试听逻辑：先直取预录样本（秒播），404/超时才真合成。
+        function playVoice(v, btn, oldText) {
+          if (btn) btn.disabled = true
+          if (hint) hint.textContent = '（' + v + '：先找预录样本…）'
+          var direct = '/api/qqbot-settings/tts-preview-file?voice=' + encodeURIComponent(v) + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '') + '&t=' + Date.now()
+          var finish = function (src, note) {
+            if (btn) { btn.disabled = false; if (oldText != null) btn.textContent = oldText }
+            if (hint) hint.textContent = note
+            if (audio) {
+              audio.style.display = 'block'
+              audio.src = src
+              try { var pp = audio.play(); if (pp && pp.catch) pp.catch(function () { /* 自动播放被挡就手动点播放器 */ }) } catch (eP) { }
             }
           }
+          var probe = new Audio()
+          var to = setTimeout(function () { fallbackSynth() }, 4000)
+          probe.oncanplaythrough = function () { clearTimeout(to); finish(direct, '（⚡ 预录样本 · 秒播）') }
+          probe.onerror = function () { clearTimeout(to); fallbackSynth() }
+          probe.src = direct
+          function fallbackSynth() {
+            if (btn) btn.disabled = true
+            if (hint) hint.textContent = '（' + v + ' 没有预录样本，真合成中…首次起服务要等）'
+            apiPost('tts-preview', { ns: state.ns || undefined, voice: v }).then(function (d) {
+              if (!d || !d.ok) {
+                if (btn) { btn.disabled = false; if (oldText != null) btn.textContent = oldText }
+                if (hint) hint.textContent = '合成失败：' + ((d && (d.error || d.reason)) || '?')
+                return
+              }
+              finish(d.url, (d.cached ? '（⚡ 预录样本 · 秒播）' : ('（' + v + ' ' + Math.round((d.ms || 0) / 100) / 10 + 's · 已存为预录样本，下次秒播）')))
+            }).catch(function (e2) {
+              if (btn) { btn.disabled = false; if (oldText != null) btn.textContent = oldText }
+              if (hint) hint.textContent = '合成失败：' + (e2 && e2.message ? e2.message : '?')
+            })
+          }
+        }
+        // ① 语音行上的「▶ 试听」：听当前选中的音色
+        var one = panel.querySelector('#dk-vc-audition')
+        if (one) one.onclick = function () {
+          var sel = panel.querySelector('#dk-vc-voice')
+          var v = sel && sel.value
+          if (!v) { if (hint) hint.textContent = '先选个音色'; return }
+          playVoice(v, one, null)
+        }
+        // ② 音色库里的每个「▶️ 试听」
+        Array.prototype.forEach.call(panel.querySelectorAll('[data-audition]'), function (btn) {
+          btn.onclick = function () { playVoice(btn.getAttribute('data-audition'), btn, btn.textContent) }
         })
         Array.prototype.forEach.call(panel.querySelectorAll('[data-usevoice]'), function (btn) {
           btn.onclick = function () {
@@ -3744,16 +4957,12 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         if (!panel) return
         var lBtn = panel.querySelector('#dk-llm-save')
         if (lBtn) lBtn.onclick = function () { saveExtLocal() }
+        // 显示/隐藏「不可用」模型：只改渲染，不写配置
+        var swAll = panel.querySelector('#dk-llm-showall')
+        if (swAll) swAll.onchange = function () { state.llmShowAll = !!swAll.checked; extFillLocal() }
         var vBtn = panel.querySelector('#dk-vc-save')
         if (vBtn) vBtn.onclick = function () { saveExtVoice() }
-        var pvSel = panel.querySelector('#dk-vc-provider')
-        if (pvSel) pvSel.onchange = function () {
-          var v = state.extVoice || (state.extVoice = {})
-          v.provider = pvSel.value
-          // 切后端时音色跟着切默认值，避免 edge 音色 id 留在本地档（默认=xiaolan_cute，主人 2026-10-28 定）
-          v.voice = v.provider === 'http' ? 'xiaolan_cute' : 'zh-CN-XiaoxiaoNeural'
-          extFillVoice()
-        }
+        // 2026-11-29：后端下拉已去掉（引擎由上面的小卡片决定），这里不再有 provider onchange
         var rBtn = panel.querySelector('#dk-llm-reflog')
         if (rBtn) rBtn.onclick = function () { loadAnswerLog() }
         if (panel.querySelector('#dk-llm-model') || panel.querySelector('#dk-vc-voice')) loadExtCfg()
@@ -3808,6 +5017,13 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
   }
       // ── 🎮 小游戏（2026-10-25）：看对局 / 强制收摊 / 玩法提示 ──
       function gamesCardHtml() {
+        // 卡片级模块闸：小游戏关了但桌宠还开着时，这一页只留桌宠卡（标签由「任一模块开启」决定，不会整页消失）
+        var petHtml = petCompanionHtml()
+        if (!modOn('games', false)) {
+          return petHtml
+            ? '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:4px 0">🎮 小游戏模块关着（设置页 ⑬ 模块中心可开）；下面只放桌宠。</div>' + petHtml
+            : '<div class="dk-empty">桌宠与小游戏都关着 → 设置页 ⑬ 模块中心可开</div>'
+        }
         var k = (state.games && state.games.kinds) || []
         var html = '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 2px">'
           + '<span>🎮 小游戏陪玩</span>'
@@ -3819,7 +5035,7 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
           + '对局状态落盘，15 分钟没动静自动收摊。会话里也可以让她开局/收摊（走 game 工具）。</div>'
         html += '<div style="font-size:12px;color:#555;margin:6px 0 2px">会玩的游戏：'
           + (k.length ? k.map(function (x) { return esc(x.title || x.id) }).join(' · ') : '（读取中…）') + '</div>'
-        html += petCompanionHtml()
+        html += petHtml
         html += '<div style="font-weight:600;font-size:12px;margin:8px 0 2px">进行中的对局</div>'
         html += '<div class="dk-list" id="dk-games-list" style="min-height:40px"><div class="dk-empty">加载中…</div></div>'
         return html
@@ -3901,7 +5117,11 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         html += '</div>'
         html += '<div class="dk-row" style="flex-wrap:wrap;margin:6px 0 2px">'
           + '<button class="dk-btn ok" id="dk-llm-load">▶ 唤醒（钉 30 分钟）</button>'
-          + '<select class="qqs-sel" id="dk-llm-model" style="max-width:170px">'
+          // 2026-11-29 修：这个下拉原来也叫 id="dk-llm-model"，和下面「本地代答」的模型下拉**重名**。
+          //   浏览器按 DOM 顺序取第一个 ⇒ extFillLocal 填的是这一行（只有 1~2 个选项），
+          //   本地代答那行永远停在 8b/0.5b 的兜底列表，保存时读到的也是第一个 ⇒ "选不了模型"。
+          + '<span style="font-size:11px;color:#868e96">唤醒预热用</span>'
+          + '<select class="qqs-sel" id="dk-wake-model" style="max-width:170px">'
           + '<option value="">' + esc(d.model || '默认模型') + '</option>'
           + (d.gameModel && d.gameModel !== d.model ? '<option value="' + esc(d.gameModel) + '">' + esc(d.gameModel) + '</option>' : '')
           + '</select>'
@@ -3982,7 +5202,7 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         if (state.tab === 'llm') refreshLlmCard()
       }
       async function llmControl(action, minutes) {
-        var d = await apiPost('llm-control', { action: action, minutes: minutes, model: (panel && panel.querySelector('#dk-llm-model') || {}).value || '' })
+        var d = await apiPost('llm-control', { action: action, minutes: minutes, model: (panel && panel.querySelector('#dk-wake-model') || {}).value || '' })
         if (d && d.ok === false && d.error) state.msg = '操作失败：' + d.error
         await loadLlm()
       }
@@ -4614,10 +5834,11 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         return '/api/qqbot-settings/pet-outfit-preview?form=' + encodeURIComponent(formId) + '&outfit=' + encodeURIComponent(outfit) + '&t=' + Date.now()
       }
       function petCompanionHtml() {
+        if (!modOn('pet', true)) return ''
         var html = '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 2px">'
           + '<span>🐋 桌宠·多形态</span>'
           + '<span class="q-pill ok">零模型 · 纯动作</span>'
-          + '<button class="dk-btn" id="dk-interview-open" style="font-size:12px;padding:2px 10px">面试官通话</button>'
+          + (modOn('interview', false) ? '<button class="dk-btn" id="dk-interview-open" style="font-size:12px;padding:2px 10px">面试官通话</button>' : '')
           + '<button class="dk-btn" id="dk-pet-toggle" style="font-size:12px;padding:2px 10px;margin-left:auto">⏻ 关闭桌宠</button>'
           + '</div>'
         html += '<div id="dk-pet-box"><div class="dk-msg" style="font-size:11px;color:#888">桌宠面板加载中…（宿主没启动时会提示原因，不会一直空着）</div></div>'
@@ -6685,7 +7906,8 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
       }
       // ⚙️ 出站方式: 读当前账号(ns)配置
       function loadOutMode() {
-        if (state.tab !== 'out') return
+        // 2026-11-29：「出站方式」随联系方式一起并进了「群组与联络」页
+        if (state.tab !== 'roster' && state.tab !== 'out') return
         fetch(READ + (state.ns ? '?' + outNsQ() : '')).then(function (r) { return r.json() }).then(function (d) {
           if (d && d.value) { state.outMode = (d.value.outboundMode === 'detail' || d.value.outboundMode === 'passive' || d.value.outboundMode === 'silent' || d.value.outboundMode === 'nothink' ? d.value.outboundMode : 'adaptive'); state.outRev = d.revision; paintBody() }
         }).catch(function () {})
@@ -7542,7 +8764,7 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         var h = panel.querySelector('.dk-h')
         if (!h) return
         var opts = state.accts.map(function (a) { return '<option value="' + esc(a.ns) + '"' + (a.ns === state.ns ? ' selected' : '') + '>' + esc(a.ns) + (a.appId ? ' (' + a.appId + ')' : '') + (a.disabled ? ' [停用]' : '') + '</option>' }).join('')
-        h.innerHTML = '<img src="data:image/png;base64,' + QQS_WHALE_B64 + '" alt="" style="width:22px;height:22px;border-radius:50%;object-fit:cover;flex:none;background:#e3f4ff"><span>QQ 群管理台</span>'
+        h.innerHTML = '<img src="data:image/png;base64,' + QQS_WHALE_B64 + '" alt="" style="width:22px;height:22px;border-radius:50%;object-fit:cover;flex:none;background:#e3f4ff"><span>小蓝 · 控制台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
           + '<span style="flex:1"></span>'
           + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发 · v1101c4</span>'
@@ -8376,6 +9598,136 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
           if (state.tab === 'memory') paintBody()
         })
       }
+      // ── 模块开关 → 浮窗标签（2026-11-28）────────────────────────────────────
+      // 标签清单的唯一来源是 host 的 /api/qqbot-settings/modules（= config/modules.json）。
+      // 规则：模块关掉 ⇒ 它的标签**不显示**（不是置灰）；接口读不到时全部显示，
+      //   绝不因为接口没起来把浮窗变成空白（兼容旧实例/后端还没重启的情况）。
+      var DOCK_TABS = [
+        // 2026-11-29 合并（主人要求）：📇 群组管理 + 💠 联系方式 → 一个「群组与联络」；
+        //   🎚 模块 → 并入「⚙ 会话设置」。浮窗标签从 10 个减到 7 个，关掉的模块不再留空壳。
+        { key: 'roster', label: '📇 群组与联络' },
+        { key: 'chat', label: '💬 聊天' },
+        { key: 'memory', label: '🧠 记忆' },
+        { key: 'session', label: '⚙ 会话与模块' },
+        { key: 'bili', label: '🛰 运营中心' },
+        { key: 'video', label: '🎬 创作台' },
+        { key: 'games', label: '🐋 陪玩' },
+        { key: 'llm', label: '🖥 本地模型' },
+      ]
+      var dockHidden = {}
+      var moduleOn = {}          // moduleId -> 是否开启（浮窗内部卡片级显隐用：桌宠/小游戏/面试官）
+      try { var _dh = localStorage.getItem('qqs-dock-hidden-tabs'); if (_dh) dockHidden = JSON.parse(_dh) || {} } catch (e) {}
+      try { var _mo = localStorage.getItem('qqs-dock-modules-on'); if (_mo) moduleOn = JSON.parse(_mo) || {} } catch (e) {}
+      function dockTabVisible(k) { return !dockHidden[k] }
+      // 模块 → 标签：**同一个标签可能挂多个模块**（桌宠和小游戏都挂在「陪玩」上）。
+      // 规则：只要还有一个挂在这个标签上的模块是开的，标签就留着 —— 别因为关掉小游戏把桌宠也弄没了。
+      function applyModules(j) {
+        if (!j || !j.ok || !Array.isArray(j.modules)) return false
+        var declared = {}, onTabs = {}, on = {}
+        j.modules.forEach(function (m) {
+          if (!m || !m.id) return
+          on[m.id] = !!m.enabled
+          ;(m.dock || []).forEach(function (k) {
+            declared[k] = true
+            if (m.enabled) onTabs[k] = true
+          })
+        })
+        var next = {}
+        DOCK_TABS.forEach(function (t) {
+          if (declared[t.key] && !onTabs[t.key]) next[t.key] = true
+        })
+        dockHidden = next
+        moduleOn = on
+        try { localStorage.setItem('qqs-dock-hidden-tabs', JSON.stringify(next)) } catch (e) {}
+        try { localStorage.setItem('qqs-dock-modules-on', JSON.stringify(on)) } catch (e) {}
+        try { if (state && next[state.tab]) state.tab = 'chat' } catch (e) {}
+        return true
+      }
+      /** 浮窗内部卡片级开关：读不到模块清单时按 fallback 走（不因为接口没起来把卡片全藏了） */
+      function modOn(id, fallback) {
+        return Object.prototype.hasOwnProperty.call(moduleOn, id) ? moduleOn[id] === true : !!fallback
+      }
+      function loadModules() {
+        return api('modules').then(function (j) {
+          if (j && j.ok && Array.isArray(j.modules)) state.modulesData = j
+          if (applyModules(j) && open) { try { paintBody() } catch (e) {} }
+          return j
+        })
+      }
+      try { loadModules() } catch (eLM) {}
+
+      // ── 🎚 模块页（2026-11-29）：开关必须在浮窗里也点得到 ─────────────────────
+      //  主人反馈"根本没有对应的开关"：设置页 ⑬ 在最底下，浮窗里又只有标签显隐。
+      //  这里直接把注册表渲染成开关列表（同一份 /modules，不新增数据源）。
+      function modulesCardHtml() {
+        var d = state.modulesData
+        var head = '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap">'
+          + '<span>🎚 模块总闸</span>'
+          + '<span class="dk-msg" id="dk-mod-state" style="font-size:11px;color:#888">' + (d ? ((d.modules || []).filter(function (m) { return m.enabled }).length + ' / ' + (d.modules || []).length + ' 已开') : '（读取中…）') + '</span>'
+          + '<button class="dk-btn" id="dk-mod-reload" style="font-size:11px;padding:1px 8px">🔄 重新读</button>'
+          + '<span class="dk-msg" id="dk-mod-hint" style="font-size:11px"></span>'
+          + '</div>'
+        if (!d || !Array.isArray(d.modules) || !d.modules.length) {
+          return head + '<div class="dk-empty">读不到模块清单（host 没重启？重启 DSH 后 /api/qqbot-settings/modules 才有）</div>'
+        }
+        var groups = (d.groups && d.groups.length) ? d.groups : [{ id: 'core', name: '全部' }]
+        var h2 = head + '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:2px 0 6px">清单在 config/modules.json（唯一来源）。关掉 = 整块不工作，浮窗标签一起消失（不是置灰）；改完立刻生效，不用重启。外部插件（微信/小天才）在宿主插件页启停。</div>'
+        h2 += groups.map(function (g) {
+          var list = (d.modules || []).filter(function (m) { return (m.group || 'core') === g.id })
+          if (!list.length) return ''
+          return '<div style="margin:6px 0 10px">'
+            + '<div style="font-size:12px;font-weight:700;color:#495057;margin:0 0 2px">' + esc((g.icon ? g.icon + ' ' : '') + (g.name || g.id)) + '</div>'
+            + list.map(function (m) {
+              var locked = !m.toggleable
+              var on = !!m.enabled
+              return '<label style="display:flex;gap:8px;align-items:flex-start;padding:5px 0;border-bottom:1px dashed #f0ecff;cursor:' + (locked ? 'not-allowed' : 'pointer') + ';opacity:' + (locked ? '.72' : '1') + '">'
+                + '<input type="checkbox" data-mod="' + esc(m.id) + '"' + (on ? ' checked' : '') + (locked ? ' disabled' : '') + ' style="margin-top:3px">'
+                + '<span style="flex:1;min-width:0">'
+                + '<span style="font-size:12.5px;font-weight:' + (on ? '600' : '400') + '">' + esc((m.icon ? m.icon + ' ' : '') + m.name) + '</span>'
+                + (locked ? ' <span style="font-size:10px;color:#868e96;border:1px solid #dee2e6;border-radius:4px;padding:0 4px">' + (m.managed === 'external' ? '外部插件' : '常开') + '</span>' : '')
+                + '<div style="font-size:11px;color:#868e96;line-height:1.5">' + esc(m.desc || '') + '</div>'
+                + (m.effect ? '<div style="font-size:10px;color:' + (on ? '#868e96' : '#e8590c') + ';line-height:1.5">' + (on ? '开启时：' : '关掉后：') + esc(m.effect) + '</div>' : '')
+                + '</span></label>'
+            }).join('')
+            + '</div>'
+        }).join('')
+        return h2
+      }
+      function bindModules() {
+        var hint = panel ? panel.querySelector('#dk-mod-hint') : null
+        var rb = panel ? panel.querySelector('#dk-mod-reload') : null
+        if (rb) rb.onclick = function () { try { loadModules() } catch (e) {} }
+        Array.prototype.forEach.call(panel ? panel.querySelectorAll('[data-mod]') : [], function (cb) {
+          if (cb.disabled) return
+          cb.onchange = function () {
+            var id = cb.getAttribute('data-mod')
+            var want = !!cb.checked
+            cb.disabled = true
+            if (hint) { hint.style.color = '#868e96'; hint.textContent = '切换中…' }
+            apiPost('modules', { id: id, enabled: want }).then(function (j) {
+              cb.disabled = false
+              if (!j || !j.ok) {
+                cb.checked = !want
+                if (hint) { hint.style.color = '#e03131'; hint.textContent = '失败：' + ((j && j.error) || '未知') }
+                return
+              }
+              if (hint) { hint.style.color = '#2f9e44'; hint.textContent = (want ? '已开启 ' : '已关闭 ') + id + ' · 立刻生效' }
+              var st = panel ? panel.querySelector('#dk-mod-state') : null
+              api('modules').then(function (nj) {
+                if (nj && nj.ok) {
+                  state.modulesData = nj
+                  applyModules(nj)
+                  if (st) st.textContent = ((nj.modules || []).filter(function (m) { return m.enabled }).length + ' / ' + (nj.modules || []).length + ' 已开')
+                  try { paintBody() } catch (e) {}
+                }
+              })
+            }).catch(function (e) {
+              cb.disabled = false; cb.checked = !want
+              if (hint) { hint.style.color = '#e03131'; hint.textContent = '失败：' + ((e && e.message) || e) }
+            })
+          }
+        })
+      }
       // [qqbot-mod] panel-crash 渲染兜底：paintBody 里任何一处 undefined 都会让整个 dock 变空白
       function paintBody() {
         try {
@@ -8422,17 +9774,12 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
           var label = c.name ? (c.name + ' (' + tail + ')') : ('私聊 ' + tail)
           return '<option value="' + esc(c.id) + '"' + (c.id === state.sendTo ? ' selected' : '') + '>' + esc(label) + '</option>'
         }).join('')
+        // 标签由模块注册表驱动：关掉的模块不渲染标签（chat 恒在，最少留一个可用页）
+        if (dockHidden[state.tab]) state.tab = 'chat'
         var tabs = '<div class="dk-tab">'
-          + '<button data-t="roster" class="' + (state.tab === 'roster' ? 'on' : '') + '">📇 群组管理</button>'
-          + '<button data-t="chat" class="' + (state.tab === 'chat' ? 'on' : '') + '">💬 聊天</button>'
-          + '<button data-t="memory" class="' + (state.tab === 'memory' ? 'on' : '') + '">🧠 记忆</button>'
-          // 主标签 join/mute/send 已并入「群组管理」（补丁 merge-group-tabs）
-          + '<button data-t="out" class="' + (state.tab === 'out' ? 'on' : '') + '">💠 联系方式</button>'
-          + '<button data-t="session" class="' + (state.tab === 'session' ? 'on' : '') + '">⚙ 会话设置</button>'
-          + '<button data-t="bili" class="' + (state.tab === 'bili' ? 'on' : '') + '">🛰 运营中心</button>'
-          + '<button data-t="video" class="' + (state.tab === 'video' ? 'on' : '') + '">🎬 创作台</button>'
-          + '<button data-t="games" class="' + (state.tab === 'games' ? 'on' : '') + '">🐋 陪玩</button>'
-          + '<button data-t="llm" class="' + (state.tab === 'llm' ? 'on' : '') + '">🖥 本地模型</button>'
+          + DOCK_TABS.filter(function (t) { return dockTabVisible(t.key) }).map(function (t) {
+            return '<button data-t="' + t.key + '" class="' + (state.tab === t.key ? 'on' : '') + '">' + t.label + '</button>'
+          }).join('')
           + '</div>'
         var body = tabs
         var status = state.msg ? '<div class="dk-msg" style="color:#2f9e44;margin:4px 0">' + esc(state.msg) + '</div>' : ''
@@ -8595,6 +9942,18 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
           body += '<div class="dk-list" id="dk-roster-list"></div>'
           // ── M3 群发面板(与「📤 群发 · 广播」子页共用, 2026-09-10 抽成 broadcastPanel) ──
           body += broadcastPanel()
+          // ── 2026-11-29：原「💠 联系方式」页整块并进来（群组管理 + 联络 = 一页） ──
+          var om = state.outMode || 'adaptive'
+          if (om === 'nothink') body += '<div class="dk-msg" style="color:#c23131;margin:2px 0">⚠️ 当前为「完全不思考」(设置页开启): QQ 入站不唤醒 AI。发 /outmode adaptive 可唤醒。</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:12px 0 2px">⇄ 出站方式(保存即热更新,不用重启)</div>'
+          body += '<div class="dk-row">'
+            + ['adaptive','detail','passive','silent'].map(function (m2) { return '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px;color:#333"><input type="radio" name="dk-outmode" value="' + m2 + '"' + (om === m2 ? ' checked' : '') + '> ' + (m2==='adaptive' ? '适配主动(推荐默认)' : (m2==='detail' ? '详细主动(连工具调用一起推)' : (m2==='passive' ? '被动(只回最后一句)' : '完全不出站(静默)'))) + '</label>' }).join('')
+            + '</div>'
+          body += '<div class="dk-msg" style="line-height:1.6">适配主动=和QQ有关的会话回复都发到QQ: 刚收到真人消息时前5条带引用回你(能看到回的是哪句), 第6条起自动转独立新消息, 连发不被QQ吞; 定时/后台等没有新真人消息的主动推送也走独立消息。'
+          body += '详细主动=聊天行为与适配主动完全一样, 但额外把 AI 的工具调用(🔧 工具调用)与工具结果也推到 QQ —— 能在 QQ 上看她正在干什么; 消息会明显变多, 看完记得切回适配主动。'
+          body += '被动=始终以「回复你那条」发出, 连发约4~5条后会被QQ吞掉。完全不出站=本机静默, 不向QQ发任何回复(AI 可用工具随时切回)。本开关对纯web(没绑QQ)的会话不生效。</div>'
+          body += '<span class="dk-msg" id="dk-out-hint" style="color:#2f9e44;margin:4px 0"></span>'
+          body += contactHtml()
         } else if (state.tab === 'broadcast') {
           // 📢 广播子页(2026-09-10 主人要求: 群发并入「📤 群发」主标签; 目标复用 📇群组管理 的勾选)
           body += sendSubTabs()
@@ -8615,19 +9974,6 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
             body += '</div>'
           }
           body += broadcastPanel()
-        } else if (state.tab === 'out') {
-          var om = state.outMode || 'adaptive'
-          if (om === 'nothink') body += '<div class="dk-msg" style="color:#c23131;margin:2px 0">⚠️ 当前为「完全不思考」(设置页开启): QQ 入站不唤醒 AI。发 /outmode adaptive 可唤醒。</div>'
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:4px 0 2px">⇄ 出站方式(保存即热更新,不用重启)</div>'
-          body += '<div class="dk-row">'
-            + ['adaptive','detail','passive','silent'].map(function (m2) { return '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px;color:#333"><input type="radio" name="dk-outmode" value="' + m2 + '"' + (om === m2 ? ' checked' : '') + '> ' + (m2==='adaptive' ? '适配主动(推荐默认)' : (m2==='detail' ? '详细主动(连工具调用一起推)' : (m2==='passive' ? '被动(只回最后一句)' : '完全不出站(静默)'))) + '</label>' }).join('')
-            + '</div>'
-          body += '<div class="dk-msg" style="line-height:1.6">适配主动=和QQ有关的会话回复都发到QQ: 刚收到真人消息时前5条带引用回你(能看到回的是哪句), 第6条起自动转独立新消息, 连发不被QQ吞; 定时/后台等没有新真人消息的主动推送也走独立消息。'
-          body += '详细主动=聊天行为与适配主动完全一样, 但额外把 AI 的工具调用(🔧 工具调用)与工具结果也推到 QQ —— 能在 QQ 上看她正在干什么; 消息会明显变多, 看完记得切回适配主动。'
-          body += '被动=始终以「回复你那条」发出, 连发约4~5条后会被QQ吞掉。完全不出站=本机静默, 不向QQ发任何回复(AI 可用工具随时切回)。本开关对纯web(没绑QQ)的会话不生效。</div>'
-          body += '<span class="dk-msg" id="dk-out-hint" style="color:#2f9e44;margin:4px 0"></span>'
-          // [qqbot-mod] contact-move：联系方式 = QQ 侧清单 + B 站学习记录 + 学习心得
-          body += contactHtml()
         } else if (state.tab === 'bili') {
           // [qqbot-mod] ops-vs-creator 2026-11-16：出图/视频/历史任务/投稿搬去「🎬 创作台」
           body += accountsHtml()
@@ -8674,6 +10020,8 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
           // ⚙ 单会话设置(2026-09-13 主人定): 放"每个会话单独生效"的设置。
           // 次级标签: 🧠 智能回复 / 📄 空白样板(留作以后加新设置的模板)。
           body += sessionSubTabs()
+          // 2026-11-29：模块开关并入本页顶部（原来单独一个 🎚 标签，主人说冗余）
+          body += modulesCardHtml()
           var st = (state.stTab === 'cl' || state.stTab === 'blank') ? 'lm' : (state.stTab || 'lm')
           if (st === 'cl') {
             // ── 🚫 无上下文模式(2026-09-27 主人定): 每个会话单独生效 ──
@@ -9008,10 +10356,16 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
               var btn = (t && t.closest) ? t.closest('.dk-tab button') : null
               if (!btn || !panel.contains(btn)) return
               var want = btn.getAttribute('data-t')
+              // 2026-11-29：'out' / 'modules' 两个标签已并入 roster / session。
+              //   旧缓存或老书签里如果还留着这俩 key，这里做一次兼容重定向。
+              if (want === 'out') want = 'roster'
+              if (want === 'modules') want = 'session'
               if (!want || want === state.tab) return
               state.tab = want; state.msg = ''
-              if (want === 'out') { try { loadOutMode() } catch (e) {} try { loadContact() } catch (e) {} }
+              if (want === 'roster') { try { loadOutMode() } catch (e) {} try { loadContact() } catch (e) {} }
               if (want === 'bili') { try { loadBiliLog() } catch (e) {} try { loadDrawInfo() } catch (e) {} }
+              if (want === 'session') { try { loadModules() } catch (e) {} }
+              if (want === 'llm') { try { loadLlmChoices() } catch (e) {} }
               try { paintBody() } catch (e) {}
             })
           }
@@ -9028,6 +10382,7 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         // [qqbot-mod] video-radar 2026-10-27：视频雷达页绑定
         // [qqbot-mod] ops-center 2026-10-30：评论中心搬进运营中心页，绑定两页都要跑
         if (state.tab === 'video' || state.tab === 'bili') { try { bindVideoRadar() } catch (eV) { console.warn('[qqbot] bindVideoRadar', eV && eV.message) } }
+        if (state.tab === 'session') { try { bindModules() } catch (eM) { console.warn('[qqbot] bindModules', eM && eM.message) } }
         if (state.tab === 'llm') { try { bindLlmCard() } catch (eL) { console.warn('[qqbot] bindLlmCard', eL && eL.message) } if (!state.voices) try { loadVoices()  } catch (eV) { } try { bindAudition() } catch (eA) { console.warn('[qqbot] bindAudition', eA && eA.message) }
           // [qqbot-mod] llm-tab-extbind 2026-10-27：本页也渲染了 extCardHtml（本地代答/语音/工具报错三张卡），
           //   但 bindExtCard/bindToolErrCard 原先只在「单会话」页的 bindLocalModel 里调用 ——
@@ -9039,6 +10394,7 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
         bindPanelDrag()
         if (state.tab === 'send') applyTargetFilter(panel, state)
         if (state.tab === 'out') { try { bindContact() } catch (eC3) { console.warn('[qqbot] bindContact', eC3 && eC3.message) } }
+        if (state.tab === 'roster') { try { bindContact() } catch (eC4) { console.warn('[qqbot] bindContact', eC4 && eC4.message) } }
         if (state.tab === 'chat') renderChatList()
         try { if (state.tab === 'chat') b.classList.add('dk-b-chat'); else b.classList.remove('dk-b-chat') } catch (eC2) {}
         try { ensureDockGrip(); layoutPanel() } catch (eL2) {}
@@ -9295,8 +10651,8 @@ html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">�
           btn.onclick = function () {
             state.tab = btn.getAttribute('data-t'); state.msg = ''
             if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
-            else if (state.tab === 'out') { loadOutMode(); loadContact() }
-            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }
+            else if (state.tab === 'roster') { loadOutMode(); loadContact() }
+            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel(); loadModules() }
             else if (state.tab === 'games') { bindGamesCard() }
             else if (state.tab === 'bp') loadBotplay()
             else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; }

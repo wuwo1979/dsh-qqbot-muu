@@ -1,4 +1,4 @@
-# 插件市场提交（awesome-dsh-plugin）
+﻿# 插件市场提交（awesome-dsh-plugin）
 
 本目录只放**提交给 `awesome-dsh-plugin` 的条目 YAML**，不含任何运行数据、聊天记录、Cookie、Token 或 openid。
 

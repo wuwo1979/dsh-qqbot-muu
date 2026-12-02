@@ -100,8 +100,19 @@ const ENDS = '。！？!?…~～';
 
 /** 切成气泡（保留标点） */
 export function splitBubbles(text, max = 3) {
-  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  const raw = String(text || '').replace(/\r/g, '').trim();
+  if (!raw) return [];
+  // 2026-12-01 主人反馈「语句段落划分有问题」：
+  //   旧实现一上来就把换行 `/\\s+/` 压成空格，再按句号硬切，最后 `slice(0, max)` ——
+  //   ① 多段排版的回复被拍平成一坨；② 超过 max 条的**后半段直接丢掉**（真的会少半句话）。
+  //   所以这里先做「该不该拆」的判定：只要模型用了换行/列表/代码块，就说明它有意分段，
+  //   一律原样一条发出，绝不按标点肢解。
+  if (/\n/.test(raw)) return [raw];
+  if (/```|`[^`\n]+`/.test(raw)) return [raw];
+  if (/^\s*(?:[-*+]\s|\d+[.)]\s|>\s)/m.test(raw)) return [raw];
+  const t = raw.replace(/[ \t]+/g, ' ').trim();
   if (!t) return [];
+
   const parts = [];
   let cur = '';
   for (const ch of t) {
@@ -127,7 +138,12 @@ export function splitBubbles(text, max = 3) {
       merged[merged.length - 1] += t2;
     } else merged.push(t2);
   }
-  return merged.slice(0, Math.max(1, max));
+  const cap = Math.max(1, max);
+  if (merged.length <= cap) return merged;
+  // 收口：超出上限的**全部并进最后一条**，一个字都不丢（旧版 slice 会静默截断）
+  const head = merged.slice(0, cap - 1);
+  head.push(merged.slice(cap - 1).join(''));
+  return head;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

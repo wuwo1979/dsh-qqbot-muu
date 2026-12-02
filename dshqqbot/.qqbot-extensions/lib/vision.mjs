@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const DEFAULT_MODEL = 'qwen2.5vl:3b';
+const DEFAULT_MODEL = 'qwen3-vl:8b';
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:11434';
 const MAX_BYTES = 8 * 1024 * 1024;
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;

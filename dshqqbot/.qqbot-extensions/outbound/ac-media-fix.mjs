@@ -35,7 +35,11 @@ function dataRootOf(ctx) {
 const BARE_MEDIA = /(?<!\[)\bMEDIA:(image|record|video|file)\|([^\]\s]+)/gi;
 const DOUBLE = /\[\[(MEDIA:[^\]]+)\]\]/gi;
 const BARE_FILE = /(?<![\w./\\-])([0-9a-fA-F]{8,16})\.(jpe?g|png|gif|webp)(?![\w./\\-])/g;
-const STICKER_TAG = /\[(?:STICKER|表情)\s*[:：]\s*([0-9a-zA-Z_.-]{4,40})\]/gi;
+// 2026-12-02 主人报「回复里直接露出 [STICKER:无语]」：旧正则只认 ASCII id
+//   ([0-9a-zA-Z_.-])，模型写成中文标签时整段匹配不上 → 既不换图也不删除，
+//   标记原样发给对方。这里放宽成「方括号里任意非 ] 字符」，交给 resolveToken
+//   按 id / hash 前缀 / 标签描述去查；查不到再删标记。
+const STICKER_TAG = /\[(?:STICKER|表情)\s*[:：]\s*([^\]\n]{1,40})\]/gi;
 
 function log(root, rec) {
   try {

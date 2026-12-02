@@ -56,6 +56,28 @@ export const DEFAULTS = {
   // 默认用 SD1.5 动漫模型（单文件）：sd-turbo 2 步出来的图糊得没法看
   modelDir: __repoRoot() + "/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors",
   baseUrl: 'http://127.0.0.1:7861',
+  /**
+   * 出图后端：
+   *   sdserver = 旧的 7861 python 微服务（SD1.5 Counterfeit，768px 6 秒，画质一般）
+   *   comfyui  = 直接打 ComfyUI 8191 的 FLUX.1-schnell GGUF（1024px 约 50 秒，画质强很多）
+   * 选 comfyui 后 baseUrl/sd* 全部不参与，走 comfyUrl。
+   */
+  backend: 'sdserver',
+  comfyUrl: 'http://127.0.0.1:8191',
+  comfyStartBat: __repoRoot() + "/services/comfyui/start_comfyui_8191.bat",
+  comfyUnet: 'flux1-schnell-Q6_K.gguf',
+  comfyClipL: 'clip_l.safetensors',
+  comfyT5: 't5-v1_1-xxl-encoder-Q5_K_M.gguf',
+  comfyVae: 'ae.safetensors',
+  comfySteps: 4,
+  /** 架构：flux(默认，UnetLoaderGGUF+DualCLIPLoader) | qwen(Qwen-Image-2512，CLIPLoader type=qwen_image) */
+  comfyArch: 'flux',
+  /** qwen 档的文本塔与 CFG/Shift（flux 档不用这几个键） */
+  comfyTe: '',
+  comfyCfg: 2.5,
+  comfyShift: 3.1,
+  /** FLUX dev / krea 的提示词遵循强度（schnell 保持 0，不加 FluxGuidance 节点） */
+  comfyGuidance: 0,
   /** 单张图最多等多久（首次含加载） */
   timeoutMs: 120000,
   /** 启动服务后等它把模型加载完的上限 */
@@ -126,6 +148,21 @@ export function listProfiles(cfg) {
   return Object.keys(p);
 }
 
+/**
+ * 取某个档位的覆盖字段（2026-11-27「按需切换」）：
+ * activeProfile 是**写死在配置里的默认档**；这个函数给单次调用用，
+ * 不改配置文件、不影响其它人，只把这一个请求切到指定档（例如认真画时才用 qwen）。
+ * 未知档位返回 null，调用方要回一份「有哪些档」的错误，别静默退化。
+ */
+export function applyProfileTo(cfg, name) {
+  const profiles = cfg && cfg.profiles && typeof cfg.profiles === 'object' ? cfg.profiles : {};
+  const key = String(name || '').trim();
+  if (!key || !profiles[key] || typeof profiles[key] !== 'object') return null;
+  const o = { ...profiles[key] };
+  delete o['_说明'];
+  return { name: key, overrides: o };
+}
+
 export function saveConfig(dataRoot, patch) {
   try {
     const p = configPath(dataRootOf(dataRoot));
@@ -148,6 +185,7 @@ function num(v, d) {
 /** 探一下服务在不在（1.5 秒超时，绝不阻塞消息链） */
 export async function health(cfg) {
   const c = cfg || loadConfig();
+  if (isComfy(c)) return comfyHealth(c);
   const url = String(c.baseUrl || '').replace(/\/+$/, '') + '/health';
   try {
     const ac = new AbortController();
@@ -163,6 +201,49 @@ export async function health(cfg) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const isComfy = (c) => String((c && c.backend) || '').toLowerCase() === 'comfyui';
+const comfyBase = (c) => String((c && c.comfyUrl) || 'http://127.0.0.1:8191').replace(/\/+$/, '');
+
+/** ComfyUI 版的探活：/system_stats 能回就算活着（模型是否在显存由它自己调度） */
+async function comfyHealth(c) {
+  const base = comfyBase(c);
+  try {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 2000);
+    const r = await fetch(base + '/system_stats', { signal: ac.signal });
+    clearTimeout(t);
+    if (!r.ok) return { ok: false, reason: 'http-' + r.status, baseUrl: base };
+    return {
+      ok: true, loaded: true, device: 'cuda', kind: 'comfyui',
+      model: String(c.comfyUnet || 'flux'), steps: num(c.comfySteps, 4), cfg: 1,
+      error: '', baseUrl: base,
+    };
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : String(e), baseUrl: base };
+  }
+}
+
+/** ComfyUI 没起就用本地 bat 拉起来（窗口隐藏、detached，不随扩展卸载而死） */
+async function ensureComfy(c, log) {
+  if ((await comfyHealth(c)).ok) return { ok: true, started: false, device: 'cuda' };
+  const bat = String(c.comfyStartBat || '');
+  if (!bat || !existsSync(bat)) return { ok: false, reason: 'comfy-down: ' + (bat || '(no comfyStartBat)') };
+  await freeLlm(c, log);
+  try {
+    log?.('info', `[draw] ComfyUI 没起，后台启动：${bat}`);
+    const child = spawn('cmd', ['/c', bat], { stdio: 'ignore', detached: true, windowsHide: true, env: process.env });
+    child.unref();
+  } catch (e) {
+    return { ok: false, reason: 'spawn-failed: ' + (e instanceof Error ? e.message : String(e)) };
+  }
+  const until = Date.now() + num(c.bootWaitMs, 120000);
+  while (Date.now() < until) {
+    await sleep(3000);
+    if ((await comfyHealth(c)).ok) return { ok: true, started: true, device: 'cuda' };
+  }
+  return { ok: false, reason: 'comfy-boot-timeout' };
+}
 
 /** 服务里正跑着的是不是配置里这个模型（比 basename，忽略路径分隔符/大小写） */
 function sameModel(serverModel, wantModel) {
@@ -197,6 +278,7 @@ async function freeLlm(cfg, log) {
  */
 export async function ensure(cfg, log) {
   const c = cfg || loadConfig();
+  if (isComfy(c)) return ensureComfy(c, log);
   const h = await health(c);
 
   // 换了模型（面板/配置里改了 modelDir）→ 把旧服务关掉重起，否则还在画旧模型
@@ -268,16 +350,32 @@ async function waitLoaded(c) {
  * @param {{width?:number,height?:number,steps?:number,seed?:number,out?:string,initImage?:string,strength?:number}} opts
  */
 export async function draw(prompt, opts = {}, cfg) {
-  const c = { ...(cfg || loadConfig()), ...(opts.cfg || {}) };
+  // cfg 常被调用方当成「只需覆盖 dataRoot」的补丁传进来，所以先垫一层文件配置，
+  // 否则 backend/comfyUrl 这类键会被整个丢掉（曾导致 comfyui 后端不生效）。
+  const base = loadConfig((cfg && cfg.dataRoot) || (opts.cfg && opts.cfg.dataRoot));
+  const c = { ...base, ...(cfg || {}), ...(opts.cfg || {}) };
+  // 单次调用指定档位：opts.profile='qwen-image' 只影响这一次，不写回 draw-config.json
+  let usedProfile = String(c.activeProfile || '');
+  const wantProfile = String(opts.profile || (opts.cfg && opts.cfg.profile) || '').trim();
+  if (wantProfile) {
+    const picked = applyProfileTo(c, wantProfile);
+    if (!picked) return { ok: false, reason: 'unknown-profile: ' + wantProfile, profiles: listProfiles(c) };
+    Object.assign(c, picked.overrides);
+    usedProfile = picked.name;
+  }
   const text = String(prompt || '').trim().slice(0, num(c.maxPromptChars, 300));
   if (!text) return { ok: false, reason: 'empty-prompt' };
 
-  const ready = await ensure(c);
-  if (!ready.ok) return { ok: false, reason: 'server: ' + (ready.reason || '?') };
-
-  const dir = join(String(c.dataRoot || dataRootOf(c)), '.qqbot', 'draw');
+  // 统一产出根（2026-11-28）：所有产物只落 F:\qqbot\out\<image|video|audio|text>\<yyyy-MM>\
+  //   之前画图默认藏在 {dataRoot}/.qqbot/draw，主人根本找不到；现在和本地模型/SD/工具箱同一个出口。
+  const ym = new Date().toISOString().slice(0, 7);
+  const dir = join(__repoRoot(), 'out', 'image', ym);
   try { mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
   const out = opts.out || join(dir, `draw-${Date.now()}.png`);
+  if (isComfy(c)) return { ...(await drawComfy(text, opts, c, out)), profile: usedProfile };
+
+  const ready = await ensure(c);
+  if (!ready.ok) return { ok: false, reason: 'server: ' + (ready.reason || '?') };
 
   const negBase = String(c.negative || '');
   const negExtra = String(opts.negative || '');
@@ -312,9 +410,141 @@ export async function draw(prompt, opts = {}, cfg) {
   }
 }
 
+/** FLUX GGUF 工作流（ComfyUI 自带 GGUF 节点；cfg 固定 1）。
+ *  蒸馏版 schnell 不吃 guidance/负面词；dev / krea 必须靠 FluxGuidance 节点注入（cfg 仍为 1），
+ *  否则 cfg=1 + 没 guidance 会出「灰蒙蒙、不听提示词」的图。comfyGuidance=0 表示不加该节点。
+ */
+function comfyFluxWorkflow(c, prompt, negative, w, h, steps, seed, guidance = 0) {
+  const wf = {
+    '1': { class_type: 'UnetLoaderGGUF', inputs: { unet_name: String(c.comfyUnet || 'flux1-schnell-Q6_K.gguf') } },
+    '2': {
+      class_type: 'DualCLIPLoaderGGUF',
+      inputs: {
+        clip_name1: String(c.comfyClipL || 'clip_l.safetensors'),
+        clip_name2: String(c.comfyT5 || 't5-v1_1-xxl-encoder-Q5_K_M.gguf'),
+        type: 'flux',
+      },
+    },
+    '3': { class_type: 'VAELoader', inputs: { vae_name: String(c.comfyVae || 'ae.safetensors') } },
+    '4': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: prompt } },
+    '5': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: String(negative || '') } },
+    '6': { class_type: 'EmptySD3LatentImage', inputs: { width: w, height: h, batch_size: 1 } },
+    '7': {
+      class_type: 'KSampler',
+      inputs: {
+        model: ['1', 0], positive: ['4', 0], negative: ['5', 0], latent_image: ['6', 0],
+        seed, steps, cfg: 1, sampler_name: 'euler', scheduler: 'simple', denoise: 1,
+      },
+    },
+    '8': { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['3', 0] } },
+    '9': { class_type: 'SaveImage', inputs: { images: ['8', 0], filename_prefix: 'qqbot/draw' } },
+  };
+  if (num(guidance, 0) > 0) {
+    wf['10'] = { class_type: 'FluxGuidance', inputs: { conditioning: ['4', 0], guidance: num(guidance, 0) } };
+    wf['7'].inputs.positive = ['10', 0];
+  }
+  return wf;
+}
+
+/** Qwen-Image-2512 工作流（comfyArch=qwen 时用）。
+ *  和 FLUX 的三处硬区别，别混：①文本塔 CLIPLoader 的 type 必须是 'qwen_image'（不是 flux）；
+ *  ②UNET 后必须挂 ModelSamplingAuraFlow(shift≈3.1)，否则画面发灰/过饱和；
+ *  ③它是真 CFG 模型（2.5~3.0），走 cfg 而不是 FluxGuidance。
+ */
+function comfyQwenWorkflow(c, prompt, negative, w, h, steps, seed, cfg = 2.5) {
+  return {
+    '1': { class_type: 'UnetLoaderGGUF', inputs: { unet_name: String(c.comfyUnet || 'qwen-image-2512-Q4_K_M.gguf') } },
+    '2': {
+      class_type: 'CLIPLoader',
+      inputs: { clip_name: String(c.comfyTe || 'qwen_2.5_vl_7b_fp8_scaled.safetensors'), type: 'qwen_image', device: 'default' },
+    },
+    '3': { class_type: 'VAELoader', inputs: { vae_name: String(c.comfyVae || 'qwen_image_vae.safetensors') } },
+    '4': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: prompt } },
+    '5': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: String(negative || '') } },
+    '6': { class_type: 'EmptySD3LatentImage', inputs: { width: w, height: h, batch_size: 1 } },
+    '7': { class_type: 'ModelSamplingAuraFlow', inputs: { model: ['1', 0], shift: num(c.comfyShift, 3.1) } },
+    '8': {
+      class_type: 'KSampler',
+      inputs: {
+        model: ['7', 0], positive: ['4', 0], negative: ['5', 0], latent_image: ['6', 0],
+        seed, steps, cfg: num(cfg, 2.5), sampler_name: 'euler', scheduler: 'simple', denoise: 1,
+      },
+    },
+    '9': { class_type: 'VAEDecode', inputs: { samples: ['8', 0], vae: ['3', 0] } },
+    '10': { class_type: 'SaveImage', inputs: { images: ['9', 0], filename_prefix: 'qqbot/draw' } },
+  };
+}
+
+/** 走 ComfyUI 出图：提交 → 轮询 /history → 取回 /view 落盘 */
+async function drawComfy(text, opts, c, out) {
+  const base = comfyBase(c);
+  const ready = await ensureComfy(c);
+  if (!ready.ok) return { ok: false, reason: 'server: ' + (ready.reason || '?') };
+  // Ollama 常驻 ~5G，FLUX 要 ~11G，先把它请下去
+  await freeLlm(c);
+
+  const snap = (n, d) => {
+    const v = Math.round(num(n, d) / 16) * 16;
+    return Math.max(256, Math.min(1536, v));
+  };
+  const w = snap(opts.width, num(c.width, 1024));
+  const h = snap(opts.height, num(c.height, 1024));
+  const steps = Math.max(1, Math.min(30, Math.round(num(opts.steps, num(c.comfySteps, 4)))));
+  const seed = num(opts.seed, 0) > 0 ? Math.round(num(opts.seed, 0)) : Math.floor(Math.random() * 2 ** 31);
+  const guidance = num(opts.guidance, num(c.comfyGuidance, 0));
+  // comfyArch: flux(默认) | qwen —— Qwen-Image 走独立工作流（真 CFG，不用 FluxGuidance）
+  const isQwen = String(c.comfyArch || 'flux').toLowerCase() === 'qwen';
+  const wf = isQwen
+    ? comfyQwenWorkflow(c, text + String(c.styleSuffix || ''), String(c.negative || ''), w, h, steps, seed, num(opts.cfg, num(c.comfyCfg, 2.5)))
+    : comfyFluxWorkflow(c, text + String(c.styleSuffix || ''), String(c.negative || ''), w, h, steps, seed, guidance);
+
+  const t0 = Date.now();
+  let pid = '';
+  try {
+    const r = await fetch(base + '/prompt', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: wf, client_id: 'qqbot-draw-' + t0 }),
+    });
+    const j = await r.json().catch(() => ({}));
+    pid = String(j?.prompt_id || '');
+    if (!pid) return { ok: false, reason: 'comfy-reject: ' + JSON.stringify(j).slice(0, 220) };
+  } catch (e) {
+    return { ok: false, reason: 'comfy-request-failed: ' + (e instanceof Error ? e.message : String(e)) };
+  }
+
+  const deadline = t0 + num(c.timeoutMs, 180000);
+  let img = null;
+  while (Date.now() < deadline && !img) {
+    await sleep(1200);
+    try {
+      const r = await fetch(base + '/history/' + pid);
+      const j = await r.json();
+      const hist = j?.[pid];
+      const outs = (hist && hist.outputs) || {};
+      for (const node of Object.keys(outs)) {
+        const arr = outs[node]?.images;
+        if (Array.isArray(arr) && arr[0]?.filename) { img = arr[0]; break; }
+      }
+    } catch { /* 继续轮询 */ }
+  }
+  if (!img) return { ok: false, reason: 'comfy-timeout(' + (Date.now() - t0) + 'ms)' };
+
+  try {
+    const q = new URLSearchParams({ filename: img.filename, subfolder: img.subfolder || '', type: img.type || 'output' });
+    const got = await fetch(base + '/view?' + q.toString());
+    if (!got.ok) return { ok: false, reason: 'comfy-view-http-' + got.status };
+    const buf = Buffer.from(await got.arrayBuffer());
+    writeFileSync(out, buf);
+    return { ok: true, path: out, ms: Date.now() - t0, seed, bytes: buf.length, device: 'cuda' };
+  } catch (e) {
+    return { ok: false, reason: 'comfy-save-failed: ' + (e instanceof Error ? e.message : String(e)) };
+  }
+}
+
 /** 关掉服务（换了模型 / 要省显存时用） */
 export async function stopServer(cfg) {
   const c = cfg || loadConfig();
+  if (isComfy(c)) return false; // ComfyUI 是公用服务，不随出图停
   try {
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), 1500);
@@ -389,8 +619,9 @@ export async function status(cfg) {
   const h = await health(c);
   return {
     enabled: c.enabled !== false,
-    baseUrl: c.baseUrl,
-    modelDir: c.modelDir,
+    backend: isComfy(c) ? 'comfyui' : 'sdserver',
+    baseUrl: isComfy(c) ? comfyBase(c) : c.baseUrl,
+    modelDir: isComfy(c) ? String(c.comfyUnet || '') : c.modelDir,
     up: h.ok === true,
     loaded: h.loaded === true,
     device: h.device || '',

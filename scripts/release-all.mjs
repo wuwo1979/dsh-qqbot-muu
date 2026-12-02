@@ -16,6 +16,7 @@
 import { createHash } from 'node:crypto'
 import { execSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { existsSync, rmSync, readFileSync, statSync } from 'node:fs'
 
 const REPO = 'wuwo1979/dsh-qqbot-muu'
@@ -34,6 +35,7 @@ const IS_WIN = process.platform === 'win32'
 const c = { ok: '\x1b[32m✓\x1b[0m', bad: '\x1b[31m✗\x1b[0m', dim: '\x1b[90m', end: '\x1b[0m' }
 const step = (t) => console.log(`\n\x1b[1m── ${t}\x1b[0m`)
 const ok = (t) => console.log(`  ${c.ok} ${t}`)
+const warn = (t) => console.log(`  \x1b[33m!\x1b[0m ${t}`)
 const die = (t, detail) => {
   console.error(`  ${c.bad} ${t}${detail ? '\n' + String(detail).trim().split('\n').slice(0, 12).map((l) => '    ' + l).join('\n') : ''}`)
   console.error('\n本地检查没过，什么都没推。修完重新跑同一条命令即可。')
@@ -56,12 +58,14 @@ const tryRun = (cmd, args, opts = {}) => {
 }
 
 // ── 1) 本地 CI（与 .github/workflows/ci.yml 同款 + 发版闸门）────────────────
-step('1/7 本地 CI（语法 / 市场条目 / 包隐私 / 发版闸门）')
+step('1/7 本地 CI（语法 / 市场条目 / 包隐私 / 安全隐私审计 / 发版闸门）')
 const checks = [
   ['语法 index.js', () => run(process.execPath, ['--check', 'index.js'])],
   ['语法 install.mjs', () => run(process.execPath, ['--check', 'install.mjs'])],
   ['市场条目预检', () => run(process.execPath, ['scripts/check-submission.mjs'])],
   ['npm 包隐私自检', () => run(process.execPath, ['scripts/check-pack-privacy.mjs'])],
+  // 2026-11-30 规范化：仓库级安全/隐私审计（凭证扫描 / 跟踪文件 / 忽略项 / shell 注入 / 同源闸门 / 临时目录登记）
+  ['安全与隐私审计', () => run(process.execPath, ['scripts/security-check.mjs'])],
   ['发版闸门（strict）', () => run(process.execPath, ['scripts/release-check.mjs', '--strict'])]
 ]
 for (const [name, fn] of checks) {
@@ -132,35 +136,77 @@ if (CHECK_ONLY) {
 }
 
 // ── 2) 令牌（不弹窗）────────────────────────────────────────────────────
-step('2/7 取令牌（优先环境变量，其次非交互式 credential fill）')
-function githubToken() {
-  for (const k of ['GH_TOKEN', 'GITHUB_TOKEN']) {
-    const v = String(process.env[k] || '').trim()
-    if (/^(gh[ps]_|github_pat_)/.test(v)) { ok(`用 ${k}`); return v }
+step('2/7 取令牌（secrets/ → 环境变量 → git credential，逐个校验）')
+/** 仓库根：脚本在 <root>/scripts 下 */
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
+/** 从 secrets/*.txt 里捞令牌（这些文件不入库；内容可以是纯令牌，也可以带注释） */
+function readSecretToken(names, re) {
+  for (const n of names) {
+    const p = join(REPO_ROOT, 'secrets', n)
+    try {
+      const raw = readFileSync(p, 'utf8').replace(/^\uFEFF/, '')
+      const m = raw.match(re)
+      if (m) return { tok: m[0], src: `secrets/${n}` }
+    } catch { /* 没这个文件 / 没权限就试下一个 */ }
   }
-  // Windows 下 spawnSync(shell:true) 会丢 stdin，必须用 execSync 喂协议行；
-  // 全局 credential.https://github.com.helper 已固定为 manager，正常静默返回，不弹选择框。
+  return null
+}
+/**
+ * 2026-12-02 主人指正：令牌的标准位置就是 secrets/，旧流程压根没读它。
+ * 这里收集**全部候选**再逐个打 /user 校验，谁先通过用谁 —— 不能"先到先用"：
+ * 本机环境里的 GITHUB_PERSONAL_ACCESS_TOKEN 是旧值，旧的先到先用会把它当权威，
+ * 于是明明 secrets/github.txt 里有能用的，也照样报"令牌过期/无效"。
+ */
+async function pickGithubToken() {
+  const cands = []
+  const seen = new Set()
+  const push = (src, tok) => { const t = String(tok || '').trim(); if (t && !seen.has(t)) { seen.add(t); cands.push({ src, tok: t }) } }
+  const secRe = /github_pat_[A-Za-z0-9_]{20,}|gh[ps]_[A-Za-z0-9]{30,}/
+  for (const n of ['github.txt', 'gh.txt', 'github-token.txt', 'gh-token.txt', 'github_pat.txt']) {
+    try {
+      const raw = readFileSync(join(REPO_ROOT, 'secrets', n), 'utf8').replace(/^\uFEFF/, '')
+      const m = raw.match(secRe)
+      if (m) push(`secrets/${n}`, m[0])
+    } catch { /* 没这个文件 / 无权限访问 → 换下一个来源 */ }
+  }
+  for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_PERSONAL_ACCESS_TOKEN', 'GH_PAT']) {
+    const v = String(process.env[k] || '').trim()
+    if (/^(gh[ps]_|github_pat_)/.test(v)) push(`env:${k}`, v)
+  }
+  // Windows 下 spawnSync(shell:true) 会丢 stdin，必须用 execSync 喂协议行；GCM 没配就 20s 超时跳过。
   try {
-    const out = execSync('git credential fill', { input: 'protocol=https' + String.fromCharCode(10) + 'host=github.com' + String.fromCharCode(10) + String.fromCharCode(10), encoding: 'utf8' })
+    const out = execSync('git credential fill', { input: 'protocol=https' + String.fromCharCode(10) + 'host=github.com' + String.fromCharCode(10) + String.fromCharCode(10), encoding: 'utf8', timeout: 20000 })
     const m = /password=(.+)/.exec(out)
-    if (m && m[1].trim()) { ok('用 git credential（已存账号，静默）'); return m[1].trim() }
-  } catch { /* fallthrough */ }
-  die('拿不到 GitHub 令牌', '设置环境变量 GH_TOKEN（ghp_… / github_pat_…），或确认 git 里存了 github.com 的账号。')
+    if (m) push('git-credential', m[1])
+  } catch { /* 没配 / 需要交互 → 跳过 */ }
+  if (!cands.length) die('拿不到 GitHub 令牌', '把令牌写进 secrets/github.txt（一行即可），或设 GH_TOKEN / GITHUB_PERSONAL_ACCESS_TOKEN。')
+  if (!cands.some((c) => c.src.startsWith('secrets/'))) {
+    warn('secrets/github.txt 读不到（不存在或无访问权限），改为尝试其他来源')
+  }
+  const tried = []
+  for (const c of cands) {
+    let r
+    try { r = await fetch('https://api.github.com/user', { headers: { Authorization: `Bearer ${c.tok}`, 'User-Agent': 'dsh-qqbot-muu-release' } }) }
+    catch (e) { tried.push(`${c.src}=网络错误`); continue }
+    if (!r.ok) { tried.push(`${c.src}=HTTP ${r.status}`); continue }
+    const j = await r.json().catch(() => ({}))
+    ok(`令牌有效：${j.login || '(未知账号)'}（来源 ${c.src}）`)
+    return c.tok
+  }
+  die('所有 GitHub 令牌都被拒绝', `已尝试：${tried.join('，')}。把新令牌写进 secrets/github.txt（一行即可），或设 GH_TOKEN。`)
 }
 
 function npmToken() {
   const env = String(process.env.NPM_TOKEN || '').trim()
   if (/^npm_[A-Za-z0-9]{20,}$/.test(env)) { ok('用 NPM_TOKEN'); return env }
-  for (const p of ['secrets/npm.txt', 'secrets/npm-token.txt']) {
-    try {
-      const t = readFileSync(p, 'utf8').replace(/^\uFEFF/, '').trim()
-      if (/^npm_[A-Za-z0-9]{20,}$/.test(t)) { ok(`用 ${p}`); return t }
-    } catch { /* 读不到就试下一个 */ }
+  for (const p of ['npm.txt', 'npm-token.txt']) {
+    const hit = readSecretToken([p], /npm_[A-Za-z0-9]{20,}/)
+    if (hit) { ok(`用 ${hit.src}`); return hit.tok }
   }
   return ''
 }
 
-const TOK = githubToken()
+const TOK = await pickGithubToken()
 const H = { Authorization: `Bearer ${TOK}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'dsh-qqbot-muu-release' }
 async function api(path, init = {}) {
   const r = await fetch(`https://api.github.com${path}`, { ...init, headers: { ...H, ...(init.headers || {}) } })
@@ -169,6 +215,7 @@ async function api(path, init = {}) {
   try { j = t ? JSON.parse(t) : null } catch { j = t }
   return { ok: r.ok, status: r.status, j }
 }
+
 
 // ── 3) 提交（有改动才提交）──────────────────────────────────────────────
 step('3/7 本地提交')
@@ -448,7 +495,7 @@ else {
         die('开市场 PR 失败', JSON.stringify(pr.j).slice(0, 400))
       }
     }
-    ok(`已新开市场 PR #${pr.j.number}：${pr.j.html_url}`)
+    if (pr.ok) ok(`已新开市场 PR #${pr.j.number}：${pr.j.html_url}`)
   }
 }
 

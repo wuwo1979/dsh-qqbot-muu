@@ -1,10 +1,12 @@
-/** 从盘上直接读 autoRecall（settings 热更不落到闭包 config 时的兜底，2026-10-20） */
+/** 从盘上直接读 autoRecall（settings 热更不落到闭包 config 时的兜底，2026-10-20）
+ *  2026-12-01：DSH 0.14 把设置目录从 ~/.dsh 挪到 %APPDATA%/dsh-desktop/harness，
+ *  这里改走 findSettingsFile()（新→旧目录自动找，profile 不再写死 web）。 */
 function readAutoRecallFromDiskMw(cfg) {
     try {
         const c = cfg;
-        const prof = process.env.DSH_PROFILE || 'web';
         const ns = String(c?.settingsNs || c?.ns || 'im-qqbot-2');
-        const f = homedir() + '/.dsh/qqbot-settings/' + prof + '/' + ns + '.json';
+        const f = findSettingsFile(ns);
+        if (!f) return undefined;
         const j = JSON.parse(readFileSync(f, 'utf8'));
         return j?.groupAdmin?.autoRecall;
     }
@@ -15,6 +17,7 @@ function readAutoRecallFromDiskMw(cfg) {
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { findSettingsFile } from '../shared/settings-io.js';
 import { errorHandler, messageFilter, accessPolicy, mentionGate, contentSanitizer, slashCommand, concurrencyGuard, typingIndicator, quoteRef, envelopeFormatter, } from '@tencent-connect/qqbot-nodejs';
 import { dataRootOf, stickerDirOf } from './data-root.js';
 import { accessScopeOf, careEmptyHint } from './access-care.js';

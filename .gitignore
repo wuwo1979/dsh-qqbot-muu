@@ -17,6 +17,10 @@
 !/client/**
 !/dist/
 !/dist/**
+# 模块注册表（2026-11-28）：设置页 ⑬ 模块开关 / 浮窗 dock 标签 / host 的 /modules 路由
+#   都读这一份，属于源码不是运行时数据，必须入库（models.registry.json 是扫描产物，仍然忽略）
+!/config/
+!/config/modules.json
 
 # README 截图 / 图标（插件市场 icon 与 screenshots.json 都指向这里）
 !/assets/
@@ -63,6 +67,12 @@
 
 # 本地密钥（整个目录不入库）
 /secrets/
+# 2026-11-29：根目录这几份是"复制出来的钥匙/临时产物"，之前没被忽略 →
+#   真实抖音 cookie 差点被 git add 带上去（隐私）。统一挡掉。
+/douyin-cookie.json
+/bili-cookie.json
+/gate.json
+/nul
 
 # 文档只留本地，不上传 GitHub（含聊天节选/隐私）
 /docs/
@@ -173,3 +183,11 @@ skills/video-frame-render/remotion/node_modules/
 
 # 微信本地库密钥提取脚本：只在本机用，不进公开仓库
 /scripts/wx4-*
+
+# 2026-12-01: 快照/备份文件绝不入库（发布闸门会拦）
+*.bak
+*.bak-*
+*.py.bak
+
+# 2026-12-02: 模型注册表是 scripts/model-registry.py 生成的缓存（含本机绝对路径），只留本地
+config/models.registry.json

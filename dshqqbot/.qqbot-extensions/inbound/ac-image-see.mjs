@@ -18,7 +18,7 @@ import { describeImage, imageRefsOf } from '../lib/vision.mjs';
 
 export const name = 'ac-image-see';
 
-const FALLBACK = { enabled: true, model: 'qwen2.5vl:3b', maxPerMin: 3, timeoutMs: 90000 };
+const FALLBACK = { enabled: true, model: 'qwen3-vl:8b', maxPerMin: 3, timeoutMs: 90000 };
 // 只有“图片”占位才提示没看清；表情包由入站归一成一句人话，不需要看图
 const IMG_PLACEHOLDER_RE = /(对方发来一张图片|\[图片\]|\[image\])/i;
 

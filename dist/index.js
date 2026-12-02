@@ -13,6 +13,8 @@ import { bootstrapGateway } from './gateway/index.js';
 import { takePendingMemoText } from './features/people-memo.js';
 import { getProfileDir, resolveEnv, resolveProfileName } from './shared/index.js';
 import { describeNsConflict, nsPathsOf, scanNsOwners } from './features/ns-guard.js';
+// 2026-12-01：设置目录解析（DSH 0.14 desktop 用 %APPDATA%/dsh-desktop/harness，不是 ~/.dsh）
+import { settingsHome } from './shared/settings-io.js';
 void getProfileDir;
 import { runQrSetup, persistCredentialsToProfile } from './setup.js';
 // 2026-09-24 关闭"启动自动扫码"后，这些符号保留给设置页路径使用；此处显式引用避免 TS 未使用报错。
@@ -136,7 +138,7 @@ export async function apply(ctx, config) {
     //   环境（DSH 走 `ctx.get('profileContext').name`，DSH_PROFILE 只在每次 shell/工具调用时临时注入），
     //   于是这里永远拿到空 → 永远落 `_default/`，"web 与 desktop 各写各的"形同虚设。
     //   改用 `resolveProfileName()`（环境变量 → 代码位置 → 宿主扫描兜底，细节见 src/shared/utils.ts）。
-    const nsPaths = nsPathsOf(process.env.DSH_HOME || join(homedir(), '.dsh'), String(ns), resolveProfileName());
+    const nsPaths = nsPathsOf(settingsHome(), String(ns), resolveProfileName());
     const ownSettingsFile = nsPaths.file;
     const readOwnSettings = () => {
         try {
@@ -188,7 +190,7 @@ export async function apply(ctx, config) {
     // 一起被换掉（实测：web 的配置被 desktop 覆盖、QQ 连接被顶掉后收不到消息）。
     // 这里只做**只读探测 + 告警**：不改任何 profile 文件、也不阻断启动。
     try {
-        const nsHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+        const nsHome = settingsHome();
         const myProfile = resolveProfileName();
         const owners = scanNsOwners(nsHome, ns);
         const others = owners.filter((p) => p !== myProfile);

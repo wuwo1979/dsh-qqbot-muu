@@ -1,4 +1,4 @@
-# 归档 secrets 内的大体积备份（需在普通/管理员 PowerShell 中运行，不要放沙箱里跑）
+﻿# 归档 secrets 内的大体积备份（需在普通/管理员 PowerShell 中运行，不要放沙箱里跑）
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File F:\qqbot\scripts\archive-secrets.ps1 -WhatIf   # 只检查
 #   powershell -ExecutionPolicy Bypass -File F:\qqbot\scripts\archive-secrets.ps1           # 真归档并删除原散文件

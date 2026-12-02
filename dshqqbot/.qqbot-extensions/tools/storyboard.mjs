@@ -237,7 +237,9 @@ export async function run(args, env) {
     return { ok: false, error: '能用的画面不够 2 张，先别拼视频', detail: fails.slice(0, 3), images };
   }
 
-  let dir = join(String(root), '.qqbot', 'video');
+  // 统一产出（2026-11-28）：分镜视频落 out/video/<yyyy-MM>/，不再藏在 {dataRoot}/.qqbot/video
+  const ym = new Date().toISOString().slice(0, 7);
+  let dir = join(__repoRoot(), 'out', 'video', ym);
   try {
     mkdirSync(dir, { recursive: true });
   } catch {

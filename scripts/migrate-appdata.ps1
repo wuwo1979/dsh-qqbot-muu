@@ -1,4 +1,4 @@
-# migrate-appdata.ps1 — move DSH harness data from C: (AppData) to F:\qqbot and leave junctions behind.
+﻿# migrate-appdata.ps1 — move DSH harness data from C: (AppData) to F:\qqbot and leave junctions behind.
 #
 # Why: DSH keeps sessions / attachments / settings under %APPDATA%\dsh-desktop\harness.
 #      They grow forever and C: is small. A junction keeps the old path working while

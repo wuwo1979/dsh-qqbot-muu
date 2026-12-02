@@ -1,49 +1,88 @@
 {
+  "_说明": "QQBot 出图配置。backend=comfyui 时直接打 ComfyUI 8191 的 FLUX（schnell 4 步 1024px 约 40~60 秒；krea Q8 28 步 1216x832 约 90 秒，实测写实/细节/审美最好）。activeProfile 决定用哪档，profiles 里可以整套换模型（comfyUnet/comfyT5/comfySteps/comfyGuidance/width/height）。完全本机、无内容过滤。",
   "enabled": true,
-  "pythonBin": "F:/qqbot/.venv-draw/Scripts/python.exe",
-  "serverScript": "F:/qqbot/qqbot-mod/scripts/sd_server.py",
-  "modelDir": "F:/qqbot/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors",
-  "baseUrl": "http://127.0.0.1:7861",
-  "timeoutMs": 120000,
-  "bootWaitMs": 120000,
+  "backend": "comfyui",
+  "comfyUrl": "http://127.0.0.1:8191",
+  "comfyStartBat": "F:/qqbot/services/comfyui/start_comfyui_8191.bat",
+  "comfyUnet": "flux1-schnell-Q6_K.gguf",
+  "comfyClipL": "clip_l.safetensors",
+  "comfyT5": "t5-v1_1-xxl-encoder-Q5_K_M.gguf",
+  "comfyVae": "ae.safetensors",
+  "comfySteps": 4,
+  "comfyGuidance": 0,
+  "bootWaitMs": 300000,
+  "timeoutMs": 300000,
   "width": 1024,
-  "height": 576,
-  "steps": 24,
-  "cfg": 7,
+  "height": 1024,
+  "steps": 4,
+  "cfg": 1,
   "styleSuffix": ", anime illustration, best quality, clean line art, soft lighting, cute, highly detailed face",
-  "negative": "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry, ugly, deformed, extra limbs",
+  "negative": "",
   "translateModel": "",
   "maxPromptChars": 300,
-  "activeProfile": "sd15-balanced",
+  "activeProfile": "flux-hq",
   "profiles": {
-    "sd15-fast": {
-      "_说明": "草稿档：512x288 / 18 步，一张 1~2 秒，只用来试构图",
-      "modelDir": "F:/qqbot/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors",
-      "steps": 18,
-      "cfg": 7,
-      "width": 512,
-      "height": 288
-    },
-    "sd15-balanced": {
-      "_说明": "日常档：768x432 / 24 步，6GB 显存的安全区（当前默认）",
-      "modelDir": "F:/qqbot/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors",
-      "steps": 24,
-      "cfg": 7,
+    "flux-draft": {
+      "_说明": "草稿档：schnell 768x768 / 4 步，约 20 秒，只用来试构图",
       "width": 768,
-      "height": 432
+      "height": 768,
+      "steps": 4
     },
-    "sd15-max": {
-      "_说明": "画质档：640x360 / 32 步 CFG7.5，像素少一点、步数多一点，细节更稳（推荐出成片）",
-      "modelDir": "F:/qqbot/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors",
-      "steps": 32,
-      "cfg": 7.5,
-      "width": 640,
-      "height": 360
+    "flux-balanced": {
+      "_说明": "快速档：schnell 1024x1024 / 4 步，约 40~60 秒（群里要快就切到这档）",
+      "width": 1024,
+      "height": 1024,
+      "steps": 4
+    },
+    "flux-hq": {
+      "_说明": "画质档（当前默认）：krea Q8 + T5 Q8，1216x832 / 28 步 / guidance 4.5，约 90 秒，写实质感与审美最好",
+      "comfyUnet": "flux1-krea-dev-Q8_0.gguf",
+      "comfyT5": "t5-v1_1-xxl-encoder-Q8_0.gguf",
+      "comfySteps": 28,
+      "comfyGuidance": 4.5,
+      "width": 1216,
+      "height": 832,
+      "steps": 28
+    },
+    "qwen-image": {
+      "_说明": "最强画质档：Qwen-Image-2512（20B DiT，Q4_K_M GGUF）+ qwen2.5-vl 文本塔 + qwen_image VAE，1024x1024 / 20 步 / cfg 2.5。中文提示词、画内文字、人物审美都明显强于 FLUX。实测 2080Ti 22G：1328x1328 是 39 秒/步（20 步≈13 分钟，太慢）；1024x1024 约 23 秒/步（≈8 分钟），首张另加 2 分钟加载。注意 comfyArch=qwen 才会走 Qwen 工作流。",
+      "comfyArch": "qwen",
+      "comfyUnet": "qwen-image-2512-Q4_K_M.gguf",
+      "comfyTe": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+      "comfyVae": "qwen_image_vae.safetensors",
+      "comfySteps": 20,
+      "comfyCfg": 2.5,
+      "comfyShift": 3.1,
+      "comfyGuidance": 0,
+      "width": 1024,
+      "height": 1024,
+      "steps": 20,
+      "negative": "",
+      "timeoutMs": 1800000,
+      "styleSuffix": ", 高细节, 电影级布光, 干净的构图"
+    },
+    "flux-dev8": {
+      "_说明": "备选画质档：FLUX dev Q8，1216x832 / 24 步 / guidance 3.5，约 80~100 秒，细节稳但风格偏平",
+      "comfyUnet": "flux1-dev-Q8_0.gguf",
+      "comfyT5": "t5-v1_1-xxl-encoder-Q8_0.gguf",
+      "comfySteps": 24,
+      "comfyGuidance": 3.5,
+      "width": 1216,
+      "height": 832,
+      "steps": 24
     }
+  },
+  "sd15-fallback": {
+    "_说明": "旧 SD1.5 管线参数：只有把 backend 改回 sdserver 才用得上",
+    "pythonBin": "F:/qqbot/.venv-draw/Scripts/python.exe",
+    "serverScript": "F:/qqbot/qqbot-mod/scripts/sd_server.py",
+    "modelDir": "F:/qqbot/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors",
+    "baseUrl": "http://127.0.0.1:7861",
+    "sdWidth": 768,
+    "sdHeight": 432,
+    "sdSteps": 24
   },
   "vae": "",
   "lowvram": false,
-  "loras": [],
-  "_升级路线": "不换代码就能升级：1) 往 .models 丢更好的 SD1.5 单文件模型（Anything/MeinaMix/Animefull 等），把对应档位的 modelDir 指过去；2) 画风/角色一致性用 LoRA（loras 里填 {path, weight}，6GB 卡上比换底座更划算）；3) 偏灰偏糊先换 fp16 VAE（vae 填路径）；4) 爆显存再开 lowvram。SDXL 在 6GB 上不建议。",
-  "_换模型备选": "Counterfeit-V3.0（动漫，默认）: 当前值；升级就往 .models 丢更好的 SD1.5 单文件再改 modelDir。"
+  "loras": []
 }

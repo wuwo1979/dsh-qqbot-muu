@@ -368,6 +368,20 @@ export interface ImQQBotConfig {
     contextlessSmart?: boolean;
     /** 备忘条数上限（超出自动丢最旧 —— 主人要求：不要无限增加） */
     contextMemoMaxItems?: number;
+    /** 上下文预算压缩（2026-11-25，默认关）：估算超过 ctxBudgetTokens 时把更早历史换成摘要 */
+    ctxBudgetOn?: boolean;
+    /** 上下文预算（约 tokens；中文按 字/3 估算） */
+    ctxBudgetTokens?: number;
+    /** 预算压缩时保留最近多少条消息原文 */
+    ctxKeepRecent?: number;
+    /** 压缩摘要最大字数 */
+    ctxSummaryMaxChars?: number;
+    /** QQ 会话轮换（2026-11-25，默认关）：够轮数/够 token 且空闲 ≥5 分钟时出摘要换新会话 */
+    sessionRotate?: boolean;
+    /** 会话轮换：单会话轮数上限（默认 60） */
+    maxTurnsPerSession?: number;
+    /** 会话轮换：上下文 tokens 触发线（默认 30000） */
+    sessionRotateTokens?: number;
     /** 群历史缓冲条数 */
     historyLimit: number;
     /** 访问控制 */

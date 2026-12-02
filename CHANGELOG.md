@@ -1,5 +1,74 @@
 # 更新日志
 
+## 0.1.20 — 2026-12-01
+
+### 改了什么
+- **回复里直接露出 `[STICKER:无语]`（表情包标记没被处理）**：出站兜底 `ac-media-fix` 的正则只认 ASCII id（`[0-9a-zA-Z_.-]`），模型写成中文标签时整段匹配不上 —— 既不换图也不删除，标记原样发给对方。现在方括号里任意文案都进解析（id / hash 前缀 / 标签描述三路匹配），查得到就换成真图，查不到就删标记，绝不外泄内部标记。
+- **段落被切碎 / 尾巴丢字（split-reply）**：旧实现一上来把换行压成空格、再按句号硬切，最后 `slice(0, maxBubbles)` —— 多段排版的回复被拍平，超过 3 条的**后半段直接丢掉**。现在：只要模型用了换行 / 列表 / 代码块就**原样一条发**（它是有意分段），单行回复才按句切，超上限的尾巴**并进最后一条，一个字都不丢**。已用 5 条用例验证（多段/代码块/列表/两句/超上限）。
+- **新增「身份核对」（openid ↔ 记录）**：`scripts/openid-audit.mjs` 只读打开 `memory.db`，把每个人名下的身份键（QQ 号 / openid / wxid）、所在 scope 数、消息数、记忆数摊开，并标出「一个昵称对多个身份」「同一身份多昵称」「纯 QQ 号 scope」「孤儿记忆」。设置页第一屏新增同名卡片，点「开始核对」即可看；命令行 `node scripts/openid-audit.mjs` 同款输出。
+  - 实测就抓到了记忆错乱的实锤：某用户有 3 个身份键（32 位 openid / 纯数字 QQ 号 / wxid_ 开头），另一位有 2 个，同一个人在库里被拆成几份记忆。
+  - 需要合并时可预演：`node scripts/openid-audit.mjs --merge-scope c2c:<QQ号>=c2c:<openid>`，确认后加 `--apply`（自动备份 db）。
+
+### 兼容性
+- 增量：新脚本不被安装副本依赖（host 通过 `config/repo-root.json` 找真仓库；找不到时接口返回明确提示，不影响其它功能）。
+- 旧配置缺字段 → 按内置默认值；旧接口保留。
+
+## 0.1.19 — 2026-12-01
+
+### 改了什么
+- **连不上 / 自动换 IP 从来没生效（根因已定位）**：DSH 0.14 把 profile 从 `web` 换成 `desktop` 之后，desktop 那份设置里的 **appSecret 是错的**，`/token` 直接回 `invalid appid or secret` → `bot.start()` 立刻 reject，而旧代码只写一个 `start-failed` 状态就再也不重试 ⇒ 面板一直「离线」、私聊发消息完全没反应（就是你看到的那条私聊）。现在：① 启动/失败原因写 `{数据根}/.qqbot/qqbot-startup.log`（含堆栈 + 重试计划）；② 失败按类型退避重试（网络类 5s→300s，凭据类 5 分钟看一眼）；③ 命中「源IP不在白名单」自动跑 `scripts/qq-whitelist.py --headless` 再重连；④ 每 30 分钟比对出口 IP 与 `whitelist-applied.txt`，IP 变了先修白名单。手机校园网换 IP 不用再手动跑脚本。
+- **设置页新增「连接状态卡」**：在线/离线 + **为什么离线**（凭据无效 / IP 不在白名单 / 具体报错）+ 当前公网 IP 与白名单是否已包含 + 最近 12 行启动日志，两个按钮：「立即重连」「修白名单后重连」。host 侧新增 `/api/qqbot-settings/connection`、`/connection/reconnect`、`/connection/fix`（异步 spawn，不卡界面）。
+- **选模型不再一堆「不可选」**：模型中心与浮窗「本地代答」下拉默认只列本机真能跑的（ready），历史注册表里没下载的条目收进「显示不可用（N）」开关后面；当前选中的那条始终保留。
+- **设置页去冗余**：⑬ 模块中心每个模块的长说明与「开启时/关掉后」默认收起，点名字才展开；顶部「模型总闸」「模型库」默认折叠（第一屏留给连接状态 + 模型中心），标题栏点开即可。
+
+### 兼容性
+- 全是增量：`bot-status.json` 多一个 `detail` 字段（旧读取方忽略即可）；`qqbot-startup.log` / `reconnect-request.json` 不存在时按空处理；新路由缺失时前端只显示「读取不到连接状态」。
+- **需要重启 DSH**：appSecret 是插件初始化时读进内存的，改文件后必须重启才会用新凭据重连。
+
+## 0.1.18 — 2026-11-30
+
+### 改了什么
+- **本地模型还是只剩一个（第二次定位）**：上一个版本修了重名 id，但宿主进程仍是 23:06 启动的旧版本；更关键的是安装副本里**没有 `.models` 也没有 `services/`**，任何"向上找"都会落在副本自己身上，读到的是被旧进程写空的注册表（1KB / 0 个模型）。现在 `sync-plugin-copies` 会往每个副本写 `config/repo-root.json`（真实仓库根指针），host 的 `resolveModelsRoot()/resolveServiceRoot()` 优先读它并校验；`/ext-config`、`/models/choices`、`/models/pick` 都会先把数据根作为线索再读注册表。即使 `/models/choices` 没回来，浮窗下拉也会列出注册表里全部语言模型（标 backend），选中走 `/models/pick` 由 host 解析。
+- **安全/隐私进发布流程**：新增 `scripts/security-check.mjs` —— 源码明文凭证、git 是否跟踪凭证文件、`.gitignore` 覆盖、命令注入面（shell 拼接）、面板路由是否绕过同源闸门、临时目录是否登记；报告写 `out/reports/security-<日期>.json`。已接入 `release-all` 第 1 步（hard 失败直接拦发版）、`npm run security`、`flows security`。当前 7/7 通过。
+- **过程性文件统一管理**：新增 `config/storage.json`（10 个分区：模型/产出/截图 OCR/临时截图/tmp/缓存/日志/系统 temp/归档/凭证）+ `scripts/storage.mjs`（`list` / `stats` / `clean --dry-run`）。每条声明"放哪、留几天、能不能自动删"，模型、产出、凭证、归档永不自动删；清理前把清单写到 `out/reports/storage-clean-*.json`。已首跑：清掉 5056 个过期文件、释放 385.6MB（全是 tmp/ 与 vision-cache 的旧调试产物）。
+- `flows doctor` 增加「存储分区表可用 / 安全审计脚本就位」两项；`npm run clean` / `npm run storage` / `npm run security` 可直接用。
+
+### 兼容性
+- 新增文件都是增量：`config/repo-root.json` 缺失时回落到原有启发式；`config/storage.json` 缺失时 `doctor` 只提示不报错；旧的 `/models/registry`、`/ext-config`、`/features` 接口全部保留。
+
+## 0.1.17 — 2026-11-29
+
+### 改了什么
+- **本地模型还是选不了（真正的根因）**：浮窗「本地模型」页里有两个 `id="dk-llm-model"` —— 顶部「唤醒/卸载」那行和下面「本地代答」那行重名。浏览器按 DOM 顺序取第一个，于是模型清单填进了唤醒行，本地代答那行永远停在 8b/0.5b 的兜底列表，保存读的也是第一个。唤醒行改名 `dk-wake-model`，本地代答下拉现在拿的是注册表全量（含 strata 35B）。
+- **浮窗标签合并 + 冗余清理**：`📇 群组管理 + 💠 联系方式 → 📇 群组与联络`（出站方式一起并进去），`🎚 模块 → ⚙ 会话与模块`（开关放在该页顶部）。10 个标签减到 8 个；旧 key `out` / `modules` 会自动重定向；`voice` 模块关掉后整块语音设置不再渲染。
+- **语音不再有"四张大卡片方案"**：引擎改成一排小胶囊（名字 + 状态点，点一下立刻切换），和选模型一致；音色下拉 + 「▶ 试听」保留；「后端」下拉删掉（它和方案重复）；保存走 `/tts-engines` 一次写 engine + voice + mode + prob，不会互相打回。
+- **安全/隐私**：发布闸门原来把 `sk-local-…` 当成泄漏的云密钥（硬伤拦截）。现在包里不再内嵌任何 key —— `gatewayKey` 默认空，运行时按「设置页 > `QQBOT_GATEWAY_KEY` 环境变量 > 本机 `services/gateway/clients.json`」解析，本机行为不变。另修掉 `open-path` 里把路径拼进 `powershell -Command` 的命令注入面（改纯 argv），`.gitignore` 挡掉根目录的 `douyin-cookie.json` / `gate.json`，真实 cookie 已移入 `secrets/`。
+- **选了 strata 却每句 401**：`local-llm-config.apiKey` 一直是空，而网关 `require_key=true`。现在 `/models/pick` 选 openai 兼容后端时会由 host 从本机 `services/gateway/clients.json` 取 key 写进去（key 不进前端响应），切回 ollama 时自动清空。
+- 回归：`node scripts/selftest-local-models.mjs` 186 项全过；`node scripts/release-check.mjs` 通过（789 个文本文件无 token / 账号 / cookie）。
+
+### 兼容性
+- 旧标签 key `out` / `modules` 自动重定向到新页；旧配置缺字段按内置默认值。
+- 已保存过网关 key 的配置照常生效；没保存过的本机会自动从 `clients.json` 取到同一个 key，**不需要手动改设置**。
+
+## 0.1.16 — 2026-11-29
+
+这一版全在修「面板里看不到、选不到」：模型清单被一次空扫描覆盖、开关藏在最底下、模型下拉只有 8b/0.5b；顺带把流程收成一条命令。
+
+### 修复
+- **模型库/下拉里一个下载的模型都没有**：DSH 的 pnpm 安装副本里那份 `config/models.registry.json` 被一次「副本没有 `.models`」的空扫描写成了 1507 字节（`models: []`），host 读副本 ⇒ 设置页永远只剩 ollama 现查的 8b / 0.5b。三处一起修：`scripts/model-registry.py` 与 `scripts/ai-toolkit.py` 改为「环境变量 > 逐级向上找 `.models` > 脚本位置」定位仓库根；`settings-host.js` 用同一判据解析注册表路径，并且**空扫描结果不再覆盖非空缓存**；`scripts/sync-plugin-copies.mjs` 补上 `config/models.registry.json` 的同步（以前漏了）。
+- **设置页根本找不到总开关**：⑬ 模块中心排在最后，滚半天也看不见。现在第一屏就是「⚙ 模块总闸」（默认展开），导航 chips 吸顶；浮窗新增「🎚 模块」标签，开关也能在浮窗里点。
+- **本地代答选不到 strata / 只能选小模型**：新增 `GET /api/qqbot-settings/models/choices`（把注册表翻译成「真能生效的选项」，含 strata 35B 的网关别名、ollama 实拉列表、出图档位）与 `POST /api/qqbot-settings/models/pick`（把选择写进 `local-llm-config.json` / `draw-config.json`）。设置页第一屏「🎛 模型中心」四个下拉：谁来回话 / 谁来画图 / 语音方案（带试听）/ 生视频只读；浮窗「本地模型」页的模型下拉也换成同一份数据，选 strata 会自动写成 `provider=openai + 网关 8090 + 别名`。
+- **语音探测一直显示离线**：`probeOllama` 原来固定探 `/api/tags`，切到 OpenAI 兼容端点后一律判离线。现在按 `provider` 探 `/v1/models`。
+- **`copyFileSync` 没 import**：`tts-engines` / `tts-preview` 的「写之前先备份」全部静默失败（`ReferenceError` 被 catch 吞掉），已补上导入。
+
+### 新增
+- `scripts/flows.mjs`：流程归一入口 —— `doctor`（兼容性自检：注册表非空/仓库根/模块 id 唯一/三份代码语法/副本注册表/产出目录）、`version patch|minor|major`（版本号 + CHANGELOG 一起改）、`sync`、`pet --count N`（桌宠皮肤候选，img2img 保角色只换衣服）。
+- `gen-image.py` / `ai-toolkit.py` 支持 img2img：`--init <图> --denoise 0.35~0.8`，用原立绘当底图做「同角色换装/加细节」。
+
+### 兼容性
+- 旧配置缺字段 → 按内置默认值；旧接口 `/features`、`/models/registry`、`/ext-config` 全部保留。
+- 副本缺失 `config/models.registry.json` 时回落到旧缓存；扫描为空时不写盘、不改动上一次的真实清单。
+
 ## 0.1.15 — 2026-11-20
 
 三件事：装包不再卡原生构建、连发文字+图片合成一轮、要求「打开视频」时真的能打开；另外把发布流程改成「三个渠道必须是同一份产物」。

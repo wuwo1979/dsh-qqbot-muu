@@ -1,11 +1,17 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
 function Get-KeyLine([string]$path) {
   if (-not (Test-Path -LiteralPath $path)) { return '' }
-  foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8) {
-    $t = $line.Trim()
-    if ($t -and -not $t.StartsWith('#')) { return $t }
+  # secrets\ 下有 ACL 保护（可能连当前用户都不给读），读不了就等于没泄露线索，
+  # 不要让整个自检脚本崩掉。
+  try {
+    foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction Stop) {
+      $t = $line.Trim()
+      if ($t -and -not $t.StartsWith('#')) { return $t }
+    }
+  } catch {
+    return '__DENIED__'
   }
   return ''
 }
@@ -13,7 +19,8 @@ function Get-KeyLine([string]$path) {
 foreach ($name in @('deepseek.txt', 'github.txt')) {
   $p = Join-Path $root (Join-Path 'secrets' $name)
   $v = Get-KeyLine $p
-  if ($v) { "{0} = SET (len={1})" -f $name, $v.Length }
+  if ($v -eq '__DENIED__') { "{0} = PRESENT (ACL denies read - good)" -f $name }
+  elseif ($v) { "{0} = SET (len={1})" -f $name, $v.Length }
   else { "{0} = EMPTY" -f $name }
 }
 

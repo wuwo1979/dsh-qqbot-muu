@@ -18,7 +18,12 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { FIXED_CHANNEL_CONTEXT, REFERENCE_CONTEXT } from '../config.js';
 import { takePendingMemoText } from '../features/people-memo.js';
 import { isContextlessActive, contextlessSmartOf, contextlessMemoMaxOf, contextlessWindowOf, getContextless, listContextless, describeStorePath } from '../features/contextless-store.js';
-import { trimHistoryForContextless } from '../features/contextless-trim.js';
+import { trimHistoryForContextless, maybeTrimByBudget, buildExtractiveSummary } from '../features/contextless-trim.js';
+import { maybeRotate } from '../features/session-rotate.js';
+import { nameSession } from '../features/session-title.js';
+import { makeSummarizer } from '../features/rotate-summarizer.js';
+// 2026-11-25 任务 C：风格层提示（去鱼味反例清单 + 按情境注入 1~2 条梗候选）
+import { buildStylePrompt } from '../features/style-layer.js';
 import { memoTextForInject, setMemoMaxItems } from '../features/context-memo.js';
 import { traceContextless } from '../features/contextless-store.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
@@ -44,6 +49,37 @@ function diagSm(line) {
     catch { /* ignore */ }
 }
 /** agent ctx 上"通道工具已装载"标记(幂等/自愈用) */
+// ── 2026-11-25 任务 2：真模型摘要注入 ─────────────────────────────────────────
+//   换档摘要（session-rotate.summarizeInto）和预算压缩摘要（contextless-trim.maybeTrimByBudget）
+//   共用一个 ollama 摘要器：懒创建、进程内缓存（模型发现要请求 /api/tags，不该每轮问一次）。
+//   config.sessionRotateSummarize === false 时退回抽取式（老行为）。
+let _rotateSummarizerCache = null;
+function rotateSummarizerOf(config, logger) {
+    if (config?.sessionRotateSummarize === false)
+        return undefined;
+    if (_rotateSummarizerCache)
+        return _rotateSummarizerCache;
+    try {
+        _rotateSummarizerCache = makeSummarizer({ config, logger });
+    }
+    catch (e) {
+        logger?.debug?.('[rotate] 摘要器创建失败(回退抽取式): ' + (e instanceof Error ? e.message : String(e)));
+        _rotateSummarizerCache = null;
+    }
+    return _rotateSummarizerCache ?? undefined;
+}
+/** 预算压缩用的摘要器：与换档共用一个（失败时自己补抽取式，别让 trim 退回那句占位文本） */
+function ctxSummarizerOf(config, logger) {
+    const s = rotateSummarizerOf(config, logger);
+    if (typeof s !== 'function')
+        return undefined;
+    return async (arg) => {
+        const out = await s(arg);
+        if (out)
+            return out;
+        return buildExtractiveSummary(arg?.messages, arg?.maxChars ?? 600) || '';
+    };
+}
 /** 智能判断模式的「每轮必做」提示（2026-10-01 主人审过的措辞） */
 const CTX_SMART_REMINDER = [
     '【⚠️ 话题判断 · 每轮必做，且必须给出结论】',
@@ -677,6 +713,36 @@ export class SessionManager {
             this.modelResolver.clearSessionId(key);
             this.modelResolver.clearSessionCfg(key);
         }
+        // ── 提交 B：QQ 会话轮换（默认关；config.sessionRotate === true 才动）──
+        //   放在 getOrCreate 入口 = 每轮入站正好一次，且发生在 agent 被本回合使用**之前**
+        //   （回合中换档会坏会话记录）。够轮数/够 token + 中途空闲 ≥5 分钟才真换。
+        if (this.config.sessionRotate === true) {
+            try {
+                const rot = await maybeRotate({
+                    manager: this,
+                    key,
+                    scope,
+                    peerId,
+                    config: this.config,
+                    logger: this.logger,
+                    // 2026-11-25 任务 2：注入真模型摘要（ollama 优先，超时/失败由 summarizeInto 回退抽取式）
+                    summarize: rotateSummarizerOf(this.config, this.logger),
+                    dataRoot: (() => { try {
+                        return dataRootOf(this.config);
+                    }
+                    catch {
+                        return undefined;
+                    } })(),
+                });
+                if (rot?.rotated) {
+                    this.logger.info('[rotate] 已换新会话: key=' + key + ' turns=' + rot.turns + ' est=' + rot.estTokens);
+                }
+            }
+            catch (rotErr) {
+                traceContextless('[rotate] 钩子异常(已忽略): ' + (rotErr instanceof Error ? rotErr.message : String(rotErr)));
+                this.logger?.debug?.('[rotate] 钩子异常(已忽略): ' + (rotErr instanceof Error ? rotErr.message : String(rotErr)));
+            }
+        }
         const existing = this.sessions.get(key);
         if (existing) {
             existing.replyTarget = replyTarget;
@@ -714,6 +780,8 @@ export class SessionManager {
         let agent;
         let handle;
         let agentPreset;
+        // 2026-11-30：本次是否真的新建了会话档（决定会话标题「会话N」的序号要不要 +1）
+        let freshSession = false;
         const live = this.agents.get(sessionId);
         if (live) {
             agent = live;
@@ -793,6 +861,7 @@ export class SessionManager {
                         });
                         agent = created.agent;
                         handle = created;
+                        freshSession = true;
                         this.logger.info(`created new session: key=${key} preset=${agentPreset ?? 'none'}`);
                     }
                     catch (createErr) {
@@ -838,6 +907,25 @@ export class SessionManager {
         };
         this.lastSetupCtx = undefined;
         this.sessions.set(key, record);
+        // ★★ 2026-11-30 会话标题规范化 ★★
+        //   群聊：群·<群名> 会话N；私聊：私聊·<昵称> 会话N（N 按 peer 递增、落盘）。
+        //   只在新建档时递增；resume 的旧会话仅在标题为空时补一次（不覆盖人手动改的）。
+        if (this.config.sessionTitleAuto !== false) {
+            try {
+                nameSession({
+                    ctx: this.ctx,
+                    session: agent.session,
+                    dataRoot: (() => { try { return dataRootOf(this.config); } catch { return undefined; } })(),
+                    scope,
+                    peerId,
+                    fresh: freshSession,
+                    logger: this.logger,
+                });
+            }
+            catch (err) {
+                this.logger?.debug?.(`[title] 命名异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
         // ★★ 0.1.6 新会话默认权限档 ★★
         //   症状：新装用户第一次聊天，宿主默认档常常是只读/需审批 ⇒ 工具被拒 → "很笨"；
         //   开了远程审批又没人答 → 一次工具调用挂两分钟 → "卡住"。
@@ -1168,6 +1256,49 @@ export class SessionManager {
                             traceContextless('跳过: 非首个 step (step=' + currentStep + ', turn=' + currentTurn + ')');
                         }
                     }
+                    // ── 2026-11-25 提交 A：上下文预算 + 摘要压缩（默认关，ctxBudgetOn=true 才动）──
+                    //   · 与无上下文模式互斥：那边开着就让位，避免两条路同时 replace 同一段 surface；
+                    //   · 只在回合第一个 step 做（pre-step 每个 step 都触发，否则一轮压多次）；
+                    //   · 超预算才压，压到 ctxKeepRecent 条以内，替身文本换成真摘要并落盘 ctx-summary。
+                    if (this.config.ctxBudgetOn === true
+                        && !ctxSmartOn
+                        && !isContextlessActive(ctxKey0, this.config.contextlessMode)) {
+                        if (!Number.isFinite(currentStep) || currentStep <= 1) {
+                            try {
+                                const rb = await maybeTrimByBudget({
+                                    agent,
+                                    key: ctxKey0,
+                                    config: this.config,
+                                    logger: this.logger,
+                                    turn: Number.isFinite(currentTurn) ? currentTurn : undefined,
+                                    // 2026-11-25 任务 2：预算压缩也走真模型摘要（失败自动回退抽取式）
+                                    llmSummarize: ctxSummarizerOf(this.config, this.logger),
+                                    dataRoot: (() => { try {
+                                        return dataRootOf(this.config);
+                                    }
+                                    catch {
+                                        return undefined;
+                                    } })(),
+                                    ctx: (() => { try {
+                                        return this.ctx;
+                                    }
+                                    catch {
+                                        return undefined;
+                                    } })(),
+                                });
+                                if (rb?.trimmed) {
+                                    traceContextless('[ctxbudget] ok: ' + JSON.stringify({
+                                        before: rb.tokensBefore, after: rb.tokensAfter, keep: rb.keep,
+                                        dropped: rb.dropped, src: rb.summarySource,
+                                    }));
+                                }
+                            }
+                            catch (budgetErr) {
+                                traceContextless('[ctxbudget] 异常(已忽略): ' + (budgetErr instanceof Error ? budgetErr.message : String(budgetErr)));
+                                this.logger?.debug?.('[ctxbudget] 异常(已忽略): ' + (budgetErr instanceof Error ? budgetErr.message : String(budgetErr)));
+                            }
+                        }
+                    }
                 }
                 catch (e) {
                     traceContextless('pre-step 登记异常: ' + (e instanceof Error ? e.message : String(e)));
@@ -1306,7 +1437,19 @@ export class SessionManager {
                 //   在"同回合多次请求"下全部失效（surface 要回合结束才提交），实测份数 2→3→5 只增不减。
                 // ★ 2026-10-02（主人定）：把智能提示当成**第二个群守则** —— 拼进 body、共用它的去重。
                 //   备忘会逐轮变化，所以下面的去重只比对固定部分（CTX_SMART_REMINDER），不受备忘影响。
-                const body = [FIXED_CHANNEL_CONTEXT.trim(), refCtx.trim(), rules.trim(), memoLine, ctxSmartText].filter(Boolean).join('\n\n');
+                // 2026-11-25 任务 C：风格层（去鱼味提示词 + 按情境注入 1~2 条梗候选；默认只开去鱼味）
+                let styleText = '';
+                try {
+                    if (this.config.styleLayerOn !== false && this.config.stylePromptOn !== false) {
+                        const recent = Array.isArray(dec.messages) ? dec.messages.slice(-8) : [];
+                        const plain = recent.map((m) => String(m?.content?.[0]?.text ?? '')).join('\n').slice(-2000);
+                        styleText = buildStylePrompt({ dataRoot: dataRootOf(this.config), config: this.config, context: plain });
+                    }
+                }
+                catch (e) {
+                    this.logger?.debug?.('[style] 组装风格提示异常(已忽略): ' + (e instanceof Error ? e.message : String(e)));
+                }
+                const body = [FIXED_CHANNEL_CONTEXT.trim(), refCtx.trim(), rules.trim(), styleText, memoLine, ctxSmartText].filter(Boolean).join('\n\n');
                 if (!body)
                     return decision;
                 const text = `<system-reminder>\n${body}\n</system-reminder>`;

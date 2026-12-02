@@ -30,8 +30,9 @@ const __repoRoot = (() => {
   }
 })()
 import { join, resolve, relative, isAbsolute, basename, extname } from 'node:path';
-import { readFileSync as qqReadFileSync, writeFileSync as qqWriteFileSync, mkdirSync as qqMkdirSync, realpathSync as qqRealpathSync, existsSync as qqExistsSync, statSync as qqStatSync } from 'node:fs';
+import { readFileSync as qqReadFileSync, writeFileSync as qqWriteFileSync, appendFileSync as qqAppendFileSync, mkdirSync as qqMkdirSync, realpathSync as qqRealpathSync, existsSync as qqExistsSync, statSync as qqStatSync, unlinkSync as qqUnlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { spawn as qqSpawn } from 'node:child_process';
 
 /** 项目根：dist/gateway → 上两级。
  *  2026-11-14：插件被 pnpm 复制进 profiles/web/node_modules/.pnpm/… 之后，上两级成了**包目录**而不是
@@ -42,8 +43,40 @@ const QQBOT_ROOT = (() => {
     const cands = [up, String(process.env.QQBOT_REPO_ROOT || '').trim(), __repoRoot() + ""].filter(Boolean);
     return cands.find((p) => { try { return qqExistsSync(join(p, 'wechat-bridge', 'util.mjs')) } catch { return false } }) || up;
 })();
-/** 允许出站的本地媒体根目录（P0-4）：[MEDIA]/send_media 只能引用这些目录内的文件 */
-const MEDIA_ALLOW_DIRS = ['assets', 'media', 'tmp/render', 'voices'];
+/** scripts/ + data/net 所在的「真实仓库根」。
+ *  安装副本里 QQBOT_ROOT 会落在包目录上（副本没有 wechat-bridge），而
+ *  scripts/qq-whitelist.py、data/net/whitelist-applied.txt 只在真仓库里 ——
+ *  这里优先认同步脚本写的 config/repo-root.json 指针（见 sync-plugin-copies.mjs）。 */
+const QQBOT_SCRIPTS_ROOT = (() => {
+    const cands = [];
+    const env = String(process.env.QQBOT_REPO_ROOT || process.env.QQBOT_ROOT || '').trim();
+    if (env)
+        cands.push(env);
+    try {
+        const pkgRoot = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
+        cands.push(pkgRoot);
+        try {
+            const j = JSON.parse(qqReadFileSync(join(pkgRoot, 'config', 'repo-root.json'), 'utf8'));
+            if (j && j.root)
+                cands.push(String(j.root));
+        }
+        catch { /* 没有指针 */ }
+    }
+    catch { /* ignore */ }
+    cands.push(QQBOT_ROOT);
+    for (const c of cands) {
+        try {
+            if (c && qqExistsSync(join(c, 'scripts', 'qq-whitelist.py')))
+                return c;
+        }
+        catch { /* ignore */ }
+    }
+    return QQBOT_ROOT;
+})();
+
+/** 允许出站的本地媒体根目录（P0-4）：[MEDIA]/send_media 只能引用这些目录内的文件
+ *  2026-11-28 加 'out'：统一产出目录（图/视频/音频/文本）在 out/ 下，不再走 media/。 */
+const MEDIA_ALLOW_DIRS = ['out', 'assets', 'media', 'tmp/render', 'voices'];
 
 /**
  * 本地媒体路径闸门（唯一咽喉，[MEDIA]标记 / send_media 工具 / ext 能力 / botplay 都汇于 sender.sendMedia）。
@@ -101,12 +134,85 @@ function qqbotHostLock(dataRoot, logger) {
 // [qqbot-mod] bot-status —— bot ws 在线状态**事件驱动落盘**（2026-10-31 主人反馈"🟢 QQ 在线无效"）：
 // ready/resumed/error/start-failed 每次都写 {dataRoot}/.qqbot/bot-status.json，
 // 浮窗扩展页与桌宠 /pet 页读这份文件，替代扫日志猜状态（旧法会把几天前的 ready 当在线）。
-function writeBotStatus(dataRoot, online, why) {
+function writeBotStatus(dataRoot, online, why, detail) {
     try {
         const dir = join(dataRoot, '.qqbot')
         try { qqMkdirSync(dir, { recursive: true }) } catch { }
-        qqWriteFileSync(join(dir, 'bot-status.json'), JSON.stringify({ online: !!online, why: String(why || ''), at: new Date().toISOString(), pid: process.pid }), 'utf8')
+        qqWriteFileSync(join(dir, 'bot-status.json'), JSON.stringify({ online: !!online, why: String(why || ''), detail: String(detail || ''), at: new Date().toISOString(), pid: process.pid }), 'utf8')
     } catch { }
+}
+// ── [qqbot-mod] conn-recover 2026-12-01 ─────────────────────────────────────
+// 背景（主人报「明明能连上却一直离线 / 私聊发消息没反应」）：
+//   DSH 0.14 把 profile 从 web 换成 desktop 之后，desktop 那份设置里的 appSecret
+//   是错的 → /token 直接回 "invalid appid or secret" → bot.start() 立刻 reject，
+//   而旧代码只写一个 start-failed 状态就不管了 ⇒ 一路离线到下次重启，且日志里
+//   连原因都没有（失败信息只进了 logger，harness.log 里看不到插件 info 级日志）。
+// 这里补三件事：
+//   ① 每次启动/失败都写 {dataRoot}/.qqbot/qqbot-startup.log（原因 + 堆栈 + 重试计划）；
+//   ② 失败后退避重试（凭据类 5 分钟一档，网络类 5s→300s 递增）；
+//   ③ 命中「源IP不在白名单」时自动跑 scripts/qq-whitelist.py --headless，成功后重连；
+//      另外每 30 分钟比对一次当前出口 IP 与 whitelist-applied.txt，变了就先修白名单。
+// 面板/桌宠读 bot-status.json 的 why/detail 就能直接告诉人「为什么离线」。
+function qqStartupLog(dataRoot, text) {
+    try {
+        const dir = join(dataRoot, '.qqbot')
+        try { qqMkdirSync(dir, { recursive: true }) } catch { }
+        qqAppendFileSync(join(dir, 'qqbot-startup.log'), `[${new Date().toISOString()}] ${text}\n`, 'utf8')
+    }
+    catch { /* 日志写不进去不影响连接 */ }
+}
+/** 把 SDK 的报错归类，决定后续自愈动作 */
+function connectionErrorKind(msg) {
+    const s = String(msg || '');
+    if (/白名单|whitelist|源IP/i.test(s))
+        return 'whitelist';
+    if (/invalid appid or secret|appid invalid|invalid appid|access_token|app_?secret/i.test(s))
+        return 'credential';
+    if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|network/i.test(s))
+        return 'network';
+    return 'other';
+}
+/** 跑 scripts/qq-whitelist.py（取 IP / 改白名单都用它，避免两套逻辑漂移） */
+function runWhitelistScript(args, timeoutMs) {
+    return new Promise((resolvePromise) => {
+        const script = join(QQBOT_SCRIPTS_ROOT, 'scripts', 'qq-whitelist.py');
+        const py = [String(process.env.QQBOT_PYTHON || '').trim(), 'E:/Anaconda/envs/ai25/python.exe', 'python'].filter(Boolean);
+        const tryOne = (idx) => {
+            if (idx >= py.length) {
+                resolvePromise({ code: -1, out: 'no python interpreter' });
+                return;
+            }
+            let out = '';
+            let child;
+            try {
+                child = qqSpawn(py[idx], [script, ...args], { windowsHide: true });
+            }
+            catch (err) {
+                if (idx + 1 < py.length)
+                    tryOne(idx + 1);
+                else
+                    resolvePromise({ code: -3, out: err instanceof Error ? err.message : String(err) });
+                return;
+            }
+            const killTimer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } }, timeoutMs);
+            if (killTimer.unref) killTimer.unref();
+            child.stdout?.on('data', (b) => { out += String(b); });
+            child.stderr?.on('data', (b) => { out += String(b); });
+            child.on('error', (err) => {
+                clearTimeout(killTimer);
+                // 解释器不存在（ENOENT）→ 换下一个候选
+                if (String(err && err.code) === 'ENOENT' && idx + 1 < py.length)
+                    tryOne(idx + 1);
+                else
+                    resolvePromise({ code: -4, out: out + (err instanceof Error ? err.message : String(err)) });
+            });
+            child.on('close', (code) => {
+                clearTimeout(killTimer);
+                resolvePromise({ code: typeof code === 'number' ? code : -5, out });
+            });
+        };
+        tryOne(0);
+    });
 }
 import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import { FULL_INTENTS } from '@tencent-connect/qqbot-nodejs/protocol';
@@ -181,6 +287,16 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     }
     catch (err) {
         logger.warn(`im-qqbot: 运行时调优未生效(用内置默认): ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // 本地模型能力层（2026-11-25）：把 config.localModels 灌进能力层单例。
+    // 默认全关 —— 这里只是搬配置，不做任何网络探测，启动零开销。
+    try {
+        const { configureLocalModels } = await import('../features/local-models.js');
+        const _lm = configureLocalModels(config.localModels ?? {});
+        logger.info(`im-qqbot: 本地模型开关 总=${_lm.enabled ? '开' : '关'} asr=${_lm.asr ? 1 : 0} ocr=${_lm.ocr ? 1 : 0} tts=${_lm.tts ? 1 : 0} llm=${_lm.llm ? 1 : 0} image=${_lm.image ? 1 : 0}`);
+    }
+    catch (err) {
+        logger.warn(`im-qqbot: 本地模型能力层未生效(用内置默认全关): ${err instanceof Error ? err.message : String(err)}`);
     }
     try {
         const { applyDefaultsPatch, seedExtensions } = await import('../features/firstrun.js');
@@ -1058,17 +1174,27 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             outboundHandler.routeStreamFrame(parsed.agentId, parsed.delta);
     }, { global: true });
     bot.on('error', (err) => {
-        logger.error(`bot error: ${err instanceof Error ? err.message : String(err)}`);
+        const msg = err instanceof Error ? err.message : String(err);
+        const kind = connectionErrorKind(msg);
+        logger.error(`bot error: ${msg}`);
         setBotOnline(myNs, false);
-        writeBotStatus(dataRootOf(config), false, 'bot-error');
+        writeBotStatus(dataRootOf(config), false, kind === 'whitelist' ? 'ip-whitelist' : 'bot-error', msg);
+        qqStartupLog(dataRootOf(config), `BOT ERROR kind=${kind} msg=${msg}`);
+        // 「源IP不在白名单」可以运行期自愈：IP 换了就自动改白名单再重连，
+        // 否则 SDK 会每 60 秒撞一次同样的错、永远连不上（2026-12-01 主人实测一整晚都这样）。
+        if (kind === 'whitelist') void selfHeal('whitelist');
     });
     bot.on('resumed', () => {
+        retryStep = 0;
         setBotOnline(myNs, true);
         writeBotStatus(dataRootOf(config), true, 'resumed');
+        qqStartupLog(dataRootOf(config), 'RESUMED（连接恢复）');
     });
     bot.on('ready', () => {
+        retryStep = 0;
         setBotOnline(myNs, true);
         writeBotStatus(dataRootOf(config), true, 'ready');
+        qqStartupLog(dataRootOf(config), `READY appId=${config.appId}`);
         console.log(`[im-qqbot] Bot ready! appId=${config.appId}`);
     });
     // ── 生命周期 ──
@@ -1078,6 +1204,113 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     let scheduleTicker;
     const scheduleInFlight = new Set();
     const scheduleMissed = new Map();
+    // ── 连接自愈状态（说明见文件头部 conn-recover 2026-12-01）──
+    const connDataRoot = dataRootOf(config);
+    let botStopped = false;
+    let botStarting = false;
+    let retryTimer;
+    let retryStep = 0;
+    let healBusy = false;
+    let ipWatchTimer;
+    let requestTimer;
+    const RETRY_DELAYS = [5000, 15000, 60000, 180000, 300000];
+    const scheduleRetry = (delayMs, why) => {
+        if (botStopped)
+            return;
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => { void startBotWithRecovery('retry(' + why + ')'); }, delayMs);
+        if (retryTimer.unref)
+            retryTimer.unref();
+        qqStartupLog(connDataRoot, `计划 ${Math.round(delayMs / 1000)}s 后重连（${why}）`);
+    };
+    const startBotWithRecovery = async (why) => {
+        if (botStopped || botStarting)
+            return;
+        botStarting = true;
+        qqStartupLog(connDataRoot, `START (${why}) appId=${config.appId}`);
+        try {
+            await bot.start();
+            botStarting = false;
+        }
+        catch (err) {
+            botStarting = false;
+            if (botStopped)
+                return;
+            const msg = err instanceof Error ? err.message : String(err);
+            const kind = connectionErrorKind(msg);
+            const statusWhy = kind === 'whitelist' ? 'ip-whitelist' : kind === 'credential' ? 'credential-invalid' : 'start-failed';
+            logger.error(`Bot start failed(${kind}): ${msg}`);
+            qqStartupLog(connDataRoot, `START FAILED kind=${kind} msg=${msg}\n${err instanceof Error && err.stack ? err.stack : ''}`);
+            writeBotStatus(connDataRoot, false, statusWhy, msg);
+            setBotOnline(myNs, false);
+            if (kind === 'whitelist')
+                void selfHeal('whitelist');
+            if (kind === 'credential') {
+                // 凭据错着重试再快也没用；但面板里可能刚被改好 —— 5 分钟再看一眼
+                scheduleRetry(300000, 'credential');
+                return;
+            }
+            const delay = RETRY_DELAYS[Math.min(retryStep, RETRY_DELAYS.length - 1)];
+            retryStep += 1;
+            scheduleRetry(delay, kind);
+        }
+    };
+    const forceReconnect = async (why) => {
+        if (botStopped)
+            return;
+        try {
+            bot.stop();
+        }
+        catch { /* ignore */ }
+        // 等 SDK 释放连接再起（stop 是同步释放，但旧 start() 的 promise 结算需要一拍）
+        await new Promise((r) => setTimeout(r, 1500));
+        if (botStopped || botStarting)
+            return;
+        await startBotWithRecovery(why);
+    };
+    const selfHeal = async (kind) => {
+        if (botStopped || healBusy)
+            return;
+        healBusy = true;
+        try {
+            if (kind === 'whitelist') {
+                qqStartupLog(connDataRoot, '检测到 IP 白名单问题 -> 运行 scripts/qq-whitelist.py --headless');
+                const r = await runWhitelistScript(['--headless'], 300000);
+                qqStartupLog(connDataRoot, `白名单脚本 rc=${r.code} ${String(r.out || '').replace(/\s+/g, ' ').slice(-300)}`);
+                if (r.code === 0) {
+                    retryStep = 0;
+                    await forceReconnect('whitelist-fixed');
+                }
+                else {
+                    // rc=10 表示需要人工扫码登录（一次即可），失败就别每 5 分钟刷一次浏览器
+                    scheduleRetry(900000, 'whitelist-need-manual');
+                }
+            }
+        }
+        finally {
+            healBusy = false;
+        }
+    };
+    /** 每 30 分钟比对「当前出口 IP」和「已确认写进白名单的 IP」，变了就先修再连 */
+    const checkIpDrift = async () => {
+        if (botStopped || healBusy)
+            return;
+        const r = await runWhitelistScript(['--print-ip'], 25000);
+        const ip = String(r.out || '').split(/\r?\n/).map((x) => x.trim()).filter((x) => /^\d+\.\d+\.\d+\.\d+$/.test(x)).pop() || '';
+        if (!ip) {
+            qqStartupLog(connDataRoot, `出口 IP 探测失败 rc=${r.code} ${String(r.out || '').slice(0, 120)}`);
+            return;
+        }
+        let applied = '';
+        try {
+            applied = qqReadFileSync(join(QQBOT_SCRIPTS_ROOT, 'data', 'net', 'whitelist-applied.txt'), 'utf8').trim();
+        }
+        catch { applied = ''; }
+        if (applied && applied !== ip) {
+            qqStartupLog(connDataRoot, `出口 IP 变化 ${applied} -> ${ip}，自动更新白名单`);
+            await selfHeal('whitelist');
+        }
+    };
     const _qqHostLock = qqbotHostLock(dataRootOf(config), logger);
     if (_qqHostLock && _qqHostLock.ok === false) {
         logger.error(`[im-qqbot] 双实例保护：另一个 DSH 实例(pid=${(_qqHostLock.holder && _qqHostLock.holder.pid) ?? "?"}) 正在运行同一个机器人 -> 本实例暂不连接 QQ，等它让出锁后自动接管。`);
@@ -1090,22 +1323,37 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             // 每 20 秒重试一次抢锁；对方心跳停了（死掉/关窗口）就自动接管。
             const _qqRetry = setInterval(() => {
                 const again = qqbotHostLock(dataRootOf(config), logger);
-                if (!again || again.ok !== true) return;
+                if (!again || again.ok !== true)
+                    return;
                 clearInterval(_qqRetry);
                 logger.warn(`[im-qqbot] 双实例保护：锁已释放 -> 本实例现在接管并连接 QQ`);
-                bot.start().catch((err) => {
-                    logger.error(`Bot start failed: ${err instanceof Error ? err.message : String(err)}`);
-                    writeBotStatus(dataRootOf(config), false, 'start-failed');
-                });
+                void startBotWithRecovery('host-lock-released');
             }, 20000);
-            if (_qqRetry.unref) _qqRetry.unref();
+            if (_qqRetry.unref)
+                _qqRetry.unref();
             logger.warn(`[im-qqbot] 已暂缓 bot.start()（双实例保护，20 秒后重试抢锁）`);
-            return;
+            return () => clearInterval(_qqRetry);
         }
-        bot.start().catch((err) => {
-            logger.error(`Bot start failed: ${err instanceof Error ? err.message : String(err)}`);
-            writeBotStatus(dataRootOf(config), false, 'start-failed');
-        });
+        void startBotWithRecovery('boot');
+        // 面板「立即重连 / 修白名单后重连」：settings-host 只写一个请求文件，这里消费
+        requestTimer = setInterval(() => {
+            const f = join(connDataRoot, '.qqbot', 'reconnect-request.json');
+            try {
+                if (!qqExistsSync(f))
+                    return;
+                qqUnlinkSync(f);
+            }
+            catch { return; }
+            qqStartupLog(connDataRoot, '收到面板「立即重连」请求');
+            retryStep = 0;
+            void forceReconnect('panel-request');
+        }, 5000);
+        if (requestTimer.unref)
+            requestTimer.unref();
+        // 校园网出口 IP 会漂 —— 30 分钟核一次，别等断了 60 秒一轮才发现
+        ipWatchTimer = setInterval(() => { void checkIpDrift(); }, 30 * 60 * 1000);
+        if (ipWatchTimer.unref)
+            ipWatchTimer.unref();
         // M3 定时唤醒调度器(与 bot 同生命周期; 任务到点 followup → 回复经出站链路主动推送)
         stopScheduler = startScheduler(manager, config, logger);
         void (async () => {
@@ -1133,19 +1381,30 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 const { join: _join } = await import('node:path');
                 const home = process.env.APPDATA || '';
                 if (!home) return;
-                const prof = _join(home, 'dsh-desktop', 'harness', 'profiles', 'web', 'package.json');
-                if (!_ex(prof)) return;
-                let man;
-                try { man = JSON.parse(_rf(prof, 'utf8')); } catch { return; }
-                const deps = { ...(man.dependencies || {}), ...(man.devDependencies || {}) };
-                const bad = Object.entries(deps).filter(([, v]) => typeof v === 'string' && /^file:[A-Za-z]:[\/]/.test(v));
+                // 2026-12-01：0.14 起活动 profile 可能是 desktop（web 仍在），这里扫全部 profile
+                const fsMod = await import('node:fs');
+                const base = _join(home, 'dsh-desktop', 'harness', 'profiles');
+                if (!_ex(base)) return;
+                let names = [];
+                try { names = fsMod.readdirSync(base).filter((n) => !n.startsWith('.')); } catch { return; }
+                let bad = [];
+                let firstProf = '';
+                for (const name of names) {
+                    const prof = _join(base, name, 'package.json');
+                    if (!_ex(prof)) continue;
+                    let man;
+                    try { man = JSON.parse(_rf(prof, 'utf8')); } catch { continue; }
+                    const deps = { ...(man.dependencies || {}), ...(man.devDependencies || {}) };
+                    const rows = Object.entries(deps).filter(([, v]) => typeof v === 'string' && /^file:[A-Za-z]:[\/]/.test(v));
+                    if (rows.length) { bad = bad.concat(rows); if (!firstProf) firstProf = prof; }
+                }
                 if (!bad.length) return;
                 logger.warn(`[profile] 检测到 ${bad.length} 个绝对盘符 file: 依赖（升级后可能进安全模式）：${bad.map(([k]) => k).join(',')}`);
                 logger.warn('[profile] 修复：node scripts/dsh-profile-links.mjs（详见 docs/运维-DSH安全模式与profile依赖.md）');
                 try {
                     const dir = _join(dataRootOf(config), '.qqbot');
                     const mark = _join(dir, 'profile-fix-needed.json');
-                    _wf(mark, JSON.stringify({ at: Date.now(), profile: prof, bad: bad.map(([k, v]) => ({ name: k, spec: v })) }, null, 2));
+                    _wf(mark, JSON.stringify({ at: Date.now(), profile: firstProf, bad: bad.map(([k, v]) => ({ name: k, spec: v })) }, null, 2));
                 } catch { }
             } catch (e) {
                 logger.warn(`[profile] 依赖自检失败（忽略）：${e instanceof Error ? e.message : String(e)}`);
@@ -1335,6 +1594,11 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             if (disposed)
                 return;
             disposed = true;
+            // 先停自愈定时器，否则拆卸过程中还可能触发一次 start()
+            botStopped = true;
+            clearTimeout(retryTimer);
+            clearInterval(ipWatchTimer);
+            clearInterval(requestTimer);
             logger.info('Shutting down');
             registerApprovalController(myNs, undefined);
             registerQuestionController(myNs, undefined);

@@ -34,7 +34,7 @@ const __repoRoot = (() => {
  * 平板微信全量快照 → 私有归档库
  *
  * 现实（2026-11-16 实测）：
- *  - 平板上的微信是「小蓝自己的号」(wxid_x9oo19tcn4gm12 / MuUAstra)，2026-11-05 才建。
+ *  - 平板上的微信是「小蓝自己的号」(wxid_xxx / MuUAstra)，2026-11-05 才建。
  *  - WCX 只给 /api/conversations/<id>/history（page-index 分页，最新在前），
  *    单条只有 {sender, content, type}：没有时间戳、没有 msgId、没有媒体地址。
  *  - 能翻到的总量就是这台设备上的全部：家长 146 / 家人 31 / 家庭群 75 / filehelper 4。

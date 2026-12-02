@@ -61,13 +61,23 @@ export function generationDirs() {
 export function findPluginDir() {
   const env = String(process.env.QQBOT_PLUGIN_DIR || '').trim();
   const pkgCands = [PKG, PKG_MUU];
+  // 2026-12-01 DSH 0.14：默认 profile 从 web 换成 desktop，这里不再写死 web，动态扫所有 profile
+  const profileDirs = [];
+  for (const r of harnessRoots()) {
+    const base = join(r, 'profiles');
+    let names = [];
+    try { names = readdirSync(base); } catch { continue; }
+    for (const n of names) {
+      if (n.startsWith('.')) continue;
+      profileDirs.push(join(base, n));
+    }
+    // 兼容旧布局：profile 直接挂在 harness 下
+    profileDirs.push(r);
+  }
   const cands = [
     env,
     ...generationDirs(),
-    ...harnessRoots().flatMap((r) => pkgCands.flatMap((pkg) => [
-      join(r, 'profiles', 'web', pkg),
-      join(r, pkg),
-    ])),
+    ...profileDirs.flatMap((d) => pkgCands.map((pkg) => join(d, pkg))),
   ].filter(Boolean);
   for (const p of cands) {
     try { if (existsSync(join(p, 'dist', 'features', 'local-embed.js'))) return String(p).replace(/\\/g, '/'); } catch { /* 下一个 */ }

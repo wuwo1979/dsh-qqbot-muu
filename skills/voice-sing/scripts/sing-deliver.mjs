@@ -13,7 +13,7 @@
  *   node sing-deliver.mjs --song "茶花开了" --conv <...> --pitch 6     # 换半音
  *
  * 默认只唱 45 秒当语音条（微信语音条不支持超长），--full 才整首。
- * 产物固定落 F:/qqbot/media/sing/<slug>-<style>/cover.mp3 + meta.json（本地留档）。
+ * 产物固定落 F:/qqbot/out/audio/sing/<slug>-<style>/cover.mp3 + meta.json（本地留档，统一产出目录）。
  */
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, closeSync, writeFileSync } from 'node:fs';
@@ -27,7 +27,7 @@ const SING_PY = join(HERE, 'sing.py');
 const SEND = join(REPO, 'wechat-bridge', 'send-direct.mjs');
 const FFMPEG = join(REPO, '.venv-draw', 'Lib', 'site-packages', 'imageio_ffmpeg',
   'binaries', 'ffmpeg-win-x86_64-v7.1.exe');
-const MEDIA = join(REPO, 'media', 'sing');
+const MEDIA = join(REPO, 'out', 'audio', 'sing');
 const TMP = join(REPO, 'tmp', 'sing');
 // DSH 若以 Electron 跑，process.execPath 是 GUI 程序；优先用系统 node 跑子脚本
 const NODE = existsSync('F:/nodejs/node.exe') ? 'F:/nodejs/node.exe' : process.execPath;

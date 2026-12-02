@@ -44,14 +44,37 @@ const __repoRoot = (() => {
 // 2026-11-14 起：profile 依赖改成相对路径 + local-plugins 软链，
 // 见 scripts/dsh-profile-links.mjs 的头注释（那次绝对路径 file: 直接触发过安全模式）。
 
-import { readdirSync, cpSync, existsSync, statSync } from 'node:fs'
-import { join, basename } from 'node:path'
+import { readdirSync, cpSync, existsSync, statSync, mkdirSync, writeFileSync, realpathSync } from 'node:fs'
+import { join, basename, dirname } from 'node:path'
 
 const profileArg = process.argv.indexOf('--profile')
-const PROF = profileArg >= 0 && process.argv[profileArg + 1]
+const EXPLICIT_PROF = profileArg >= 0 && process.argv[profileArg + 1]
   ? process.argv[profileArg + 1]
-  : join(process.env.APPDATA ?? '', 'dsh-desktop', 'harness', 'profiles', 'web')
-const PNPM = join(PROF, 'node_modules', '.pnpm')
+  : ''
+const HARNESS = join(process.env.APPDATA ?? '', 'dsh-desktop', 'harness')
+const PROFILES_ROOT = join(HARNESS, 'profiles')
+
+/**
+ * 2026-12-01：DSH 0.14 起默认 profile 从 `web` 换成了 `desktop`（升级后依然保留旧 web 目录）。
+ * 以前这里写死 profiles/web → 同步全打到旧副本，实际运行的 desktop 副本还是旧代码，
+ * 表现出来就是「升级后插件功能缺失 / 新功能不生效」。
+ * 现在：显式 --profile 优先；否则把**所有装了 dsh-qqbot-muu 的 profile** 都同步一遍（desktop/web/…）。
+ */
+function profileDirs() {
+  if (EXPLICIT_PROF) return [join(PROFILES_ROOT, EXPLICIT_PROF)]
+  const out = []
+  try {
+    for (const name of readdirSync(PROFILES_ROOT)) {
+      const p = join(PROFILES_ROOT, name)
+      const pnpm = join(p, 'node_modules', '.pnpm')
+      if (!existsSync(pnpm)) continue
+      const has = readdirSync(pnpm).some((x) => x.startsWith('dsh-qqbot-muu@'))
+      if (has) out.push(p)
+    }
+  } catch { /* 没有 profiles 就退回旧路径 */ }
+  if (!out.length) out.push(join(PROFILES_ROOT, 'web'))
+  return out
+}
 
 /** [源路径, .pnpm 目录名前缀, 副本内相对路径(文件可省略，默认同名)] */
 const PAIRS = [
@@ -64,35 +87,87 @@ const PAIRS = [
   [__repoRoot() + "/dist", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/dist'],
   [__repoRoot() + "/client", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/client'],
   [__repoRoot() + "/settings-host.js", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/settings-host.js'],
+  // 模块注册表（2026-11-28）：host 的 /modules 路由读它；副本里没有会自动回落到内置兜底清单
+  [__repoRoot() + "/config/modules.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/modules.json'],
+  // 模型注册表（2026-11-29）：之前漏了这一份 —— 副本里的那份被一次空扫描写成了 1507 字节，
+  //   host 读副本时"一个模型都没有"，设置页只能看到 ollama 现查的 8b / 0.5b（主人反馈的那个 bug）。
+  [__repoRoot() + "/config/models.registry.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/models.registry.json'],
+  // 存储分区表（2026-11-30）：过程性文件（截图/OCR/转码/临时）的唯一目录地图，随包一起走
+  [__repoRoot() + "/config/storage.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/storage.json'],
   // 两个子插件：整目录同步（2026-11-14 补上 dsh-xtc-muu，之前漏了，改小天才通道不生效）
   [__repoRoot() + "/dsh-wechat-muu", 'dsh-wechat-muu@', 'dsh-wechat-muu'],
   [__repoRoot() + "/dsh-xtc-muu", 'dsh-xtc-muu@', 'dsh-xtc-muu'],
 ]
 
-if (!existsSync(PNPM)) {
-  console.error(`✗ 没有找到 pnpm 安装目录：${PNPM}`)
-  console.error('  profile 还没装好？先跑：node scripts/dsh-profile-preflight.mjs --repair --install')
-  process.exit(1)
+/**
+ * 2026-12-01：desktop profile 的 `node_modules/dsh-qqbot-muu` 是个 Junction，实际指向
+ *   web/.pnpm/... 那份副本。只同步本 profile 的 .pnpm 会出现「同步成功但运行没变」。
+ * 所以优先按软链真实指向定位目标；拿不到再退回 .pnpm 目录。
+ */
+function packageTargets(PROF, prefix) {
+  if (prefix === 'dsh-qqbot-muu@') {
+    const link = join(PROF, 'node_modules', 'dsh-qqbot-muu')
+    try {
+      const real = realpathSync(link)
+      return [dirname(real)]
+    } catch { /* 不是软链/不存在 */ }
+  }
+  const pnpm = join(PROF, 'node_modules', '.pnpm')
+  if (!existsSync(pnpm)) return []
+  const hit = readdirSync(pnpm).filter((x) => x.startsWith(prefix)).sort().pop()
+  if (!hit) return []
+  return [join(pnpm, hit, 'node_modules')]
 }
 
 let bad = 0
-for (const [src, prefix, rel] of PAIRS) {
-  if (!existsSync(src)) { console.log(`✗ 源不存在：${src}`); bad += 1; continue }
-  const hit = readdirSync(PNPM).filter((x) => x.startsWith(prefix)).sort().pop()
-  if (!hit) { console.log(`✗ 没找到安装副本：${prefix}`); bad += 1; continue }
-  const root = join(PNPM, hit, 'node_modules')
-  const dst = rel ? join(root, rel) : join(root, basename(src))
-  try {
-    if (statSync(src).isDirectory()) {
-      if (!existsSync(dst)) { console.log(`✗ 副本内路径不存在：${dst}`); bad += 1; continue }
-      cpSync(src, dst, { recursive: true, force: true })
-    } else {
-      if (!existsSync(dst)) { console.log(`✗ 副本内文件不存在：${dst}`); bad += 1; continue }
-      cpSync(src, dst, { force: true })
+const profiles = profileDirs()
+for (const PROF of profiles) {
+  const PNPM = join(PROF, 'node_modules', '.pnpm')
+  console.log(`\n── profile: ${PROF}`)
+  if (!existsSync(PNPM)) {
+    console.error(`✗ 没有找到 pnpm 安装目录：${PNPM}`)
+    console.error('  profile 还没装好？先跑：node scripts/dsh-profile-preflight.mjs --repair --install')
+    bad += 1
+    continue
+  }
+  for (const [src, prefix, rel] of PAIRS) {
+    if (!existsSync(src)) { console.log(`✗ 源不存在：${src}`); bad += 1; continue }
+    const targets = packageTargets(PROF, prefix)
+    if (!targets.length) { console.log(`✗ 没找到安装副本：${prefix}`); bad += 1; continue }
+    for (const root of targets) {
+      const dst = rel ? join(root, rel) : join(root, basename(src))
+      try {
+        if (statSync(src).isDirectory()) {
+          if (!existsSync(dst)) mkdirSync(dst, { recursive: true })
+          cpSync(src, dst, { recursive: true, force: true })
+        } else {
+          // 2026-11-28：新增的 config/modules.json 在副本里还没有父目录（旧副本不会自动出现），
+          //   这里补建父目录再拷，避免"第一次同步必失败"。
+          mkdirSync(join(dst, '..'), { recursive: true })
+          cpSync(src, dst, { force: true })
+        }
+        console.log(`✓ 已同步 ${rel || basename(src)} -> ${root}`)
+      } catch (e) {
+        console.log(`✗ 同步失败 ${rel || basename(src)}：${e?.message ?? e}`)
+        bad += 1
+      }
     }
-    console.log(`✓ 已同步 ${rel || basename(src)}`)
+  }
+  // 2026-11-30：给每个副本写一份「真实仓库根」指针。
+  //   副本里既没有 .models 也没有 services/，host 无论怎么猜都会落到副本自己身上，
+  //   于是读到副本那份被旧进程写空的注册表 → 面板只剩 1 个模型。
+  //   host 里 resolveModelsRoot()/resolveServiceRoot()/data-root 会优先读这个文件并校验有效性。
+  try {
+    const hits = readdirSync(PNPM).filter((x) => x.startsWith('dsh-qqbot-muu@'))
+    for (const hit of hits) {
+      const cfgDir = join(PNPM, hit, 'node_modules', 'dsh-qqbot-muu', 'config')
+      mkdirSync(cfgDir, { recursive: true })
+      writeFileSync(join(cfgDir, 'repo-root.json'),
+        JSON.stringify({ root: __repoRoot(), updated: new Date().toISOString() }, null, 1), 'utf8')
+    }
+    console.log(`✓ 已写仓库根指针（${hits.length} 个副本 → ${__repoRoot()}）`)
   } catch (e) {
-    console.log(`✗ 同步失败 ${rel || basename(src)}：${e?.message ?? e}`)
+    console.log(`✗ 写仓库根指针失败：${e?.message ?? e}`)
     bad += 1
   }
 }
