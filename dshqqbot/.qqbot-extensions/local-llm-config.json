@@ -1,7 +1,7 @@
 {
   "_说明": "本地小模型（Ollama）配置。改完保存即生效，不用重启。模型必须是 ollama list 里有的。",
   "_whoAnswers说明": "off=全走云端 / simple=只有简单消息本地答(推荐) / chat=简单+闲聊也本地答 / all=尽量本地",
-  "_单脑说明": "简单话（trivial/短句/非任务）本地先接，摘得掉就省下一整轮云 token、摘不掉自动回落云端；复杂话与非简单句照样交云端。c2cLocal=false / onlyUnmentioned=true 可关死本地抢先。",
+  "_单脑说明": "全局只有一个本地模型（就是这里的 model）。统一顺序：① 死梗直答（零算力）→ ② 本地模型（消息 / 定时问候 / 游戏共用它）→ ③ 云端（本地不可用或答不出才升）。不要再按功能开第二套本地模型。",
   "enabled": true,
   "_provider说明": "provider=ollama 走 /api/chat（默认）；provider=openai 走任意 OpenAI 兼容 /v1/chat/completions（本机 Strata 8080、vLLM、LM Studio、云端中转都行）。baseUrl 必须以 /v1 结尾，例如 http://127.0.0.1:8080/v1；端点要 key 就填 apiKey。想彻底不花云 token：provider=openai + baseUrl=http://127.0.0.1:8080/v1 + model=qwen3.6-35b-a3b-ud-q4_k_xl。",
   "provider": "ollama",

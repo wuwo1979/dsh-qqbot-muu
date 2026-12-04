@@ -282,6 +282,12 @@ function shouldTake(ctx, text, cfg) {
   if (cfg.enabled === false) return { take: false, why: 'disabled' };
   if (!text) return { take: false, why: 'empty' };
   if (text.startsWith('/')) return { take: false, why: 'command' };
+  // ★ 2026-12-04 合并（主人要求"别让人感觉有好几个本地模型"）：
+  //   宿主 scheduler 的定时任务是**伪造一条入站消息**（forceWake），本来就经过这条链路。
+  //   之前它被 too-long / 闲聊档判掉 → 独自走云端。现在统一成一条顺序：
+  //     ① 死梗直答（不花算力） → ② 本地模型 → ③ 云端（本地不可用/答不出才升）
+  //   定时问候跳过长度与限流判定（一天几条，不必吃 6 秒/6 条的限制）。
+  if (/^\[定时任务/.test(text)) return { take: true, why: 'schedule' };
   // 有本地视觉描述（00-vision.mjs 写的）时，图片消息也能本地接 —— 它"看得见"了
   if (/[\[［](图片|语音|视频|表情|文件|转发)/.test(text) && !ctx?.state?.visionText) return { take: false, why: 'media' };
   // 有 B 站待汇报（登录失效/定时浏览结果）时交给云端：本地小模型不会主动转述汇报
