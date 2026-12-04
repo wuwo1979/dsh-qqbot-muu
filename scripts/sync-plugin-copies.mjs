@@ -94,6 +94,9 @@ const PAIRS = [
   [__repoRoot() + "/config/models.registry.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/models.registry.json'],
   // 存储分区表（2026-11-30）：过程性文件（截图/OCR/转码/临时）的唯一目录地图，随包一起走
   [__repoRoot() + "/config/storage.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/storage.json'],
+  // 包元数据（2026-12-04）：副本里的 package.json 是 pnpm 装那一刻拷的，不同步就永远停在旧版本号
+  //   （0.1.22 重启后副本还显示 0.1.18，判断"到底跑的是哪版"全靠猜）
+  [__repoRoot() + "/package.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/package.json'],
   // 两个子插件：整目录同步（2026-11-14 补上 dsh-xtc-muu，之前漏了，改小天才通道不生效）
   [__repoRoot() + "/dsh-wechat-muu", 'dsh-wechat-muu@', 'dsh-wechat-muu'],
   [__repoRoot() + "/dsh-xtc-muu", 'dsh-xtc-muu@', 'dsh-xtc-muu'],
