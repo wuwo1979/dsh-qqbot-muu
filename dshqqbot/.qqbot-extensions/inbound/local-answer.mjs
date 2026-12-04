@@ -620,6 +620,13 @@ export async function onInbound(ctx, next) {
   } catch {
     h = { ok: false };
   }
+  if (!h.ok && h.started) {
+    // 刚把 Ollama 拉起来：它要 5~7 秒才发现 GPU、开端口（实测 1.8s 不够），最多等约 8 秒
+    for (let i = 0; i < 4 && !h.ok; i += 1) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try { h = await health(cfg, true); } catch { /* 还是不通就继续等/降级 */ }
+    }
+  }
   if (!h.ok || !h.hasModel) {
     ctx?.logger?.debug?.(`[local] 跳过：服务 ${h.ok ? '在线' : '离线'} / 模型 ${h.hasModel ? '有' : '缺'}(${cfg.model})`);
     return cloud(h.ok ? 'model-missing:' + cfg.model : 'ollama-offline');

@@ -46,6 +46,7 @@ const __repoRoot = (() => {
  */
 
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { keepAliveFor, noteUse, ensureWatcher, snapshot as policySnapshot } from './model-policy.mjs';
 
@@ -280,8 +281,46 @@ export async function health(cfg, force = false) {
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   }
-  _health = { key, at: now, ok, models, error };
-  return { ok, models, error, hasModel: models.includes(String(cfg?.model || DEFAULTS.model)) };
+  // ★ 2026-12-04：Ollama 桌面版被关掉 → 整晚每条简单消息都回落云端（实测 local-answer-log
+  //   连着 `cloud / ollama-offline`，`ollama ps` 空、无服务无进程）。这里做限频自愈：
+  //   60 秒最多拉起一次，拉不起来照常降级，不阻塞消息。
+  let started = false;
+  if (!ok) started = tryStartOllama(cfg);
+  _health = { key, at: now, ok, models, error, started };
+  return { ok, models, error, started, hasModel: models.includes(String(cfg?.model || DEFAULTS.model)) };
+}
+
+let _autoStartAt = 0;
+/**
+ * 尝试把 Ollama 拉起来（仅 ollama 协议；OpenAI 兼容端点不碰）。
+ * 依次试：OLLAMA_EXE 环境变量 → PATH 里的 ollama → 桌面版默认安装位置。
+ */
+function tryStartOllama(cfg) {
+  try {
+    if (String(cfg?.provider || '').toLowerCase() === 'openai' || useOpenAI(cfg)) return false;
+    if (cfg?.autoStartOllama === false) return false;
+    const now = Date.now();
+    if (now - _autoStartAt < 60_000) return false;
+    _autoStartAt = now;
+    const local = process.env.LOCALAPPDATA || '';
+    // 顺序很重要：桌面版 `ollama app.exe`（托盘常驻）优先。
+    // 实测直接 `ollama serve` 会随父进程退出，端口过几秒又没了 —— 这正是 12-04 整晚"本地离线"的根因。
+    const cands = [
+      process.env.OLLAMA_EXE,
+      local ? join(local, 'Programs', 'Ollama', 'ollama app.exe') : '',
+      local ? join(local, 'Programs', 'Ollama', 'ollama.exe') : '',
+      'ollama',
+    ].filter(Boolean);
+    for (const exe of cands) {
+      try {
+        const isApp = /ollama app\.exe$/i.test(exe);
+        const p = spawn(exe, isApp ? [] : ['serve'], { detached: true, stdio: 'ignore', windowsHide: true });
+        p.unref();
+        return true;
+      } catch { /* 试下一个 */ }
+    }
+  } catch { /* 自愈失败就照常降级 */ }
+  return false;
 }
 
 /** 测试用：清空健康缓存 */
