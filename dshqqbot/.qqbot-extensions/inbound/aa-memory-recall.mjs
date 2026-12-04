@@ -87,25 +87,44 @@ import { personalIds } from '../lib/personal-ids.mjs';
 import { redactSensitive, isDumpRequest, ownerIds } from '../lib/sensitive.mjs';
 import { aliasesFor } from '../lib/person-link.mjs';
 
-// ── 2026-12-04 跨渠道并集召回 ──────────────────────────────────────────────
-// 之前只有小天才通道（dsh-xtc-muu）接了 person-link 的 aliasesFor，QQ / 微信的召回
-// 始终只查"当前 scope" —— 于是同一个人 QQ 私聊记下的事，微信那头问她就不认。
-// 这里改成：先取这个 scope 背后这个人的全部 id 形状 scope（c2c:/wechat:/wxid），
-// 分别召回再按分数合并去重；群 scope 不在并集里（群里的记忆属于群，不属于某个人）。
+// ── 2026-12-04 按来源归类的并集召回 ─────────────────────────────────────────
+// 规则（主人 2026-12-04 定的口径）：
+//   ① 每条记忆都属于它**被说出来的那个会话**：群记忆挂 group:<群号>，私聊挂 c2c:/wechat:，
+//      并保留写入时间 —— 注入时把来源一起带给模型，A 群的话不会被当成 B 群的；
+//   ② 群与群之间**永不并集**（A 群的记忆只能在 A 群被召回，不会串到 B 群）；
+//   ③ 同一个人的私聊之间**全并集**（QQ 号 / openid / 微信 wxid / 小天才都算），
+//      因为那本来就是"和同一个人说话"；
+//   ④ 唯一被排除在外的只有隐私字段本身（手机号/证件/密码/密钥），由 lib/sensitive.mjs 遮蔽。
+function scopeKind(scope) {
+  const s = String(scope || '');
+  if (s.startsWith('group:')) return '群';
+  if (s.startsWith('wechat:')) return '微信';
+  if (s.startsWith('xtc:') || s.includes('xtc')) return '小天才';
+  if (s.startsWith('c2c:')) return '私聊';
+  if (s === '__global__') return '长期';
+  return '私聊';
+}
+
 async function recallUnion(dataRoot, scope, queryText, cfg) {
+  // 群：只查本群（不跨群、不并入私聊），但每条会带上"群 + 时间"的来源标签
   let scopes = [scope];
-  try {
-    const a = aliasesFor(dataRoot, scope);
-    if (Array.isArray(a) && a.length) scopes = a;
-  } catch { /* 身份表读不到就只查当前 scope */ }
-  // 同一个人可能同时有 c2c:<openid> / c2c:<qq号> / wechat:<wxid> 三条历史 scope
+  if (!String(scope || '').startsWith('group:')) {
+    try {
+      const a = aliasesFor(dataRoot, scope);
+      if (Array.isArray(a) && a.length) scopes = a.filter((x) => !String(x).startsWith('group:'));
+    } catch { /* 身份表读不到就只查当前 scope */ }
+  }
+  // 同一个人可能同时有 c2c:<openid> / c2c:<qq号> / wechat:<wxid> 几条历史 scope
   const uniq = [...new Set(scopes)].filter(Boolean).slice(0, 6);
-  if (uniq.length <= 1) return recall(dataRoot, scope, queryText, cfg);
+  if (uniq.length <= 1) {
+    const one = await recall(dataRoot, scope, queryText, cfg);
+    return (Array.isArray(one) ? one : []).map((it) => ({ ...it, _scope: it?._scope || scope }));
+  }
   const out = [];
   for (const sc of uniq) {
     try {
       const r = await recall(dataRoot, sc, queryText, cfg);
-      if (Array.isArray(r)) for (const it of r) out.push(it);
+      if (Array.isArray(r)) for (const it of r) out.push({ ...it, _scope: it?._scope || sc });
     } catch { /* 单个 scope 失败不影响其它 */ }
   }
   const byKey = new Map();

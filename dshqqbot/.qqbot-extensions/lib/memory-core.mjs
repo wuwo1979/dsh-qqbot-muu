@@ -325,12 +325,24 @@ export async function recall(dataRoot, scope, queryText, cfg = CONFIG) {
 }
 
 /** 把召回结果拼成注入块（≤ recallMaxChars 字） */
+// 来源标签（2026-12-04）：群 / 私聊 / 微信 + 日期，避免把 A 群的事当成 B 群的
+function sourceTag(h) {
+  const sc = String(h?._scope || h?.scope || '');
+  if (!sc) return '';
+  const kind = sc.startsWith('group:') ? '群' : sc.startsWith('wechat:') ? '微信' : sc.startsWith('xtc:') ? '小天才' : sc.startsWith('c2c:') ? '私聊' : sc === '__global__' ? '长期' : '';
+  if (!kind) return '';
+  const d = new Date(Number(h?.ts) || 0);
+  const md = Number.isFinite(d.getTime()) && d.getFullYear() > 2000 ? `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')}` : '';
+  const gid = kind === '群' ? String(sc.slice(6)).slice(0, 6) : '';
+  return `（${kind}${gid ? ' ' + gid : ''}${md ? ' · ' + md : ''}）`;
+}
+
 export function formatRecallBlock(hits, cfg = CONFIG) {
   if (!hits || hits.length === 0) return '';
   const lines = [];
   let used = 0;
   for (const h of hits) {
-    const line = `${lines.length + 1}. ${h.text}`;
+    const line = `${lines.length + 1}. ${sourceTag(h) ? sourceTag(h) + ' ' : ''}${h.text}`;
     if (used + line.length > cfg.recallMaxChars) break;
     lines.push(line);
     used += line.length;
