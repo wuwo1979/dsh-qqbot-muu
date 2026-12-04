@@ -85,6 +85,44 @@ import { mergeStableFirst } from '../lib/stable-first.mjs';
 // 2026-11-30 记忆审查：主人身份表（谁的提问算"自己人"）
 import { personalIds } from '../lib/personal-ids.mjs';
 import { redactSensitive, isDumpRequest, ownerIds } from '../lib/sensitive.mjs';
+import { aliasesFor } from '../lib/person-link.mjs';
+
+// ── 2026-12-04 跨渠道并集召回 ──────────────────────────────────────────────
+// 之前只有小天才通道（dsh-xtc-muu）接了 person-link 的 aliasesFor，QQ / 微信的召回
+// 始终只查"当前 scope" —— 于是同一个人 QQ 私聊记下的事，微信那头问她就不认。
+// 这里改成：先取这个 scope 背后这个人的全部 id 形状 scope（c2c:/wechat:/wxid），
+// 分别召回再按分数合并去重；群 scope 不在并集里（群里的记忆属于群，不属于某个人）。
+async function recallUnion(dataRoot, scope, queryText, cfg) {
+  let scopes = [scope];
+  try {
+    const a = aliasesFor(dataRoot, scope);
+    if (Array.isArray(a) && a.length) scopes = a;
+  } catch { /* 身份表读不到就只查当前 scope */ }
+  // 同一个人可能同时有 c2c:<openid> / c2c:<qq号> / wechat:<wxid> 三条历史 scope
+  const uniq = [...new Set(scopes)].filter(Boolean).slice(0, 6);
+  if (uniq.length <= 1) return recall(dataRoot, scope, queryText, cfg);
+  const out = [];
+  for (const sc of uniq) {
+    try {
+      const r = await recall(dataRoot, sc, queryText, cfg);
+      if (Array.isArray(r)) for (const it of r) out.push(it);
+    } catch { /* 单个 scope 失败不影响其它 */ }
+  }
+  const byKey = new Map();
+  for (const it of out) {
+    const k = String(it?.id || it?.text || '');
+    if (!k) continue;
+    const prev = byKey.get(k);
+    if (!prev || Number(it?.score || 0) > Number(prev?.score || 0)) byKey.set(k, it);
+  }
+  const merged = [...byKey.values()];
+  // 有 score 就按分数（含时间衰减）排，没有就保持各 scope 的原始先后
+  if (merged.some((x) => Number.isFinite(Number(x?.score)))) {
+    merged.sort((a, b) => Number(b?.score || 0) - Number(a?.score || 0));
+  }
+  const cap = Math.max(4, Math.min(16, Number(cfg?.recallTopK) || 8));
+  return merged.slice(0, cap);
+}
 
 // ── 2026-11-30 注入总控（memory-config.json → inject）──────────────────────────
 // 目的：把"每轮都塞一大段"改成"新会话一次性全量 + 之后只注入变化"，
@@ -436,7 +474,7 @@ export async function onInbound(ctx, next) {
     //   deltaOnly=false 时退回旧行为（每条都查），供人按需关掉省 token 的增量策略。
     const deltaOnly = injectOn(cfg, 'deltaOnly');
     const _recent = deltaOnly && (Date.now() - Number(_recallTimeMemo.get(scope) || 0) < 5 * 60 * 1000);
-    const hits = _recent ? [] : await recall(dataRoot, scope, original, cfg);
+    const hits = _recent ? [] : await recallUnion(dataRoot, scope, original, cfg);
     recallRaw = Array.isArray(hits) ? hits.length : 0;
     // ★ 自匹配过滤：库里存着"这句话本身"时（上一轮沉淀的），cos 常是 0.93~0.97，
     //   低于 0.98 的老阈值会漏过去，于是每轮把用户刚说的话再注回去一次 —— 纯浪费 token。
