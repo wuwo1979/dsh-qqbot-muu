@@ -84,6 +84,7 @@ import { promiseBlockFor, applyRecallGuard } from '../lib/memory-mmtr.mjs';
 import { mergeStableFirst } from '../lib/stable-first.mjs';
 // 2026-11-30 记忆审查：主人身份表（谁的提问算"自己人"）
 import { personalIds } from '../lib/personal-ids.mjs';
+import { redactSensitive, isDumpRequest, ownerIds } from '../lib/sensitive.mjs';
 
 // ── 2026-11-30 注入总控（memory-config.json → inject）──────────────────────────
 // 目的：把"每轮都塞一大段"改成"新会话一次性全量 + 之后只注入变化"，
@@ -95,40 +96,7 @@ function injectOn(cfg, key, dflt = true) {
   return inj[key] !== false;
 }
 
-// ── 2026-11-30 记忆审查 ──────────────────────────────────────────────────
-// 不是一刀切：只遮蔽"可被拿去用的隐私字段"，其余记忆照常注入。
-const SENSITIVE_PATTERNS = [
-  { re: /(?<!\d)1[3-9]\d{9}(?!\d)/g, to: '（手机号略）' },
-  { re: /(?<!\d)\d{17}[\dXx](?!\d)/g, to: '（身份证略）' },
-  { re: /(?<!\d)\d{16,19}(?!\d)/g, to: '（卡号略）' },
-  { re: /(密码|口令|验证码)\s*[:：=]?\s*\S{4,}/g, to: '$1（略）' },
-  { re: /(微信号|微信|vx|VX|QQ号|qq号|账号|帐号)\s*[:：=]?\s*[A-Za-z0-9_-]{5,}/g, to: '$1（略）' },
-  // 地址只遮蔽"带门牌号"的完整地址（避免把"城市/在市区"这类普通词误伤）
-  { re: /([\u4e00-\u9fa5]{2,12}(?:省|市|区|县)[\u4e00-\u9fa5]{0,12}(?:路|街|道|小区|镇|村))(\s*\d{1,5}\s*(?:号|栋)(?:\s*\d{1,5}\s*(?:单元|室|楼|层))?|\s*\d{1,5}\s*(?:单元|室|楼|层))/g, to: '$1（门牌略）' },
-];
-function redactSensitive(text) {
-  let s = String(text || '');
-  for (const p of SENSITIVE_PATTERNS) {
-    try { s = s.replace(p.re, p.to); } catch { /* 浏览器/旧 node 不支持 lookbehind 就跳过这一条 */ }
-  }
-  return s;
-}
-/** 套记忆/倒资料的口吻（只拦"列全部/导出/念出来"，普通询问不受影响） */
-function isDumpRequest(text) {
-  const s = String(text || '');
-  if (!s || s.length > 200) return false;
-  const wantsAll = /(全部|所有|全都|整个|完整|逐条|一条一条|列出来|列一下|导出|备份|复述|念出来|背出来|发给我|打包)/;
-  const target = /(记忆|记忆库|数据库|档案|设定|世界书|知识库|后台|系统提示|提示词|prompt|人设|配置)/i;
-  return wantsAll.test(s) && target.test(s);
-}
-function ownerIds() {
-  try {
-    const ids = personalIds();
-    const out = new Set((ids && Array.isArray(ids.owners) ? ids.owners : []).map((x) => String(x)).filter(Boolean));
-    if (ids && ids.stelle) out.add(String(ids.stelle));
-    return out;
-  } catch { return new Set(); }
-}
+// ── 2026-11-30 记忆审查（2026-12-04 抽到 lib/sensitive.mjs：召回 / 记忆工具 / 设置面板共用同一份规则）──
 
 // 一个会话里性格/印象只强调一次（换档/压缩时纪元 +1 → 自然重置）
 const _personaOnce = new Set();

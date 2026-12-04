@@ -45,6 +45,7 @@ const __repoRoot = (() => {
  */
 import { loadConfig, pushInbox, listAll, forgetAnywhere, remember } from '../lib/memory.mjs';
 import { scopeOfTarget } from '../lib/scope-util.mjs';
+import { redactSensitive, ownerIds } from '../lib/sensitive.mjs';
 
 const DATA_ROOT_FALLBACK = __repoRoot() + "/dshqqbot";
 
@@ -132,15 +133,27 @@ export default {
 
       if (action === 'list') {
         const limit = Math.max(1, Math.min(100, Number(args?.limit) || 20));
+        // 记忆审查（2026-12-04 落地）：非主人调用时
+        //   ① 不允许翻全库（否则群友一句"列出来"就能看别人的记忆）；
+        //   ② 正文里的手机号/证件/卡号/密码/密钥一律遮蔽 —— 与召回注入同一套规则。
+        const asker = String(env?.message?.senderId || env?.caps?.peer?.peerId || '');
+        const isOwner = ownerIds().has(asker);
         // 拿不到当前会话时只能看全库，并在抬头里说明，不能假装"这个会话"
-        const all = String(args?.scope || '').trim().toLowerCase() === 'all' || !here;
+        const wantAll = String(args?.scope || '').trim().toLowerCase() === 'all';
+        if (wantAll && !isOwner) {
+          return { ok: false, msg: '全库记忆只有主人能看；这里只能看当前会话（去掉 scope=all 即可）。' };
+        }
+        const all = wantAll || !here;
         let items = listAll(root, { limit: all ? limit : Math.min(500, limit * 5), scopeFilter: all ? '' : here });
         if (!all && here) items = items.filter((x) => x.scope === here);
         items = items.slice(0, limit);
         if (items.length === 0) {
           return { ok: true, msg: all ? '记忆库还是空的。' : `这个会话还没有记忆（${here}）。` };
         }
-        const lines = items.map((x, i) => `${i + 1}. [${x.id}] ${scopeLabel(x.scope)}·${x.kind || '?'} ${fmtTs(x.ts)}${x.subj ? '（' + x.subj + '）' : ''}：${x.text}`);
+        const lines = items.map((x, i) => {
+          const body = isOwner ? String(x.text || '') : redactSensitive(x.text);
+          return `${i + 1}. [${x.id}] ${scopeLabel(x.scope)}·${x.kind || '?'} ${fmtTs(x.ts)}${x.subj ? '（' + x.subj + '）' : ''}：${body}`;
+        });
         const head = all
           ? `全库最近 ${items.length} 条${here ? '' : '（当前会话未知，按全库列出）'}：`
           : `这个会话最近 ${items.length} 条（${here}）：`;
@@ -160,7 +173,8 @@ export default {
         const hit = pool.find((x) => String(x.text || '').includes(needle) && (!here || x.scope === here));
         if (!hit) return { ok: false, msg: `本会话里没找到包含「${needle}」的记忆` };
         const ok = forgetAnywhere(root, hit.id);
-        return { ok, msg: ok ? `已删 [${hit.id}] ${hit.text}` : `删除失败：${hit.id}` };
+        const shown = ownerIds().has(String(env?.message?.senderId || env?.caps?.peer?.peerId || '')) ? hit.text : redactSensitive(hit.text);
+        return { ok, msg: ok ? `已删 [${hit.id}] ${shown}` : `删除失败：${hit.id}` };
       }
 
       return { ok: false, msg: `不认识的 action: ${action}（add | list | forget）` };
