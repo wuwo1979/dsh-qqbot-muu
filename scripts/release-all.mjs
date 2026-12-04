@@ -384,32 +384,33 @@ else {
   const AUTH_FLAG = '--//registry.npmjs.org/:' + '_auth' + 'Token=' + nt
   if (!nt) die('没有 npm 令牌', '设置 NPM_TOKEN，或把令牌写进 secrets/npm.txt')
   const r = spawnSync('npm', ['publish', '--access', 'public', '--provenance=false', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN, stdio: 'pipe' })
-  // npm 11 起是 staged publishing：PUT 202 只代表进了暂存区，必须 2FA 批准才上线；
-  // 以前只看 exit code → 202 也报成功、其实注册表里没有。这里必须回查注册表。
-  // 0.1.20 实测：publish 成功后 packument 有约 1 分钟传播延迟，`npm view` 会读到旧索引，
-  // 于是"已发布"被误报成"没成功"，紧接着重发又撞 409 —— 所以这里直连 registry 并放宽等待。
+  // npm 11 起发布是「异步接收」：PUT 会回 202 + “Your package is being processed”，
+  // 注册表里要过几分钟才查得到；这期间重发一定撞 409「Cannot publish over previously staged version」。
+  // 2026-12-04 实测：0.1.21/0.1.22 都是 202 之后约 3~4 分钟才出现，脚本原来只等 3 分钟 → 误报失败。
   let isLive = !!(await registryVersion(VERSION))
   if (!isLive) {
     const outTxt = `${r.stdout}\n${r.stderr}`
-    // 「Cannot publish over previously published/staged versions」= 这个版本早就落库/暂存了，
-    // 不是新失败；先等传播，别急着报错（否则会误导人去重发，再撞 409）。
+    const asyncAccepted = /\b202\b/i.test(outTxt) || /being processed/i.test(outTxt)
+    // 「Cannot publish over previously published/staged versions」= 这个版本已经在路上，别重发
     const alreadyLive = /previously published versions|previously staged|409 Conflict/i.test(outTxt)
-    const staged = /\b202\b/i.test(outTxt)
-    if (alreadyLive || staged || r.status !== 0) {
-      for (let i = 0; i < 12 && !isLive; i += 1) {
-        await new Promise((res) => setTimeout(res, 15000))
-        isLive = !!(await registryVersion(VERSION))
+    if (asyncAccepted) ok('npm 已接收（202），正在处理，等它上线（不重发）')
+    const maxWait = asyncAccepted || alreadyLive ? 25 * 60_000 : 3 * 60_000
+    const t0 = Date.now()
+    for (let i = 0; !isLive && Date.now() - t0 < maxWait; i += 1) {
+      await new Promise((res) => setTimeout(res, 20000))
+      isLive = !!(await registryVersion(VERSION))
+      if (!isLive && i > 0 && i % 6 === 0) {
+        console.log(`  ${c.dim}…已等 ${Math.round((Date.now() - t0) / 60000)} 分钟，注册表还没同步${c.end}`)
       }
     }
     if (!isLive) {
       const stageId = (/staged with id ([0-9a-f-]{36})/i.exec(outTxt) || [])[1] || ''
       if (stageId) STAGE_ID = stageId
-      NPM_PENDING = stageId
-        ? `npm 把 ${VERSION} 收进了暂存区（未上线），stage-id=${stageId}。` +
-          `批准：npm stage approve ${stageId}（要 2FA 动态码），或在 npm 网页该包的「Staged」里点批准。`
-        : (staged && !alreadyLive
-          ? `npm 把 ${VERSION} 收进了暂存区（未上线）。去 npm 网页批准暂存版本，或 ` +
-            `npm stage approve <stage-id>（需要 2FA 动态码）。`
+      NPM_PENDING = asyncAccepted || alreadyLive
+        ? `${VERSION} 已被 npm 接收但还没同步到注册表（异步发布常有几分钟到十几分钟延迟）。` +
+          `别重发（会撞 409）：过几分钟用 npm view dsh-qqbot-muu version 复核即可。`
+        : (stageId
+          ? `npm 把 ${VERSION} 收进了暂存区（未上线），stage-id=${stageId}。批准：npm stage approve ${stageId}（要 2FA 动态码）。`
           : `npm publish 没成功（exit ${r.status}），注册表里查不到 ${VERSION}。`)
       console.log('  ! ' + NPM_PENDING)
     }
@@ -445,12 +446,6 @@ else {
     const tag = spawnSync('npm', ['dist-tag', 'add', `dsh-qqbot-muu@${VERSION}`, 'latest', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN })
     if (tag.status === 0) ok(`latest → ${VERSION}`)
     else warn('dist-tag 未更新（latest 可能还指着旧版）')
-  } else {
-    // npm 11 起「2FA 绕过令牌」不再允许直接发布 → publish 变成暂存（staged），
-    // publish 的 stdout 会带 `(staged with id <uuid>)`。把 id 抓出来，
-    // 下一步给人一条能直接执行的批准命令（批准需要 2FA 动态码）。
-    const m = /staged with id ([0-9a-f-]{36})/i.exec(`${r.stdout || ''}\n${r.stderr || ''}`)
-    if (m) STAGE_ID = m[1]
   }
 }
 
