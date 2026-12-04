@@ -449,6 +449,15 @@ def fix_subj_copy(db_path: str, key: bytes | None) -> dict:
     stamp = time.strftime('%Y%m%d-%H%M%S')
     out_db = os.path.join(os.path.dirname(db_path) or '.', f'memory.repaired-{stamp}.db')
     shutil.copy2(db_path, out_db)
+    # WAL 模式：最新写入在 memory.db-wal 里，只拷 .db 会丢掉最近这段（2026-12-04 发现）。
+    # 连 -wal / -shm 一起拷，打开副本时 SQLite 会自动回放，得到完整一致快照。
+    for suf in ('-wal', '-shm'):
+        src = db_path + suf
+        if os.path.exists(src):
+            try:
+                shutil.copy2(src, out_db + suf)
+            except OSError:
+                pass
     conn = open_db(out_db, readonly=False)
     changed = {'out_db': out_db, 'subj_to_name': 0, 'subj_blanked': 0,
                'digest_relabeled': 0, 'fts_updated': 0}
