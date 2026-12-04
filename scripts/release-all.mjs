@@ -28,6 +28,8 @@ const FORK = 'wuwo1979/awesome-dsh-plugin'
 const UPSTREAM = 'awesome-dsh-plugin/awesome-dsh-plugin'
 const MARKET_BRANCH = 'release/dsh-qqbot-muu-v0.1.7'
 let NPM_PENDING = ''
+let STAGE_ID = ''
+let MARKET_PR_USED = 0
 const MARKET_PR = 17081   // 0 = 每次新开 PR；>0 表示复用该 PR 号
 const MARKET_FILE = 'data/plugins/wuwo1979__dsh-qqbot-muu.yml'
 const LOCAL_MARKET = 'submission/data/plugins/wuwo1979__dsh-qqbot-muu.yml'
@@ -240,6 +242,12 @@ function gitFetchMain(token) {
   const r = gitWithToken(['fetch', '--no-tags', `https://github.com/${REPO}.git`, 'main'], token)
   return { ok: r.status === 0, out: `${r.stdout || ''}${r.stderr || ''}` }
 }
+/** 取本地 git 里某个 blob 的原始字节（二进制安全；不存在返回 null） */
+function gitBlob(sha) {
+  if (!sha) return null
+  const r = spawnSync('git', ['cat-file', 'blob', sha], { maxBuffer: 256 * 1024 * 1024 })
+  return r.status === 0 ? r.stdout : null
+}
 /** 直查注册表（带缓存穿刺）。npm 索引有约 1 分钟传播延迟，`npm view` 会读到旧索引。 */
 async function registryVersion(v) {
   try {
@@ -306,8 +314,12 @@ else {
     else {
       const tree = []
       for (const path of puts) {
-        const buf = readFileSync(path)
-        const blob = await api(`/repos/${REPO}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: buf.toString('base64'), encoding: 'base64' }) })
+        // 必须用 git 里的 blob 内容（已按 .gitattributes / core.autocrlf 归一成 LF），
+        // 不能 readFileSync 直接读工作区 —— 那会把 CRLF 原样推上去，
+        // 于是远端每个文件都"整篇重写"，diff 炸成几万行（0.1.21 实测踩过）。
+        const blobBuf = gitBlob(localMap.get(path))
+        if (!blobBuf) die(`读不到本地 blob：${path}`)
+        const blob = await api(`/repos/${REPO}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: blobBuf.toString('base64'), encoding: 'base64' }) })
         if (!blob.ok) die(`上传 blob 失败：${path}`, JSON.stringify(blob.j).slice(0, 200))
         tree.push({ path, mode: '100644', type: 'blob', sha: blob.j.sha })
       }
@@ -390,10 +402,15 @@ else {
       }
     }
     if (!isLive) {
-      NPM_PENDING = staged && !alreadyLive
-        ? `npm 把 ${VERSION} 收进了暂存区（未上线）。去 npm 网页批准暂存版本，或 ` +
-          `npm stage approve <stage-id>（需要 2FA 动态码）。`
-        : `npm publish 没成功（exit ${r.status}），注册表里查不到 ${VERSION}。`
+      const stageId = (/staged with id ([0-9a-f-]{36})/i.exec(outTxt) || [])[1] || ''
+      if (stageId) STAGE_ID = stageId
+      NPM_PENDING = stageId
+        ? `npm 把 ${VERSION} 收进了暂存区（未上线），stage-id=${stageId}。` +
+          `批准：npm stage approve ${stageId}（要 2FA 动态码），或在 npm 网页该包的「Staged」里点批准。`
+        : (staged && !alreadyLive
+          ? `npm 把 ${VERSION} 收进了暂存区（未上线）。去 npm 网页批准暂存版本，或 ` +
+            `npm stage approve <stage-id>（需要 2FA 动态码）。`
+          : `npm publish 没成功（exit ${r.status}），注册表里查不到 ${VERSION}。`)
       console.log('  ! ' + NPM_PENDING)
     }
   }
@@ -428,6 +445,12 @@ else {
     const tag = spawnSync('npm', ['dist-tag', 'add', `dsh-qqbot-muu@${VERSION}`, 'latest', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN })
     if (tag.status === 0) ok(`latest → ${VERSION}`)
     else warn('dist-tag 未更新（latest 可能还指着旧版）')
+  } else {
+    // npm 11 起「2FA 绕过令牌」不再允许直接发布 → publish 变成暂存（staged），
+    // publish 的 stdout 会带 `(staged with id <uuid>)`。把 id 抓出来，
+    // 下一步给人一条能直接执行的批准命令（批准需要 2FA 动态码）。
+    const m = /staged with id ([0-9a-f-]{36})/i.exec(`${r.stdout || ''}\n${r.stderr || ''}`)
+    if (m) STAGE_ID = m[1]
   }
 }
 
@@ -518,6 +541,7 @@ else {
       method: 'PATCH',
       body: JSON.stringify({ title: `dsh-qqbot-muu: ${TAG}`, body: `市场条目更新到 ${TAG}（详见仓库 CHANGELOG.md）。` })
     })
+    MARKET_PR_USED = reuse
     ok(`PR #${reuse} 标题/正文已更新`)
   } else {
     const pr = await api(`/repos/${UPSTREAM}/pulls`, {
@@ -545,6 +569,7 @@ else {
             body: JSON.stringify({ title: 'dsh-qqbot-muu: ' + TAG, body: '市场条目更新到 ' + TAG + '（详见仓库 CHANGELOG.md）。' })
           })
           ok('沿用已开的 PR #' + found.number + '，标题/正文已更新到 ' + TAG)
+          MARKET_PR_USED = found.number
         } else {
           die('开市场 PR 失败', '分支已存在 PR 但查不到 open 的（' + JSON.stringify(pr.j).slice(0, 200) + '）')
         }
@@ -552,7 +577,10 @@ else {
         die('开市场 PR 失败', JSON.stringify(pr.j).slice(0, 400))
       }
     }
-    if (pr.ok) ok(`已新开市场 PR #${pr.j.number}：${pr.j.html_url}`)
+    if (pr.ok) {
+      MARKET_PR_USED = pr.j.number
+      ok(`已新开市场 PR #${pr.j.number}：${pr.j.html_url}`)
+    }
   }
 }
 
@@ -605,13 +633,15 @@ if (DRY) {
     else lines.push(`npm latest       ${VERSION}`)
   }
 
-  const pr = await api(`/repos/${UPSTREAM}/pulls/${MARKET_PR}`)
-  if (!pr.ok) problems.push(`市场 PR #${MARKET_PR} 查不到（HTTP ${pr.status}）`)
+  const prNum = MARKET_PR_USED || MARKET_PR
+  const pr = prNum ? await api(`/repos/${UPSTREAM}/pulls/${prNum}`) : { ok: false, status: 0, j: null }
+  if (!prNum) problems.push('这次没拿到市场 PR 编号（上一步没开/没复用成功）')
+  else if (!pr.ok) problems.push(`市场 PR #${prNum} 查不到（HTTP ${pr.status}）`)
   else {
     const t = String(pr.j.title || '')
-    if (pr.j.state !== 'open') problems.push(`市场 PR #${MARKET_PR} 状态是 ${pr.j.state}（应为 open）`)
-    else if (!t.includes(VERSION)) problems.push(`市场 PR #${MARKET_PR} 标题还是「${t}」，没带上 ${VERSION}`)
-    else lines.push(`市场 PR          #${MARKET_PR} open · ${t}`)
+    if (pr.j.state !== 'open') problems.push(`市场 PR #${prNum} 状态是 ${pr.j.state}（应为 open）`)
+    else if (!t.includes(VERSION)) problems.push(`市场 PR #${prNum} 标题还是「${t}」，没带上 ${VERSION}`)
+    else lines.push(`市场 PR          #${prNum} open · ${t}`)
   }
 
   console.log('')
