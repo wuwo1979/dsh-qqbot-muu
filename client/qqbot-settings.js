@@ -4437,22 +4437,30 @@ try { ensureDockCss10() } catch (e) {}
               opts.forEach(function (o) { if (!hit0 && o.ready && o.apply && o.apply.model === String(c.model)) hit0 = o })
               curId = hit0 ? hit0.id : String(c.model)
             }
-            var groups = [], byG = {}
             // 2026-12-01：默认只渲染 ready 的条目；不可用的收进「显示不可用（N）」开关，
             //   避免历史注册表里的存量模型（本机根本没下载）把选择器灌满噪声。
             var nOff = opts.filter(function (o) { return !o.ready }).length
             var showAll = !!state.llmShowAll
             var shown = showAll ? opts.slice() : opts.filter(function (o) { return o.ready })
+            var groups = [], byG = {}
+            var curOpt = null
+            opts.forEach(function (o) { if (!curOpt && o.id === curId) curOpt = o })
             if (!showAll && curId && !shown.some(function (o) { return o.id === curId })) {
-              var curObj = opts.filter(function (o) { return o.id === curId })[0]
-              if (curObj) shown.unshift(curObj)   // 当前选中的那条必须留着，否则下拉会显示成"未选"
+              if (curOpt) shown.unshift(curOpt)   // 当前选中的那条必须留着，否则下拉会显示成"未选"
             }
             shown.forEach(function (o) {
               var g = o.group || '其他'
               if (!byG[g]) { byG[g] = []; groups.push(g) }
               byG[g].push(o)
             })
-            mdEl.innerHTML = '<option value="">(未选 · 当前 ' + esc(String((ch.llm.currentRaw && ch.llm.currentRaw.model) || c.model || '默认')) + ')</option>'
+            // 2026-12-02 主人反馈「下拉里一直顶着一条 (未选 · 当前 …)，看着像没选上」：
+            //   只有**真正没匹配到**时才给兜底项，匹配到就不渲染那条空 option。
+            var headOpt = ''
+            if (!curId || !curOpt) {
+              var rawName = String((ch.llm.currentRaw && ch.llm.currentRaw.model) || c.model || '默认')
+              headOpt = '<option value="">(当前：' + esc(rawName) + (curId ? ' · 不在可选列表' : ' · 未指定，按默认走') + ')</option>'
+            }
+            mdEl.innerHTML = headOpt
               + groups.map(function (g) {
                 return '<optgroup label="' + esc(g + '（' + byG[g].filter(function (o) { return o.ready }).length + ' 可选）') + '">'
                   + byG[g].map(function (o) {
@@ -4465,9 +4473,22 @@ try { ensureDockCss10() } catch (e) {}
             if (offEl) offEl.textContent = nOff ? ('显示不可用（' + nOff + '）') : '显示不可用'
             var swEl = panel ? panel.querySelector('#dk-llm-showall') : null
             if (swEl) swEl.checked = showAll
-            var curOpt = null
-            opts.forEach(function (o) { if (!curOpt && o.id === curId) curOpt = o })
             if (curOpt && curOpt.note) mdEl.setAttribute('title', curOpt.note)
+            // ★ 把「到底是哪个后端在回」直接写在选择框下面：本地有 Strata 网关 / Ollama / 内置三种，
+            //   光看模型名分不出来（同一个 qwen3.6 名字可能来自网关也可能来自 ollama）。
+            //   用独立小字行，不动 #dk-llm-state（那是保存/联通状态提示）。
+            var hintEl = panel ? panel.querySelector('#dk-llm-backend') : null
+            if (!hintEl && mdEl && mdEl.parentNode) {
+              hintEl = document.createElement('div')
+              hintEl.id = 'dk-llm-backend'
+              hintEl.style.cssText = 'font-size:11px;color:#868e96;margin-top:2px'
+              mdEl.parentNode.insertBefore(hintEl, mdEl.nextSibling)
+            }
+            if (hintEl) {
+              hintEl.textContent = curOpt
+                ? ('当前生效：' + (curOpt.group || '未知后端') + ' · ' + String((curOpt.apply && curOpt.apply.model) || curOpt.label || '') + (curOpt.ready ? '' : '（该条当前不可用，会回落）'))
+                : ('当前生效：' + String((ch.llm.currentRaw && ch.llm.currentRaw.model) || c.model || '默认') + '（不在可选列表，按原值走）')
+            }
           } else {
             // 2026-11-30：/models/choices 还没回来（或 host 没重启）时，也别只给一个当前值。
             //   注册表里的语言模型全部列出来，后面标 backend，选中后由 /models/pick 解析。

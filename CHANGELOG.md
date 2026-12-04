@@ -1,5 +1,19 @@
 # 更新日志
 
+## 0.1.21 — 2026-12-04
+
+### 改了什么
+- **dsh-next 兼容：群管/owner 权限不再被"改名"冲掉**：DSH 内核每次启动会把 `settings.yaml` 改名成 `settings.yaml.imported` 再写新的一份，插件只认原名时 `im-qqbot.groupAdmin` 读不到 → 群管开关、owner 白名单整体失效（用户反馈"开关还在但不生效"）。现在把**所有候选目录**（`DSH_CONFIG_DIR` / `DSH_HOME` / `%APPDATA%/dsh-desktop/harness` / `~/.dsh`）里的 `settings.yaml → settings.yaml.imported → settings.imported → settings.yml` 全收进来，按文件修改时间从新到旧深合并（新的优先、旧的只补缺键；改名不改 mtime，所以刚写的 settings.yaml 仍排在前面）。**并发版守卫**：`scripts/release-check.mjs` 把这几处兜底变成硬门槛，`dist` 被重新打包时若丢失会直接拒绝发版。
+- **私聊记忆不再被写成群记忆**：`scope-util.mjs` 的会话口径加了两道防串：① 宿主给未知 `scope` 值时一律按私聊（旧实现「不认识就当群」，私聊整段进群桶）；② 群字段是对象（群资料）时不再拼出 `group:[object Object]` 这种假 scope —— 只认字符串/数字 id。
+- **本地小模型代答补上下文**：训练样本平均带 3.9 轮上文，线上却只发当前这一条 —— 分布对不上，表现就是答非所问。现在按同一口径补最近几轮（真人消息带「名字：」前缀、她自己的话当 assistant、同角色相邻合并、不以 assistant 开头），`local-llm-config.json` 新增 `historyTurns`（默认 6，0=关）与 `historyMaxChars`（默认 300）。
+- **训练数据划分改「整段会话」**：旧实现从样本里随机抽 5% 当验证集，同一段对话的相邻样本会一条进 train、一条进 val，eval_loss 永远好看、验证集等于没有。新增 `--val-mode session|time`（默认整段会话留出，可留最新一段），并输出泄漏自检（会话交叉/上下文指纹重复，预期均为 0）与数据体检（角色不交替、末轮形态、注入残留、答案长度分位）。
+- **训练改为只对 assistant 算 loss**：旧实现把 system + user 一起算进 loss，模型被训练去生成用户提问和背系统提示（答非所问、念设定的重要来源）。现在用预分词 + `completion_mask`，只有 assistant 回复和结束符参与 loss；同时打开「每个 epoch 验证一次 + 按 eval_loss 取最优 + 连涨两轮早停」，默认 2 epoch / lr 2e-4（原 3 epoch / 1e-4）。
+- **记忆修复只写新库**：`python scripts/memory-audit.py --fix-subj` 把 `subj` 里的 32 位 openid 换回人名（查不到就留空）、私聊摘要里的「群里的」改成「这段对话里」，产物写到 `memory.repaired-<时间>.db`，**原库与导出的聊天记录一个字节都不动**，并同步更新 FTS 索引。
+
+### 兼容性
+- 增量：新配置项缺失时走内置默认值（`historyTurns=6`）；`--fix-subj` 是只读体检之上的可选动作，不执行就不产生任何写入。
+- 需要重启 DSH 或 `/tools-reload` 后，扩展侧改动（历史拼接）才生效。
+
 ## 0.1.20 — 2026-12-01
 
 ### 改了什么

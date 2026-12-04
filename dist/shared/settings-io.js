@@ -10,8 +10,8 @@
  * 升级后全部读到"文件不存在"。这里统一解析：环境变量 > AppData harness > ~/.dsh。
  */
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { dshHome, dshHomeCandidates } from './paths.js';
 
 /**
  * dsh home（能直接拼 `qqbot-settings/…` 的那一层）。
@@ -19,25 +19,21 @@ import { join } from 'node:path';
  * 只在 shell/工具调用时临时注入，插件进程里通常是空 —— 以前这里回落 ~/.dsh 就永远读不到设置。
  */
 export function settingsHome() {
-    const appData = String(process.env.APPDATA || '').trim();
-    if (appData) {
-        const h = join(appData, 'dsh-desktop', 'harness');
-        try { if (existsSync(join(h, 'qqbot-settings'))) return h; } catch { /* ignore */ }
+    // 候选顺序统一由 shared/paths.js 给（含 QQBOT_DSH_HOME / APPDATA / DSH_HOME / XDG / ~/.dsh），
+    // 这里只多做一步：优先挑"真的有 qqbot-settings 子目录"的那一层。
+    for (const h of dshHomeCandidates()) {
+        try {
+            if (existsSync(join(h, 'qqbot-settings')))
+                return h;
+        }
+        catch { /* ignore */ }
     }
-    const dshHome = String(process.env.DSH_HOME || '').trim();
-    if (dshHome) {
-        try { if (existsSync(join(dshHome, 'qqbot-settings'))) return dshHome; } catch { /* ignore */ }
-    }
-    try { return join(homedir(), '.dsh'); } catch { return process.cwd(); }
+    return dshHome();
 }
 
-/** 可能的 settings 根目录（按新→旧） */export function settingsRoots() {
-    const out = [];
-    const appData = String(process.env.APPDATA || '').trim();
-    if (appData) out.push(join(appData, 'dsh-desktop', 'harness', 'qqbot-settings'));
-    const dshHome = String(process.env.DSH_HOME || '').trim();
-    if (dshHome) out.push(join(dshHome, 'qqbot-settings'));
-    try { out.push(join(homedir(), '.dsh', 'qqbot-settings')); } catch { /* ignore */ }
+/** 可能的 settings 根目录（按新→旧） */
+export function settingsRoots() {
+    const out = dshHomeCandidates().map((h) => join(h, 'qqbot-settings'));
     return out.filter((p) => { try { return existsSync(p); } catch { return false; } });
 }
 

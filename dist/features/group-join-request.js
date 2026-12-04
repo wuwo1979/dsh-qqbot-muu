@@ -17,7 +17,7 @@
  *   故"提醒主人"落地 = ①在该群内发一条 bot 消息(群主/管理员即主人可见) + ②pending 待办落盘,
  *   UI ⑥区/P3 与群管理工具都能再读 pending; 全部动作走审计日志。
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { notifyGroupHub, safeAppendUserMessage, joinDataDir, wakeSessionAgent, isHubPeerOf } from './group-hub.js';
 import { dataRootOf } from '../gateway/data-root.js';
@@ -47,7 +47,9 @@ function loadPending(path) {
 function savePending(path, store) {
     try {
         mkdirSync(join(path, '..'), { recursive: true });
-        writeFileSync(path, JSON.stringify(store, null, 1), 'utf8');
+        const tmp = `${path}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify(store, null, 1), 'utf8');
+        renameSync(tmp, path);
     }
     catch (err) {
         // 落盘失败不阻断主流程, 调用方已留审计

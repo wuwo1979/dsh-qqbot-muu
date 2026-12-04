@@ -30,7 +30,9 @@ const __repoRoot = (() => {
   }
 })()
 // 实测：abogus 签名 + 真实 cookie 能不能拉到抖音作品列表和评论（只读）
-import * as douyin from pathToFileURL(join(__repoRoot(), "dshqqbot/.qqbot-extensions/lib/platforms/douyin.mjs")).href
+import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
+const douyin = await import(pathToFileURL(join(__repoRoot(), "dshqqbot/.qqbot-extensions/lib/platforms/douyin.mjs")).href)
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const AB = require(__repoRoot() + "/dshqqbot/.qqbot-extensions/vendor/abogus/node_modules/abogus")

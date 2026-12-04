@@ -121,8 +121,13 @@ export const rebuildEmbeddings = _impl.rebuildEmbeddings || (async () => ({ ok: 
 export const embeddingModelInfo = _impl.embeddingModelInfo || (() => ({ model: '', mode: '', rows: 0, ts: 0 }));
 export const currentEmbedderInfo = _impl.currentEmbedderInfo || (async () => ({ model: '', mode: 'unknown', dim: 0, error: 'jsonl 后端' }));
 
-export const setPersona = _impl.setPersona || (() => ({ ok: false, reason: 'persona 只在 sqlite 后端可用' }));
-export const getPersona = _impl.getPersona || emptyArr;
+// ── 置顶 / 溯源（2026-12-03 主人口径：旧事实不标过期，只让新版置顶）──────
+// sqlite 后端有真实现；JSONL 后端如实说"不支持"，调用方不用判后端。
+export const pinMemory = _impl.pinMemory || (() => ({ ok: false, reason: '置顶只在 sqlite 后端可用' }));
+export const pinChain = _impl.pinChain || (() => ({ ok: false, chain: [], reason: '溯源链只在 sqlite 后端可用' }));
+export const backfillPins = _impl.backfillPins || (() => ({ ok: false, reason: '只在 sqlite 后端可用' }));
+
+export const setPersona = _impl.setPersona || (() => ({ ok: false, reason: 'persona 只在 sqlite 后端可用' }));export const getPersona = _impl.getPersona || emptyArr;
 export const getPersonaValue = _impl.getPersonaValue || (() => null);
 export const listPersona = _impl.listPersona || emptyArr;
 export const forgetPersona = _impl.forgetPersona || falseRet;

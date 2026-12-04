@@ -17,6 +17,7 @@
 
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scopeOfTarget } from '../lib/scope-util.mjs';
 
 export const name = 'memory-agent';
 
@@ -76,16 +77,6 @@ function dataRootOf(ctx) {
   if (env) return env;
   if (ctx && typeof ctx.dataRoot === 'string' && ctx.dataRoot) return ctx.dataRoot;
   return dirname(dirname(HERE)); // .../{dataRoot}/.qqbot-extensions/outbound/
-}
-
-function scopeOfTarget(target) {
-  if (!target) return '';
-  // 真机 ctx.target = { scope, targetId }（不是 peerId）；两个都认，否则永远拿不到会话
-  const peer = String(target.peerId || target.targetId || '');
-  if (!peer) return '';
-  const kind = String(target.scope || '');
-  if (kind === 'c2c' || kind === 'user' || kind === 'private') return 'c2c:' + peer;
-  return 'group:' + peer;
 }
 
 export async function onOutbound(ctx, next) {

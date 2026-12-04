@@ -17,6 +17,7 @@
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
+import { scopeOfTarget } from '../lib/scope-util.mjs';
 
 export const name = 'turn-memory';
 
@@ -44,17 +45,7 @@ function plainReply(text) {
 /** 承诺/约定类：以后能被"你答应过我什么"召回 */
 const PROMISE_RE = /(答应|保证|说好|下次|回头|以后|会给你|带你去|讲给你|教你|带你|给你)/;
 
-/** 目标 → 记忆作用域（与 inbound/memory-recall.mjs 的 scopeOf 保持同一套命名） */
-function scopeOfTarget(target) {
-  if (!target) return '';
-  // ⚠️ 真机 outbound ctx 给的是 { scope, targetId }（outbound-buffer 发送用的也是 targetId），
-  //    peerId 只存在于旧文档/测试桩里 —— 两个都认，否则永远拼不出 scope、整条链静默跳过。
-  const peer = String(target.peerId || target.targetId || '');
-  if (!peer) return '';
-  const kind = String(target.scope || '');
-  if (kind === 'c2c' || kind === 'user' || kind === 'private') return 'c2c:' + peer;
-  return 'group:' + peer;
-}
+/** 目标 → 记忆作用域（统一口径见 lib/scope-util.mjs） */
 
 function worthKeeping(text) {
   const t = String(text || '').trim();

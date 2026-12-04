@@ -858,8 +858,62 @@ def _attach_dialogs(page) -> None:
         pass
 
 
+def _run_lock_path() -> Path:
+    return BASE / "data" / "whitelist-run.lock"
+
+
+def _acquire_run_lock() -> bool:
+    """单实例锁。
+
+    2026-12-03 实测事故：人工扫码窗口开着的时候，又跑了一次 --headless，
+    _open_context → kill_stale_edge 把**正在扫码的那个浏览器**当成残留杀掉，
+    于是扫码白扫、cookie 被覆盖、页面又回到登录卡。
+    所以这里保证同一时间只有一个进程能碰 edge-profile。
+    """
+    p = _run_lock_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists():
+            try:
+                info = json.loads(p.read_text("utf-8"))
+            except Exception:
+                info = {}
+            pid = int(info.get("pid") or 0)
+            if pid and pid != os.getpid():
+                alive = False
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except OSError:
+                    alive = False
+                if alive:
+                    log("lock", f"另一个白名单任务正在运行（PID {pid}），本次退出，不要同时开两个", "ERROR")
+                    return False
+        p.write_text(json.dumps({"pid": os.getpid(), "at": time.time()}), "utf-8")
+        return True
+    except Exception:
+        return True
+
+
+def _release_run_lock() -> None:
+    try:
+        p = _run_lock_path()
+        if p.exists():
+            info = json.loads(p.read_text("utf-8"))
+            if int(info.get("pid") or 0) == os.getpid():
+                p.unlink()
+    except Exception:
+        pass
+
+
+def _state_path() -> Path:
+    return BASE / "data" / "edge-profile-state.json"
+
+
 def _open_context(p, headless: bool, slow_mo: int = 0):
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    if not _acquire_run_lock():
+        raise RuntimeError("已有一个白名单任务在跑（正在扫码就别再开第二个），本次不启动浏览器")
     kill_stale_edge()
     ctx = p.chromium.launch_persistent_context(
         str(PROFILE_DIR),
@@ -872,6 +926,17 @@ def _open_context(p, headless: bool, slow_mo: int = 0):
         accept_downloads=False,
         args=["--disable-blink-features=AutomationControlled", "--no-first-run"],
     )
+    # profile 偶尔被别的进程覆盖（实测扫完码又被写成未登录），用独立快照兜底
+    try:
+        st = _state_path()
+        if st.exists():
+            snap = json.loads(st.read_text("utf-8"))
+            cookies = snap.get("cookies") or []
+            if cookies:
+                ctx.add_cookies(cookies)
+                log("login", f"已注入登录快照 cookie {len(cookies)} 条（{st.name}）")
+    except Exception as e:
+        log("login", f"注入登录快照失败（忽略）: {e}", "WARN")
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     page.set_default_timeout(12000)
     _attach_dialogs(page)
@@ -1278,6 +1343,11 @@ def do_login(wait_sec: int) -> int:
                 if state == LOGIN_LOGGED:
                     page.wait_for_timeout(2500)
                     take_shot(page, "login-ok")
+                    try:
+                        ctx.storage_state(path=str(_state_path()))
+                        log("login", f"登录快照已保存: {_state_path()}")
+                    except Exception as e:
+                        log("login", f"保存登录快照失败（不影响本次登录）: {e}", "WARN")
                     log("login", f"LOGIN_OK 已登录（{detail.get('summary')}），cookie 已保存到专用 profile")
                     return EXIT_OK
                 now = time.time()
@@ -1306,6 +1376,7 @@ def do_login(wait_sec: int) -> int:
                 ctx.close()
             except Exception:
                 pass
+            _release_run_lock()
 
 
 # ---------------------------------------------------------------- 入口

@@ -16,7 +16,7 @@
  *
  * 数据位置: {dataRoot}/.qqbot/thinking-log.jsonl(一行一条 JSON)
  */
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 /** 留档上限(行): 超出后滚动保留最新 —— 观察期足够人工取样, 又不让文件无界增长 */
 const MAX_LINES = 400;
@@ -31,7 +31,9 @@ function compact(path) {
         const lines = readFileSync(path, 'utf8').split('\n').filter((l) => l.trim() !== '');
         if (lines.length <= MAX_LINES)
             return;
-        writeFileSync(path, `${lines.slice(-MAX_LINES).join('\n')}\n`, 'utf8');
+        const tmp = `${path}.${process.pid}.tmp`;
+        writeFileSync(tmp, `${lines.slice(-MAX_LINES).join('\n')}\n`, 'utf8');
+        renameSync(tmp, path);
     }
     catch { /* 整理失败不影响主流程 */ }
 }

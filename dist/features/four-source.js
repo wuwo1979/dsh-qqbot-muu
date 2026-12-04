@@ -17,7 +17,7 @@
  *   · 只存**标量**（标签 / 分数 / 长度），**不存思考原文**（原文在 `thinking-log.jsonl`，便于单独删）；
  *   · 模型不可用（没下小模型）时也要能跑：此时只记长度，情绪/倾向留空。
  */
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { classifyEmo, classifyTendency } from './local-signals.js';
 import { applyAttitudeEvent } from './attitude.js';
@@ -212,7 +212,9 @@ function compact(path) {
         const lines = readFileSync(path, 'utf8').split('\n').filter((l) => l.trim() !== '');
         if (lines.length <= MAX_LINES)
             return;
-        writeFileSync(path, `${lines.slice(-MAX_LINES).join('\n')}\n`, 'utf8');
+        const tmp = `${path}.${process.pid}.tmp`;
+        writeFileSync(tmp, `${lines.slice(-MAX_LINES).join('\n')}\n`, 'utf8');
+        renameSync(tmp, path);
     }
     catch { /* 整理失败不影响主流程 */ }
 }

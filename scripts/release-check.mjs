@@ -40,6 +40,24 @@ const REQUIRED = [
 for (const f of REQUIRED) if (!existsSync(join(REPO, f))) fail(`缺少必需文件：${f}`)
 if (!fails.length) ok(`必需文件齐全（${REQUIRED.length} 项）`)
 
+// ── 0.1 兼容性回归守卫（2026-12-04）────────────────────────────────────────
+// dsh-next 内核每次启动会把 settings.yaml 改名成 .imported，插件只认原名时
+// groupAdmin / owner 权限会整体失效。上次是手工给用户机器打补丁，插件一更新
+// 就被冲掉 —— 这里把它变成发布硬门槛：兜底不在就不许发版。
+{
+  const f = join(REPO, 'dist/model/settings-reader.js')
+  try {
+    const src = readFileSync(f, 'utf8')
+    const need = ['settings.yaml.imported', 'settings.imported', 'DSH_HOME']
+    const miss = need.filter((n) => !src.includes(n))
+    if (miss.length) fail(`settings-reader.js 缺少 dsh-next 兼容兜底：${miss.join(' / ')}（少了会导致群管/owner 失效）`)
+    else ok('settings.yaml 兼容兜底在位（.imported 链 + DSH_HOME）')
+  }
+  catch (e) {
+    fail(`读不到 dist/model/settings-reader.js：${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
 const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'))
 const version = String(pkg.version || '0.0.0')
 if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) fail(`package.json version 不是合法 semver：${version}`)

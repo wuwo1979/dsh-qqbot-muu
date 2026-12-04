@@ -30,7 +30,7 @@ const __repoRoot = (() => {
   }
 })()
 import { join, resolve, relative, isAbsolute, basename, extname } from 'node:path';
-import { readFileSync as qqReadFileSync, writeFileSync as qqWriteFileSync, appendFileSync as qqAppendFileSync, mkdirSync as qqMkdirSync, realpathSync as qqRealpathSync, existsSync as qqExistsSync, statSync as qqStatSync, unlinkSync as qqUnlinkSync } from 'node:fs';
+import { readFileSync as qqReadFileSync, writeFileSync as qqWriteFileSync, appendFileSync as qqAppendFileSync, mkdirSync as qqMkdirSync, realpathSync as qqRealpathSync, existsSync as qqExistsSync, statSync as qqStatSync, unlinkSync as qqUnlinkSync, renameSync as qqRenameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawn as qqSpawn } from 'node:child_process';
 
@@ -44,39 +44,16 @@ const QQBOT_ROOT = (() => {
     return cands.find((p) => { try { return qqExistsSync(join(p, 'wechat-bridge', 'util.mjs')) } catch { return false } }) || up;
 })();
 /** scripts/ + data/net 所在的「真实仓库根」。
- *  安装副本里 QQBOT_ROOT 会落在包目录上（副本没有 wechat-bridge），而
- *  scripts/qq-whitelist.py、data/net/whitelist-applied.txt 只在真仓库里 ——
- *  这里优先认同步脚本写的 config/repo-root.json 指针（见 sync-plugin-copies.mjs）。 */
-const QQBOT_SCRIPTS_ROOT = (() => {
-    const cands = [];
-    const env = String(process.env.QQBOT_REPO_ROOT || process.env.QQBOT_ROOT || '').trim();
-    if (env)
-        cands.push(env);
-    try {
-        const pkgRoot = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
-        cands.push(pkgRoot);
-        try {
-            const j = JSON.parse(qqReadFileSync(join(pkgRoot, 'config', 'repo-root.json'), 'utf8'));
-            if (j && j.root)
-                cands.push(String(j.root));
-        }
-        catch { /* 没有指针 */ }
-    }
-    catch { /* ignore */ }
-    cands.push(QQBOT_ROOT);
-    for (const c of cands) {
-        try {
-            if (c && qqExistsSync(join(c, 'scripts', 'qq-whitelist.py')))
-                return c;
-        }
-        catch { /* ignore */ }
-    }
-    return QQBOT_ROOT;
-})();
+ *  2026-12-04：这一段推导已上移到 shared/paths.js（SCRIPTS_ROOT），
+ *  与 config.js / features/local-models.js 共用同一套语义，避免三处各算一遍。 */
+const QQBOT_SCRIPTS_ROOT = SCRIPTS_ROOT;
+import { SCRIPTS_ROOT } from '../shared/paths.js';
 
 /** 允许出站的本地媒体根目录（P0-4）：[MEDIA]/send_media 只能引用这些目录内的文件
- *  2026-11-28 加 'out'：统一产出目录（图/视频/音频/文本）在 out/ 下，不再走 media/。 */
-const MEDIA_ALLOW_DIRS = ['out', 'assets', 'media', 'tmp/render', 'voices'];
+ *  2026-11-28 加 'out'：统一产出目录（图/视频/音频/文本）在 out/ 下，不再走 media/。
+ *  2026-12-02 加 'tmp'：搜索/下载下来的图常临时落在 tmp/ 与 tmp_xxx/（主人实测
+ *  "查到了图却发不出"——白名单把 tmp_liang 拒了，正文里 [MEDIA] 被静默丢弃）。 */
+const MEDIA_ALLOW_DIRS = ['out', 'assets', 'media', 'tmp', 'voices'];
 
 /**
  * 本地媒体路径闸门（唯一咽喉，[MEDIA]标记 / send_media 工具 / ext 能力 / botplay 都汇于 sender.sendMedia）。
@@ -94,6 +71,19 @@ function assertMediaPath(localPath, config) {
     let dataRoot = '';
     try { dataRoot = resolve(dataRootOf(config)); } catch { /* 配置不全时忽略 */ }
     const roots = [
+        // 工作区根整体放行：模型把图放在 tmp_xxx/、downloads/ 这类临时目录是常态，
+        // 逐个加白名单永远跟不上（2026-12-02 主人实测：tmp_liang 被拒 → 图静默丢失）。
+        // 敏感目录/凭证在下面显式拒绝，不放行。
+        //
+        // ⚠️ 2026-12-02 修「查到了图却发不出」的根因：
+        //   插件被 pnpm 复制进 profiles/desktop/node_modules/dsh-qqbot-muu 后，上面 QQBOT_ROOT
+        //   的启发式会落在这个**安装副本**上（副本里既没有 wechat-bridge/ 也没有 out|media|tmp），
+        //   于是老白名单的每个根都指向不存在的目录 ⇒ 任何本地图都被判「不在允许目录内」。
+        //   QQBOT_SCRIPTS_ROOT 认 config/repo-root.json 指针（sync-plugin-copies 写的 F:/qqbot），
+        //   是安装副本里唯一可靠的仓库根，媒体根必须两套都算上。
+        resolve(QQBOT_ROOT),
+        resolve(QQBOT_SCRIPTS_ROOT),
+        ...MEDIA_ALLOW_DIRS.map((d) => resolve(QQBOT_SCRIPTS_ROOT, d)),
         ...MEDIA_ALLOW_DIRS.map((d) => resolve(QQBOT_ROOT, d)),
         stickerRoot,
         // 登录二维码与扩展自身产出的媒体（面板/桌宠/视频流水线的正常出口）
@@ -125,7 +115,16 @@ function qqbotHostLock(dataRoot, logger) {
         try { process.kill(prev.pid, 0); alive = true } catch { alive = false }
         if (alive) return { ok: false, holder: prev }
     }
-    const write = () => { try { qqWriteFileSync(file, JSON.stringify({ pid: mine, at: Date.now(), startedAt: new Date().toISOString() }), 'utf8') } catch { } }
+    // 原子写锁：心跳每 30 秒一次，另一个实例恰好在这时读到半截 JSON 会 parse 失败
+    // → 被当成"没有锁" → 两个 bot 同时上线抢同一账号（重复回复/互相顶号）。
+    const write = () => {
+        try {
+            const tmp = `${file}.${mine}.tmp`
+            qqWriteFileSync(tmp, JSON.stringify({ pid: mine, at: Date.now(), startedAt: new Date().toISOString() }), 'utf8')
+            qqRenameSync(tmp, file)
+        }
+        catch { }
+    }
     write()
     const timer = setInterval(write, 30000)
     if (timer.unref) timer.unref()
@@ -138,7 +137,12 @@ function writeBotStatus(dataRoot, online, why, detail) {
     try {
         const dir = join(dataRoot, '.qqbot')
         try { qqMkdirSync(dir, { recursive: true }) } catch { }
-        qqWriteFileSync(join(dir, 'bot-status.json'), JSON.stringify({ online: !!online, why: String(why || ''), detail: String(detail || ''), at: new Date().toISOString(), pid: process.pid }), 'utf8')
+        const target = join(dir, 'bot-status.json')
+        // 原子写：面板/桌宠随时在读这个文件，直接覆盖会有概率读到半个 JSON，
+        // 于是"在线"被解析失败当成"离线"（别的用户看到状态乱跳就是这个）。
+        const tmp = `${target}.${process.pid}.tmp`
+        qqWriteFileSync(tmp, JSON.stringify({ online: !!online, why: String(why || ''), detail: String(detail || ''), at: new Date().toISOString(), pid: process.pid }), 'utf8')
+        qqRenameSync(tmp, target)
     } catch { }
 }
 // ── [qqbot-mod] conn-recover 2026-12-01 ─────────────────────────────────────
@@ -172,11 +176,35 @@ function connectionErrorKind(msg) {
         return 'network';
     return 'other';
 }
-/** 跑 scripts/qq-whitelist.py（取 IP / 改白名单都用它，避免两套逻辑漂移） */
-function runWhitelistScript(args, timeoutMs) {
+/** 跑 scripts/ 下的 python 脚本（统一解释器探测，避免每处各写一套 spawn） */
+function runPyScript(scriptName, args, timeoutMs) {
     return new Promise((resolvePromise) => {
-        const script = join(QQBOT_SCRIPTS_ROOT, 'scripts', 'qq-whitelist.py');
-        const py = [String(process.env.QQBOT_PYTHON || '').trim(), 'E:/Anaconda/envs/ai25/python.exe', 'python'].filter(Boolean);
+        // 脚本可能只存在于「真仓库」或「包目录」的其中一处：逐根找，找不到就明确报错。
+        // 2026-12-04：旧代码直接 join(QQBOT_SCRIPTS_ROOT, ...) 去 spawn，路径不存在时
+        // 只会得到 rc=2 + 一段 python traceback，启动自检日志里完全看不出是「脚本缺了」。
+        const roots = [];
+        for (const r of [QQBOT_SCRIPTS_ROOT, QQBOT_ROOT, String(process.env.QQBOT_REPO_ROOT || '').trim()]) {
+            if (r && !roots.includes(r))
+                roots.push(r);
+        }
+        let script = '';
+        for (const r of roots) {
+            try {
+                const p = join(r, 'scripts', scriptName);
+                if (qqExistsSync(p)) {
+                    script = p;
+                    break;
+                }
+            }
+            catch { /* ignore */ }
+        }
+        if (!script) {
+            resolvePromise({ code: -2, out: `找不到 scripts/${scriptName}（已查：${roots.join(' | ') || '无候选根'}）` });
+            return;
+        }
+        // 解释器：环境变量 → python3 → python。
+        // 不再写死作者机器的 E:/Anaconda/envs/ai25/python.exe（别的用户机器上必不存在）。
+        const py = [String(process.env.QQBOT_PYTHON || '').trim(), 'python3', 'python'].filter(Boolean);
         const tryOne = (idx) => {
             if (idx >= py.length) {
                 resolvePromise({ code: -1, out: 'no python interpreter' });
@@ -185,7 +213,12 @@ function runWhitelistScript(args, timeoutMs) {
             let out = '';
             let child;
             try {
-                child = qqSpawn(py[idx], [script, ...args], { windowsHide: true });
+                // PYTHONIOENCODING：脚本里的中文输出在 GBK 控制台会被写坏，
+                // 启动日志里就变成乱码（用户反馈排查困难）。
+                child = qqSpawn(py[idx], [script, ...args], {
+                    windowsHide: true,
+                    env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+                });
             }
             catch (err) {
                 if (idx + 1 < py.length)
@@ -214,6 +247,9 @@ function runWhitelistScript(args, timeoutMs) {
         tryOne(0);
     });
 }
+
+// 2026-12-04：runWhitelistScript() 已删除 —— 全项目没有任何调用点，
+// 而它指向的 qq-whitelist.py 早就因为后台改版永远 rc=20，留着只会让后来的人接错线。
 import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import { FULL_INTENTS } from '@tencent-connect/qqbot-nodejs/protocol';
 import { SessionManager } from '../session/index.js';
@@ -466,7 +502,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         const ga = reader.readGroupAdmin(config.settingsNs?.trim() || 'im-qqbot');
         if (ga) {
             config.groupAdmin = { ...(config.groupAdmin ?? {}), ...ga };
-            logger.info(`[im-qqbot] 启动合并 settings.yaml groupAdmin: ${JSON.stringify(config.groupAdmin)}`);
+            logger.info(`[im-qqbot] 启动合并 groupAdmin（settings.yaml / .imported 兜底）: ${JSON.stringify(config.groupAdmin)}`);
         }
     }
     catch (err) {
@@ -1274,16 +1310,22 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         healBusy = true;
         try {
             if (kind === 'whitelist') {
-                qqStartupLog(connDataRoot, '检测到 IP 白名单问题 -> 运行 scripts/qq-whitelist.py --headless');
-                const r = await runWhitelistScript(['--headless'], 300000);
-                qqStartupLog(connDataRoot, `白名单脚本 rc=${r.code} ${String(r.out || '').replace(/\s+/g, ' ').slice(-300)}`);
+                // 2026-12-03：旧 qq-whitelist.py 走的是已下线的 /qqbot/dashboard/（302 回首页，
+                // 永远 rc=20）。换成 qq-ip-sync.py：先探 gateway，通了就什么都不做；
+                // 不通才开控制台（新地址 manage/<appId>?sec=dev-settings）加 IP，再复核。
+                qqStartupLog(connDataRoot, '检测到 IP 白名单问题 -> 运行 scripts/qq-ip-sync.py --sync');
+                const r = await runPyScript('qq-ip-sync.py', ['--sync'], 420000);
+                qqStartupLog(connDataRoot, `白名单自愈 rc=${r.code} ${String(r.out || '').replace(/\s+/g, ' ').slice(-400)}`);
                 if (r.code === 0) {
                     retryStep = 0;
                     await forceReconnect('whitelist-fixed');
                 }
-                else {
-                    // rc=10 表示需要人工扫码登录（一次即可），失败就别每 5 分钟刷一次浏览器
+                else if (r.code === 3) {
+                    // 控制台要登录（一次即可）；别每 5 分钟刷一次浏览器
                     scheduleRetry(900000, 'whitelist-need-manual');
+                }
+                else {
+                    scheduleRetry(300000, 'whitelist-sync-failed');
                 }
             }
         }
@@ -1295,7 +1337,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     const checkIpDrift = async () => {
         if (botStopped || healBusy)
             return;
-        const r = await runWhitelistScript(['--print-ip'], 25000);
+        const r = await runPyScript('qq-ip-sync.py', ['--print-ip'], 30000);
         const ip = String(r.out || '').split(/\r?\n/).map((x) => x.trim()).filter((x) => /^\d+\.\d+\.\d+\.\d+$/.test(x)).pop() || '';
         if (!ip) {
             qqStartupLog(connDataRoot, `出口 IP 探测失败 rc=${r.code} ${String(r.out || '').slice(0, 120)}`);
@@ -1311,6 +1353,16 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             await selfHeal('whitelist');
         }
     };
+    // 启动即自检（2026-12-03）：宽带重播后出口 IP 会变，先静默跑一次白名单自愈，
+    // 免得第一条消息就撞「源IP不在白名单」再退避重试。通了就是两次 HTTP，几乎无感。
+    void (async () => {
+        try {
+            const r = await runPyScript('qq-ip-sync.py', ['--sync'], 420000);
+            if (r.code !== 0)
+                qqStartupLog(connDataRoot, `启动自检：白名单自愈 rc=${r.code} ${String(r.out || '').replace(/\s+/g, ' ').slice(-300)}`);
+        }
+        catch { /* 自检失败不影响正常启动流程 */ }
+    })();
     const _qqHostLock = qqbotHostLock(dataRootOf(config), logger);
     if (_qqHostLock && _qqHostLock.ok === false) {
         logger.error(`[im-qqbot] 双实例保护：另一个 DSH 实例(pid=${(_qqHostLock.holder && _qqHostLock.holder.pid) ?? "?"}) 正在运行同一个机器人 -> 本实例暂不连接 QQ，等它让出锁后自动接管。`);

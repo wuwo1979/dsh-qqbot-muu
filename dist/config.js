@@ -15,25 +15,17 @@ import { fileURLToPath } from 'node:url';
 // 换台机器装插件时它们全指向不存在的路径，出图/本地模型直接静默失败。
 // 现在按「包根 → config/repo-root.json 指的仓库根」推导，Python 解释器按存在性挑：
 // 本机行为一字不变（仍然解析到 F:\qqbot\… 与 conda 的 python），换机器也能用。
-const PKG_ROOT = (() => {
-    try {
-        return resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
-    }
-    catch {
-        return process.cwd();
-    }
-})();
-const REPO_ROOT = (() => {
-    try {
-        const j = JSON.parse(readFileSync(join(PKG_ROOT, 'config', 'repo-root.json'), 'utf8'));
-        if (j && j.root && existsSync(String(j.root)))
-            return String(j.root);
-    }
-    catch { /* 没有指针就是源码直跑 */ }
-    return PKG_ROOT;
-})();
+// 2026-12-04：包根/仓库根不再在这里推导 —— 统一从 shared/paths.js 取，
+// 避免 config / local-models / bootstrap 三处各算一套（改一处漏两处）。
+import { PKG_ROOT, REPO_ROOT, pythonCandidates } from './shared/paths.js';
 const repoPath = (...segs) => join(REPO_ROOT, ...segs);
 const pythonDefault = (cands) => cands.find((p) => p === 'python' || (() => { try { return existsSync(p) } catch { return false } })()) || 'python';
+/**
+ * ai-toolkit / 出图用的 python 默认值（唯一来源）。
+ * 候选表里保留本机 conda 路径只是"存在才用"，别的用户机器上会自动落到 python3 / python；
+ * 想指定解释器就设 QQBOT_PYTHON。
+ */
+export const DEFAULT_TOOLKIT_PYTHON = pythonDefault(pythonCandidates());
 /**
  * 群聊默认常驻守则(表情包礼仪, P2 品味层)。
  * 由 qqbot 通道注入 agentBody(scope=group 时), 所有走 QQ 的 preset 通用, 不修改任何 persona。
@@ -106,7 +98,7 @@ const localModelsSchema = Schema.object({
     llmTimeoutMs: Schema.number().default(120000).description('LLM 超时(ms, 默认 120s; 35B 冷启可能 60s+)'),
     imageBackend: Schema.union(['toolkit', 'auto', 'sdserver', 'sdwebui', 'comfyui']).default('auto')
         .description('出图后端: toolkit=scripts/ai-toolkit.py 的 FLUX Q8 画质档 / auto=toolkit→sdserver→旧端口'),
-    toolkitPython: Schema.string().default(pythonDefault(['E:/Anaconda/envs/ai25/python.exe', 'python'])).description('ai-toolkit 的 python(要能跑 torch/comfyui 客户端; 默认按本机存在性挑)'),
+    toolkitPython: Schema.string().default(DEFAULT_TOOLKIT_PYTHON).description('ai-toolkit 的 python(要能跑 torch/comfyui 客户端; 默认按本机存在性挑)'),
     toolkitScript: Schema.string().default(repoPath('scripts', 'ai-toolkit.py')).description('ai-toolkit 脚本路径(CLI: image/video/text/serve, 只打一行 JSON)'),
     toolkitUrl: Schema.string().default('http://127.0.0.1:8195').description('ai-toolkit HTTP 服务地址(serve --port 8195; GET /models 给统一模型注册表)'),
     toolkitImageModel: Schema.string().default('krea').description('默认出图画质档: schnell 最快 / krea·dev8 最高(实测 krea 写实最好); 也可以是注册表里的出图模型 id'),

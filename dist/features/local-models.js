@@ -14,32 +14,19 @@
  *  - 所有网络调用都有超时（默认 60s；图像/视频 300s），超时单独返回 code='timeout'。
  *  - 开关关着 → 直接返回 code='disabled' / 'disabled_capability'，并附「在哪开」。
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import { DEFAULT_TOOLKIT_PYTHON } from '../config.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** 包根 = dist/features → 上两级（本机 F:\qqbot） */
-const PKG_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
-/** 真仓库根：安装副本里 PKG_ROOT 是包目录，scripts/.venv-draw/.models 只在真仓库，
- *  所以优先认同步脚本写的 config/repo-root.json（2026-12-02 可迁移性修复）。 */
-const REPO_ROOT = (() => {
-    try {
-        const j = JSON.parse(readFileSync(join(PKG_ROOT, 'config', 'repo-root.json'), 'utf8'));
-        if (j && j.root && existsSync(String(j.root)))
-            return String(j.root);
-    }
-    catch { /* 源码直跑没有指针 */ }
-    return PKG_ROOT;
-})();
+// 包根/真仓库根/产出根统一由 shared/paths.js 提供（2026-12-04 路径中心化）
+import { PKG_ROOT, REPO_ROOT, OUT_ROOT } from '../shared/paths.js';
 const pyPick = (cands) => cands.find((p) => p === 'python' || existsSync(p)) || 'python';
 /**
  * 统一产出根（2026-11-28 主人要求）：**任何形式产出的图/视频/音频/文本只落 out/ 一处**，
- * 不再 media/outbox、data/out、media/sing 各占一块。
- *   F:\qqbot\out\{image,video,audio,text}\<yyyy-MM>\
- * 月份子目录是为了单月文件不过千；找文件时按「大类 → 月份」两级就够。
+ * 不再 media/outbox、data/out、media/sing 各占一块。定义已上移到 shared/paths.js。
  */
-const OUT_ROOT = join(PKG_ROOT, 'out');
 function ymNow() {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
@@ -99,7 +86,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     imagePorts: '8188,8189,7860',
     comfyCheckpoint: 'v1-5-pruned-emaonly.safetensors',
     imageBackend: 'auto',
-    toolkitPython: pyPick(['E:/Anaconda/envs/ai25/python.exe', 'python']),
+    toolkitPython: DEFAULT_TOOLKIT_PYTHON,
     toolkitScript: join(REPO_ROOT, 'scripts', 'ai-toolkit.py'),
     toolkitUrl: 'http://127.0.0.1:8195',
     toolkitImageModel: 'krea',
@@ -1411,6 +1398,46 @@ export function buildLocalModelTools(defineTool, opts = {}) {
         },
     );
 
+    const enhanceTool = simple(
+        'local_enhance',
+        '对已经生成/已有的图片、视频、音频做「修复增强」：图片=去噪+局部对比+锐化（可选 2x 放大）；' +
+        '视频=时域去噪+锐化+响度归一；音频=高通+响度归一。参数写死在 scripts/media-enhance.py（可复现），' +
+        '产物落 out/<kind>/<yyyy-MM>/enhanced/，同目录有 -report.json 记录前后指标。' + DISABLED_NOTE +
+        '\n开关: localModels.enabled + localModels.image',
+        {
+            input: { type: 'string', required: true, description: '本机文件绝对路径（png/jpg/mp4/wav…）' },
+            kind: { type: 'string', enum: ['image', 'video', 'audio'], description: '输入类型（留空按扩展名猜）' },
+            preset: { type: 'string', enum: ['light', 'photo', 'anime'], description: '图片预设：light=不改尺寸只压噪点（默认）；photo/anime=2x 放大' },
+            scale: { type: 'number', description: '放大倍数（0=用预设默认，1=不放大）' },
+            timeoutMs: { type: 'number', description: '超时毫秒（默认 600000）' },
+        },
+        async (a) => {
+            const py = absPath(CFG.toolkitPython);
+            const script = absPath(CFG.toolkitScript);
+            if (!py || !existsSync(py)) return err('toolkit_missing', `ai-toolkit 的 Python 不存在：${py || '(toolkitPython 没配)'}`);
+            if (!script || !existsSync(script)) return err('toolkit_missing', `ai-toolkit 脚本不存在：${script || '(toolkitScript 没配)'}`);
+            const input = String(a.input || '').trim();
+            if (!input || !existsSync(input)) return err('bad_input', `输入不存在：${input}`);
+            const kind = a.kind || (/\.(mp4|mov|mkv|webm|avi)$/i.test(input) ? 'video'
+                : /\.(wav|mp3|flac|ogg|opus)$/i.test(input) ? 'audio' : 'image');
+            const args = [script, 'enhance', '--kind', kind, '-i', input, '--json'];
+            if (kind === 'image' && a.preset) args.push('--preset', String(a.preset));
+            if (a.scale) args.push('--scale', String(Math.round(Number(a.scale))));
+            const r = await runJsonCli(py, args, Math.max(30000, Number(a.timeoutMs) || 600000));
+            if (!r.ok) return r;
+            const j = r.json;
+            if (j.ok !== true) return err('enhance_failed', String(j.error || 'media-enhance 返回 ok=false'));
+            const g = j.gain || {};
+            const line = kind === 'image'
+                ? `锐度 x${g.sharpness_x ?? '?'} · 噪点 x${g.noise_x ?? '?'}（>1 表示更干净）`
+                : `响度 ${j.loudness_before ?? '?'} → ${j.loudness_after ?? '?'} LUFS`;
+            return {
+                ok: true,
+                msg: `已修复（${kind}/${j.preset || '默认'}）${line}\n产物: ${j.output}\n对比/报告: ${j.compare || j.report || '-'}`,
+            };
+        },
+    );
+
     const statusTool = simple(
         'local_status',
         '本地模型总检：返回总开关+五个分开关、localai/ollama/Strata/网关 8090/sd_server 健康、图像端口占用、空闲显存、以及显存守卫提示。' +
@@ -1456,12 +1483,12 @@ export function buildLocalModelTools(defineTool, opts = {}) {
                 ms.length > 60 ? `…（只列前 60 个，要全部就 kind 过滤）` : '',
                 r.stale ? `⚠️ ${r.note || '数据是旧缓存'}` : '',
                 '放新模型：.models/image|video|audio/{unet,checkpoints,clip,text_encoders,vae,loras} / llm/{ollama,gguf,strata}',
-                '产物一律落 F:\\qqbot\\out\\{image,video,audio,text}\\<yyyy-MM>\\',
+                `产物一律落 ${OUT_ROOT}\\{image,video,audio,text}\\<yyyy-MM>\\`,
             ].filter(Boolean);
             return { ok: true, msg: lines.join('\n'), counts: r.counts, total_gb: r.total_gb, source: r.source, models: ms.slice(0, 60) };
         },
     );
 
-    return [asrTool, ocrTool, ttsTool, llmTool, imageTool, statusTool, modelsTool].map((tool) => ({ tool }));
+    return [asrTool, ocrTool, ttsTool, llmTool, imageTool, enhanceTool, statusTool, modelsTool].map((tool) => ({ tool }));
 }
 

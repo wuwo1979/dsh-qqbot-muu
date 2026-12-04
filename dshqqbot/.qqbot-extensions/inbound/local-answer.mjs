@@ -17,7 +17,7 @@
  *   · 本地模型出话会做一次清洗：去 @、去 markdown、去 [MEDIA:]，超 60 字截断。
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { classify, isTask } from '../lib/router-core.mjs';
 import { loadConfig, health, chat, dataRootOf, appendLog, warmup } from '../lib/local-llm.mjs';
@@ -135,17 +135,27 @@ function markUsed() {
   _rl.hits.push(now);
 }
 
-/** 去掉 @、命令、注入块，拿到"纯人话" */
+/**
+ * 去掉 @、命令、注入块，拿到"纯人话"
+ *
+ * ⚠️ 2026-12-02 修（主人实测"本地回复还是不走"）：
+ *   原来只剥 记忆/设定/印象/关系/状态 五个块，可入站钩子后面又加了
+ *   [信条]/[成长]/[旧识]/[看见]/[听懂]/[手边] —— 它们全留在"人话"里，
+ *   于是一条两个字的「在吗」被撑到几百字，worthLocal 判 too-long → 100% 放行云端。
+ *   日志实证：local-answer-log.jsonl 里绝大多数都是 why:"too-long"，前缀全是 [信条]/[成长]。
+ *   现在改成**成对中文标签一律剥掉**（[标签]…[/标签]），新钩子加块不用再改这里。
+ */
 function plainText(s) {
   return String(s || '')
     .replace(/<@[^>]*>/g, '')
-    .replace(/\n?\[记忆\][\s\S]*?\[\/记忆\]\n?/g, ' ')
-    .replace(/\n?\[设定\][\s\S]*?\[\/设定\]\n?/g, ' ')
-    .replace(/\n?\[印象\][\s\S]*?\[\/印象\]\n?/g, ' ')
-    .replace(/\n?\[关系\][\s\S]*?\[\/关系\]\n?/g, ' ')
-    .replace(/\n?\[状态\][\s\S]*?\[\/状态\]\n?/g, ' ')
-    .replace(/\n?\[别重复\][^\n]*/g, ' ')
-    .replace(/\s+/g, ' ')
+    // 成对注入块: [标签]…[/标签]（标签 1~8 个汉字/字母）
+    .replace(/\[([\u4e00-\u9fa5A-Za-z]{1,8})\][\s\S]*?\[\/\1\]/g, ' ')
+    // 单行标记: [消息号: 0913a] / [别重复]刚说过：…
+    .replace(/\[消息号[:：][^\]]*\]/g, ' ')
+    .replace(/\[别重复\][^\n]*/g, ' ')
+    // 残留的孤立方括号标记（[图片] [表情: 微笑] 这类单标签）
+    .replace(/\[[^\[\]\n]{0,12}\]/g, ' ')
+    .replace(/[\s\u3000]+/g, ' ')
     .trim();
 }
 
@@ -160,12 +170,12 @@ function plainText(s) {
 export function recallBlocksOf(s) {
   const raw = String(s || '');
   const out = [];
-  for (const tag of ['记忆', '设定', '印象', '关系', '状态']) {
+  for (const tag of ['记忆', '设定', '印象', '关系', '状态', '看见', '旧识']) {
     const m = raw.match(new RegExp('\\[' + tag + '\\]([\\s\\S]*?)\\[\\/' + tag + '\\]'));
     if (m && m[1].trim()) {
       const body = m[1].trim().replace(/\n+/g, '\n· ');
-      // 印象/关系/状态是"她自己的认知"，单独标一下，避免小模型把它当用户说的话
-      out.push((tag === '印象' || tag === '关系' || tag === '状态' ? '· [' + tag + '] ' : '· ') + body);
+      // 印象/关系/状态/看见/旧识是"她自己的认知"，单独标一下，避免小模型把它当用户说的话
+      out.push((['印象', '关系', '状态', '看见', '旧识'].includes(tag) ? '· [' + tag + '] ' : '· ') + body);
     }
   }
   const echo = raw.match(/\[别重复\]([^\n]*)/);
@@ -272,7 +282,8 @@ function shouldTake(ctx, text, cfg) {
   if (cfg.enabled === false) return { take: false, why: 'disabled' };
   if (!text) return { take: false, why: 'empty' };
   if (text.startsWith('/')) return { take: false, why: 'command' };
-  if (/[\[［](图片|语音|视频|表情|文件|转发)/.test(text)) return { take: false, why: 'media' };
+  // 有本地视觉描述（00-vision.mjs 写的）时，图片消息也能本地接 —— 它"看得见"了
+  if (/[\[［](图片|语音|视频|表情|文件|转发)/.test(text) && !ctx?.state?.visionText) return { take: false, why: 'media' };
   // 有 B 站待汇报（登录失效/定时浏览结果）时交给云端：本地小模型不会主动转述汇报
   if (/\[B站\]/.test(text)) return { take: false, why: 'bili-report' };
   // 太长的一律不接（本地小模型长文会胡说）
@@ -338,6 +349,56 @@ export function needsTools(text) {
   return TOOL_INTENT_RE.test(t);
 }
 
+/** 说话人前缀：训练数据的 user 侧是「木囿：…」，线上必须同一口径，否则模型认不出谁在说话 */
+function withSpeaker(text, ctx) {
+  const name = String(ctx?.message?.senderName ?? ctx?.message?.sender_name ?? '').trim();
+  const t = String(text || '').trim();
+  if (!name || name === '机器人') return t;
+  return `${name}：${t}`;
+}
+
+/**
+ * 最近几轮真实对话，按训练样本的上下文口径拼：
+ *   · 她说的话 → assistant（不带前缀）
+ *   · 真人说的话 → user（带「名字：」前缀）
+ *   · 同角色相邻合并、不以 assistant 开头（和 build-sft-v4.py 完全一致）
+ * historyTurns=0 直接返回空，等于回到"只看当前这一条"的旧行为。
+ */
+async function buildHistory(root, scope, cfg, current) {
+  const turns = num(cfg.historyTurns, 6);
+  if (turns <= 0 || !root || !scope) return [];
+  let rows = [];
+  try {
+    const { queryChat } = await import('../lib/chatlog-db.mjs');
+    rows = queryChat(root, scope, { limit: Math.max(2, turns * 2) });
+  } catch { return []; }
+  const cap = num(cfg.historyMaxChars, 300);
+  const cur = String(current || '').trim();
+  const picked = [];
+  let chars = 0;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    const text = String(r?.text || '').trim();
+    if (!text || text === cur) continue;
+    if (/^[\[［](图片|语音|视频|表情|文件|转发)/.test(text)) continue;
+    if (picked.length >= turns) break;
+    if (chars + text.length > cap && picked.length) break;
+    chars += text.length;
+    picked.push({
+      role: r.dir === 'out' ? 'assistant' : 'user',
+      content: r.dir === 'out' ? text : `${String(r.sender || '').trim() || '对方'}：${text}`,
+    });
+  }
+  picked.reverse();
+  const out = [];
+  for (const m of picked) {
+    if (out.length && out[out.length - 1].role === m.role) out[out.length - 1].content += '\n' + m.content;
+    else out.push(m);
+  }
+  while (out.length && out[0].role === 'assistant') out.shift();
+  return out;
+}
+
 function worthLocal(text, cfg) {
   const who = String(cfg.whoAnswers || 'simple').toLowerCase();
   if (who === 'off') return { take: false, why: 'who:off' };
@@ -377,11 +438,30 @@ export function gagReply(text) {
 }
 
 /**
+ * 本地回复的可见标记（2026-12-02 主人要求"一眼分清本地/云端"）。
+ * 配置 localMark 可改/置空；默认在句尾缀一个 🖥️。
+ */
+function localMarkOf(cfg) {
+  const v = cfg?.localMark;
+  if (v === undefined) return '🖥️';
+  return String(v || '');
+}
+
+/** 回复来源台账：谁答的、用了什么模型、花了多久 —— 面板与 /来源 命令都读它 */
+function auditReply(root, row) {
+  try {
+    const p = join(String(root || '.'), '.qqbot', 'reply-audit.jsonl');
+    mkdirSync(join(String(root || '.'), '.qqbot'), { recursive: true });
+    appendFileSync(p, JSON.stringify({ at: new Date().toISOString(), ...row }) + '\n', 'utf8');
+  } catch { /* 记账失败不影响发送 */ }
+}
+
+/**
  * 发送本地回复：先摘消息，再发话。
  * 顺序很重要 —— 摘不掉就绝不能发，否则云端还会再回一遍（双回复）。
  * @returns {Promise<boolean>} true=已接管（调用方应该 return，不再 next()）
  */
-async function deliver(ctx, reply, tag) {
+async function deliver(ctx, reply, tag, meta = {}) {
   if (!reply) return false;
   let killed = false;
   try {
@@ -397,12 +477,20 @@ async function deliver(ctx, reply, tag) {
     return false;
   }
   markUsed();
+  // 可见标记：一眼分得清这条是本地小模型说的
+  const mark = localMarkOf(meta.cfg);
+  const text = mark ? `${reply} ${mark}` : reply;
+  let sent = true;
   try {
-    const sent = await ctx?.caps?.text?.(reply);
+    sent = await ctx?.caps?.text?.(text);
     ctx?.logger?.info?.(`[local] 本地代答[${tag}]：${reply}${sent === false ? ' [发送失败]' : ''}`);
   } catch (e) {
     ctx?.logger?.warn?.(`[local] 发送失败(${e instanceof Error ? e.message : String(e)})：这条消息已摘除`);
   }
+  auditReply(meta.root, {
+    by: 'local', model: meta.model || '', ms: meta.ms ?? null, why: meta.why || tag,
+    scope: meta.scope || '', text: meta.text || '', reply: text, sent: sent !== false,
+  });
   return true;
 }
 
@@ -421,10 +509,13 @@ export async function onInbound(ctx, next) {
   if (cfg.enabled !== false) warmInBackground(cfg);
   // 作用域：必须带群号/对方 id（`ctx.scope` 只给 'group'/'c2c'，用它会让所有群共用一个锁）
   const scope = scopeOf(ctx);
-  const raw = plainText(ctx?.text);
+  // 图片消息：00-vision.mjs 已把图描述写进 state.visionText，正文为空时用它当"人话"
+  const visionText = String(ctx?.state?.visionText || '');
+  const raw = plainText(ctx?.text) || visionText;
   // 判定日志：每条消息留一行"谁答的/为什么没本地答"，面板直接读它
   const cloud = (why) => {
     try { appendLog(root, { by: 'cloud', why, scope, text: raw || emptyLabel(ctx) }); } catch { /* 日志失败不影响链路 */ }
+    try { auditReply(root, { by: 'cloud', why, scope, text: raw || emptyLabel(ctx) }); } catch { /* ignore */ }
     // 放给云端 = 本回合交给云算力 ⇒ 记一笔，窗口内本地不插嘴（单脑仲裁）
     try { lockMark(root, scope, 'cloud', { why }); } catch { /* ignore */ }
     ctx?.logger?.debug?.(`[local] 放行(${why})`);
@@ -448,7 +539,9 @@ export async function onInbound(ctx, next) {
   //    这类消息以前会一路叫到云端：整轮上下文重发一遍（几千 token）只为回一句"？"。
   //    没人 @、也没东西可看 → 直接摘掉，最省。
   if (!raw) {
-    const hasAtt = Array.isArray(ctx?.message?.attachments) && ctx.message.attachments.length > 0;
+    const atts = Array.isArray(ctx?.message?.attachments) ? ctx.message.attachments : [];
+    const hasAtt = atts.length > 0;
+    const hasMedia = atts.some((a) => /image|video|audio|voice|silk|file/i.test(String(a?.contentType || a?.type || '')));
     const mentioned = Boolean(ctx?.platform?.mentioned || (Array.isArray(ctx?.message?.mentions) && ctx.message.mentions.length > 0));
     if (!hasAtt && !mentioned) {
       let killed = false;
@@ -459,7 +552,25 @@ export async function onInbound(ctx, next) {
         return;
       }
     }
-    // 有附件的空正文 = 纯图片/表情/语音消息，交给宿主透传，日志里标清是什么
+    // ★ 2026-12-02（主人："一个识图花了一毛 token"）：
+    //   图片/语音/文件这类**云端模型根本看不了**的东西，绝不再放给云端 ——
+    //   放过去就是整轮上下文白烧一遍，还答不出东西。
+    //   · 00-vision.mjs 认识图 → raw 不为空，走不到这里；
+    //   · 走不到 = 本地视觉也没看成 → 这里直接用固定短句回掉（annihilate 摘链，云端不跑）。
+    if (hasMedia) {
+      const fallback = String(cfg.mediaOfflineReply || '图我这边没看清，你打字跟我说下？');
+      const ok = await deliver(ctx, fallback, 'media-local-only', {
+        root, scope, cfg, why: 'media-local-only', model: 'media-fallback', text: emptyLabel(ctx),
+      });
+      if (ok) {
+        try { appendLog(root, { by: 'local', why: 'media-local-only', model: 'media-fallback', scope, text: emptyLabel(ctx), reply: fallback }); } catch { /* ignore */ }
+        try { lockMark(root, scope, 'local', { why: 'media-local-only' }); } catch { /* ignore */ }
+        return;
+      }
+      // 摘不掉才回落到原行为（交给宿主透传）
+      return cloud('empty:media');
+    }
+    // 有附件但既不是媒体也不是正文：交给宿主透传
     return cloud(hasAtt ? 'empty:media' : 'empty:mention');
   }
 
@@ -469,7 +580,10 @@ export async function onInbound(ctx, next) {
   //    用户看到"本地说一句、云端再说一句"，像是两个脑子抢话。
   //    所以：云端在这个窗口内被放行过 / 刚说完 ⇒ 本地闭嘴，这条也交给云端并进同一回合。
   {
-    const holdMs = num(cfg.brainHoldMs, 12000);
+    // ★ 2026-12-02 主人反馈"本地答完紧接着又用云，算力白烧"：
+    //   原来 12s 窗口里只要云端被放行过一次，后面所有消息（哪怕一句"哈哈"）都被推给云。
+    //   窗口收到 3s，只用来避开"云端正在生成"的那一两秒。
+    const holdMs = num(cfg.brainHoldMs, 3000);
     if (!lockQuiet(root, scope, holdMs)) {
       return cloud('brain:cloud-busy');
     }
@@ -485,7 +599,7 @@ export async function onInbound(ctx, next) {
   // 梗要绕过 worthLocal（"2+3"不算 trivial 但必须本地接）；限流走 gate（应Take 内已含）。
   const gag = gagReply(raw);
   if (gag) {
-    if (await deliver(ctx, gag, 'gag')) {
+    if (await deliver(ctx, gag, 'gag', { root, scope, cfg, why: 'dead-gag', model: 'gag', text: raw })) {
       try { appendLog(root, { by: 'gag', why: 'dead-gag', model: 'gag', scope, text: raw, reply: gag }); } catch { /* ignore */ }
       try { lockMark(root, scope, 'local', { why: 'dead-gag' }); } catch { /* ignore */ }
       return;
@@ -519,11 +633,16 @@ export async function onInbound(ctx, next) {
     const sys = recallCtx
       ? sysBase + '\n\n# 你记得的事（当成你自己的记忆说出来，别像念资料）\n' + recallCtx
       : sysBase;
+    // 2026-12-04：训练样本平均带 3.9 轮上文，线上却只发一条 → 分布对不上，
+    // 模型当然"答非所问"。这里按同一口径补最近几轮（user 侧带说话人前缀，
+    // 和 build-sft-v4.py 生成的训练数据一致）。historyTurns=0 可一键关掉。
+    const hist = await buildHistory(root, scope, cfg, raw);
     answer = await chat({
       cfg,
       messages: [
         { role: 'system', content: sys },
-        { role: 'user', content: raw },
+        ...hist,
+        { role: 'user', content: withSpeaker(raw, ctx) },
       ],
     });
   } catch (e) {
@@ -541,7 +660,9 @@ export async function onInbound(ctx, next) {
     return cloud('persona-breach');
   }
 
-  if (await deliver(ctx, reply, `local ${answer.ms}ms`)) {
+  if (await deliver(ctx, reply, `local ${answer.ms}ms`, {
+    root, scope, cfg, why: worth.why, model: String(cfg.model || ''), ms: answer.ms, text: raw,
+  })) {
     try {
       appendLog(root, { by: 'local', why: worth.why, model: String(cfg.model || ''), ms: answer.ms, scope, text: raw, reply });
     } catch { /* ignore */ }

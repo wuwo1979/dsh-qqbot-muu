@@ -12,10 +12,16 @@
 子命令:
   health                        各后端健康 + GPU/风扇档位 + 已装模型
   models [--kind llm|image|...] 统一模型注册表（.models 全量扫描，含放哪的说明）
-  image -p "提示词" [--model krea|dev8|dev|schnell] [--w 1216 --h 832]
-  video -p "提示词" [--frames 49 --w 704 --h 480]
+  image -p "提示词" [--model krea|dev8|dev|schnell] [--w 1216 --h 832] [--no-enhance]
+  video -p "提示词" [--frames 49 --w 704 --h 480] [--no-enhance]
   text  -p "问题" [--model qwen3-vl:8b] [--system "..."]
-  serve [--port 8195]           起 HTTP 服务（只监听 127.0.0.1；GET /health /models，POST /image /video /text）
+  enhance -i <图/视频/音频> [--kind image|video|audio] [--preset light|photo|anime] [--scale N]
+  episode [--story builtin|<json>] [--only images,enhance,tts,clips,final] [--with-video]
+  serve [--port 8195]           起 HTTP 服务（只监听 127.0.0.1；GET /health /models，
+                                POST /image /video /text /enhance /episode）
+
+出图/出片默认带「修复」环节（media-enhance.py）：image 用 light 预设（只压噪点、不改尺寸），
+video 做时域去噪 + 锐化 + 响度归一。要原始产物加 --no-enhance。
 
 环境变量: COMFY_URL=http://127.0.0.1:8191  OLLAMA_URL=http://127.0.0.1:11434
 """
@@ -257,11 +263,13 @@ def cmd_health(a):
 
 
 def restore_fan(timeout=30):
-    """出图后把风扇切回日常档：只切档，不卸 ComfyUI 模型、不等降温。
+    """出图后把风扇切回日常档 —— 只在**显式开过** QQBOT_FAN_TASK 时才做。
 
-    交互式调用（qqbot / agent）要的是「马上能回消息」，所以这里不做 gen-image 那套
-    卸显存+等温度（最长 240s），模型留在显存里下一张更快。
+    2026-12-02：主人明确说不要替他动风扇（空转很吵，且 FanControl 的进出风曲线本身有问题），
+    所以默认完全不动：既不改档位，也不写 state.json。
     """
+    if (os.environ.get("QQBOT_FAN_TASK", "") or "").strip().lower() not in ("1", "true", "yes", "on"):
+        return
     script = os.path.join(SCRIPTS, "fan-mode.py")
     if not os.path.exists(script):
         return
@@ -286,25 +294,100 @@ def cmd_image(a):
         args += ["--seed", str(a.seed)]
     if a.out:
         args += ["-o", a.out]
+    neg = getattr(a, "negative", "") or ""
+    if neg:
+        args += ["-n", neg]
+    if float(getattr(a, "cfg", 0) or 0) > 0:
+        args += ["--cfg", str(float(a.cfg))]
+    if float(getattr(a, "guidance", 0) or 0) > 0:
+        args += ["--guidance", str(float(a.guidance))]
     if getattr(a, "init", ""):
         args += ["--init", a.init, "--denoise", str(getattr(a, "denoise", 0.55) or 0.55)]
     try:
-        return _run_py("gen-image.py", args, a.timeout, "看 F:\\qqbot\\logs\\comfyui8191.log")
+        data = _run_py("gen-image.py", args, a.timeout, "看 F:\\qqbot\\logs\\comfyui8191.log")
     finally:
         if not a.no_cool:
             restore_fan()
+    if getattr(a, "enhance", False):
+        data = _enhance_image_result(data, getattr(a, "enhance_preset", "") or "light", 1)
+    return data
+
+
+def _enhance_image_result(data, preset="light", scale=1):
+    """出图后的修复环节：把 files 换成增强后的那张，原图留在 raw_files 里可追溯。"""
+    files = data.get("files") or []
+    if not files:
+        return data
+    raw = files[0]
+    try:
+        rep = _run_py("media-enhance.py", ["image", "-i", raw, "--preset", preset,
+                                          "--scale", str(scale), "--json"],
+                      900, "看 out/image/<月>/enhanced/ 下的 -report.json")
+    except ToolError as e:
+        # 增强失败不能让「图已经出好了」这件事变成失败，只标注
+        return dict(data, enhance={"ok": False, "code": e.code, "error": e.error})
+    if not rep.get("ok"):
+        return dict(data, enhance={"ok": False, "error": rep.get("error")})
+    out = dict(data)
+    out.update({"files": [rep["output"]], "raw_files": [raw], "enhance": {
+        "preset": preset, "scale": rep.get("scale"), "compare": rep.get("compare"),
+        "gain": rep.get("gain"), "before": rep.get("before"), "after": rep.get("after"),
+        "report": rep.get("report")}})
+    return out
 
 
 def cmd_video(a):
     ensure_comfy(a.start)
-    args = ["-p", a.prompt]
+    # 风扇：默认不碰（空转很吵）。要提转速自己先跑 fan-mode.py --task。
+    args = ["-p", a.prompt, "--json"]
     if a.out:
         args += ["-o", a.out]
     for k in ("w", "h", "frames", "steps"):
         v = getattr(a, k, 0)
         if v:
             args += ["--" + k, str(v)]
-    return _run_py("gen-video.py", args, a.timeout, "Wan2.2 5B 很吃显存，先把 Ollama 模型卸载")
+    if getattr(a, "seed", -1) is not None and getattr(a, "seed", -1) >= 0:
+        args += ["--seed", str(a.seed)]
+    data = _run_py("gen-video.py", args, a.timeout, "Wan2.2 5B 很吃显存，先把 Ollama 模型卸载")
+    if getattr(a, "enhance", False) and data.get("file"):
+        try:
+            rep = _run_py("media-enhance.py", ["video", "-i", data["file"], "--json"],
+                          a.timeout, "看 out/video/<月>/enhanced/ 下的 -report.json")
+            if rep.get("ok"):
+                data = dict(data, raw_file=data["file"], file=rep["output"],
+                            files=[rep["output"]], enhance={
+                                "loudness_before": rep.get("loudness_before"),
+                                "loudness_after": rep.get("loudness_after"),
+                                "before": rep.get("before"), "after": rep.get("after"),
+                                "report": rep.get("report")})
+        except ToolError as e:
+            data = dict(data, enhance={"ok": False, "code": e.code, "error": e.error})
+    return data
+
+
+def cmd_enhance(a):
+    """显式修复入口：image / video / audio 三种输入统一走 media-enhance.py。"""
+    args = [a.kind, "-i", a.input, "--json"]
+    if a.kind == "image":
+        if a.preset:
+            args += ["--preset", a.preset]
+        if a.scale:
+            args += ["--scale", str(a.scale)]
+    elif a.kind == "video" and a.scale:
+        args += ["--scale", str(a.scale)]
+    if not os.path.exists(a.input):
+        raise ToolError(EXIT_ARG, "输入不存在: %s" % a.input)
+    return _run_py("media-enhance.py", args, a.timeout, "看 media-enhance.py 的 --help")
+
+
+def cmd_episode(a):
+    """30 秒级短片流水线（分镜 → 出图 → 修复 → 配音 → 拼片），全部确定性。"""
+    args = ["--story", a.story, "--only", a.only, "--json"]
+    if a.force:
+        args += ["--force", a.force]
+    if a.with_video:
+        args += ["--with-video", "--video-shot", a.video_shot]
+    return _run_py("episode.py", args, a.timeout, "python scripts/episode.py --list 看分镜表")
 
 
 def cmd_text(a):
@@ -369,7 +452,12 @@ def cmd_serve(a):
                     ns = argparse.Namespace(prompt=body.get("prompt", ""), model=body.get("model", "krea"),
                                             w=int(body.get("width") or 0), h=int(body.get("height") or 0),
                                             steps=int(body.get("steps") or 0), seed=int(body.get("seed", -1)),
+                                            negative=body.get("negative", "") or "",
+                                            cfg=float(body.get("cfg") or 0),
+                                            guidance=float(body.get("guidance") or 0),
                                             out=body.get("out", ""), no_cool=bool(body.get("no_cool")),
+                                            enhance=bool(body.get("enhance", True)),
+                                            enhance_preset=body.get("enhance_preset", "light"),
                                             start=bool(body.get("start")),
                                             timeout=int(body.get("timeout") or 900))
                     self._send(200, cmd_image(ns))
@@ -378,9 +466,24 @@ def cmd_serve(a):
                                             w=int(body.get("width") or 0), h=int(body.get("height") or 0),
                                             frames=int(body.get("frames") or 0),
                                             steps=int(body.get("steps") or 0),
+                                            seed=int(body.get("seed", -1)),
+                                            enhance=bool(body.get("enhance", True)),
                                             start=bool(body.get("start")),
                                             timeout=int(body.get("timeout") or 1800))
                     self._send(200, cmd_video(ns))
+                elif self.path.startswith("/enhance"):
+                    ns = argparse.Namespace(kind=body.get("kind", "image"), input=body.get("input", ""),
+                                            preset=body.get("preset", ""), scale=int(body.get("scale") or 0),
+                                            timeout=int(body.get("timeout") or 1800))
+                    self._send(200, cmd_enhance(ns))
+                elif self.path.startswith("/episode"):
+                    ns = argparse.Namespace(story=body.get("story", "builtin"),
+                                            only=body.get("only", "all"), force=body.get("force", ""),
+                                            with_video=bool(body.get("with_video")),
+                                            video_shot=body.get("video_shot", "04"),
+                                            keep_fan=bool(body.get("keep_fan")),
+                                            timeout=int(body.get("timeout") or 3600))
+                    self._send(200, cmd_episode(ns))
                 elif self.path.startswith("/text"):
                     ns = argparse.Namespace(prompt=body.get("prompt", ""), model=body.get("model") or DEFAULT_TEXT_MODEL,
                                             system=body.get("system", ""),
@@ -396,7 +499,8 @@ def cmd_serve(a):
 
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(json.dumps({"ok": True, "listen": "http://%s:%d" % (a.host, a.port),
-                      "routes": ["GET /health", "GET /models", "POST /image", "POST /video", "POST /text"]},
+                      "routes": ["GET /health", "GET /models", "POST /image", "POST /video",
+                                 "POST /text", "POST /enhance", "POST /episode"]},
                      ensure_ascii=False), flush=True)
     srv.serve_forever()
 
@@ -422,6 +526,11 @@ def build_parser():
     pi.add_argument("-o", "--out", default="")
     pi.add_argument("--init", default="", help="img2img 底图（本机图片路径），用来保持角色/姿势只换衣服或加细节")
     pi.add_argument("--denoise", type=float, default=0.55, help="img2img 改动幅度 0.35~0.8")
+    pi.add_argument("--enhance", dest="enhance", action="store_true", default=True,
+                    help="出图后自动修复（去噪/局部对比/锐化），默认开")
+    pi.add_argument("--no-enhance", dest="enhance", action="store_false", help="关掉自动修复，只要原始出图")
+    pi.add_argument("--enhance-preset", default="light", choices=["light", "photo", "anime"],
+                    help="修复预设：light=不改尺寸只压噪点（默认）；photo/anime 是 2x 放大档")
     pi.add_argument("--start", action="store_true", help="ComfyUI 没起就先拉起来")
     pi.add_argument("--no-cool", action="store_true")
     pi.add_argument("--timeout", type=int, default=900)
@@ -433,8 +542,27 @@ def build_parser():
     pv.add_argument("--h", type=int, default=0)
     pv.add_argument("--frames", type=int, default=0)
     pv.add_argument("--steps", type=int, default=0)
+    pv.add_argument("--seed", type=int, default=-1)
+    pv.add_argument("--enhance", dest="enhance", action="store_true", default=True,
+                    help="出片后自动修复（时域去噪/锐化/响度归一），默认开")
+    pv.add_argument("--no-enhance", dest="enhance", action="store_false")
     pv.add_argument("--start", action="store_true")
     pv.add_argument("--timeout", type=int, default=1800)
+
+    pe = sub.add_parser("enhance")
+    pe.add_argument("--kind", default="image", choices=["image", "video", "audio"])
+    pe.add_argument("-i", "--input", required=True)
+    pe.add_argument("--preset", default="", choices=["", "light", "photo", "anime"])
+    pe.add_argument("--scale", type=int, default=0)
+    pe.add_argument("--timeout", type=int, default=1800)
+
+    pep = sub.add_parser("episode")
+    pep.add_argument("--story", default="builtin")
+    pep.add_argument("--only", default="all")
+    pep.add_argument("--force", default="")
+    pep.add_argument("--with-video", action="store_true")
+    pep.add_argument("--video-shot", default="04")
+    pep.add_argument("--timeout", type=int, default=3600)
 
     pt = sub.add_parser("text")
     pt.add_argument("-p", "--prompt", required=True)
@@ -457,7 +585,8 @@ def main(argv=None):
     a = build_parser().parse_args(argv)
     a.json = force_json
     handler = {"health": cmd_health, "models": cmd_models, "image": cmd_image, "video": cmd_video,
-               "text": cmd_text, "serve": cmd_serve}[a.cmd]
+               "text": cmd_text, "enhance": cmd_enhance, "episode": cmd_episode,
+               "serve": cmd_serve}[a.cmd]
     try:
         data = handler(a)
         if a.cmd == "serve":

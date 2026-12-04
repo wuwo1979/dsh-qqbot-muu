@@ -9,6 +9,8 @@
  "cap": 1500,
  "halfLifeDays": 30,
  "dedupeCos": 0.92,
+ "_pin说明": "置顶（2026-12-03 主人定的口径）：同一件事的新说法不覆盖旧事实，也不把旧的标过期——新的那条按版本号置顶（priority），旧的保留 superseded_by 指回去，随时能溯源「她以前怎么说的」。pinCos 是判定「说的是同一件事」的余弦下限：太高压不到旧版，太低会把不相干的两句串成一条链。数字/日期不一样的一律当「更正」，不会被去重吞掉。",
+ "pinCos": 0.78,
  "minTextLen": 8,
  "_digest说明": "中层记忆：攒够 digestEvery 条 event 就压一次抽取式摘要（零 token，不删原记忆）。调小=摘要更频繁但更碎。",
  "digestEvery": 40,
@@ -101,7 +103,7 @@
  "memoryAgent": {
   "_说明": "记忆分身：每回合收尾后让本地小模型读最近对话，提炼事实/印象卡/心情。异步、不挡回复；本地模型离线时整段跳过。model 留空=沿用 local-llm-config 默认。",
   "enabled": true,
-  "model": "ollama:qwen3:8b",
+  "model": "ollama:huihui_ai/qwen3-abliterated:8b",
   "timeoutMs": 60000,
   "minNewMessages": 3,
   "minIntervalMs": 45000,

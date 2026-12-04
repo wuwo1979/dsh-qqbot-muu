@@ -284,7 +284,7 @@ CREATE INDEX IF NOT EXISTS idx_mem_edge_dst ON mem_edge(scope, dst);
  * 关键词、实体、图谱三路召回全哑，只剩向量一路；而 insertItem 把建表异常吞了，
  * 面板上看起来一切正常。所以必须有一个可读的版本号 + 缺表清单暴露出去。
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const REQUIRED_TABLES = ['mem', 'persona', 'meta', 'mem_tok', 'mem_entity', 'mem_tag', 'mem_edge'];
 
@@ -299,6 +299,7 @@ function ensureSchema(h) {
   try {
     h.db.exec(SCHEMA);
     migrateGraphColumns(h.db);
+    migrateMemColumns(h.db);
     h.fts = tryCreateFts(h.db);
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
@@ -365,8 +366,40 @@ function migrateGraphColumns(db) {
   try { db.exec("CREATE INDEX IF NOT EXISTS idx_mem_edge_live ON mem_edge(scope, status)"); } catch { /* ignore */ }
 }
 
-/** FTS5 虚拟表：中文在 unicode61 下不分词，命中率有限，所以只是补充手段；建不出来就静默跳过。 */
-function tryCreateFts(db) {
+/**
+ * 老库补列：mem 表的「置顶 / 溯源」字段（v4，2026-12-03 主人定）。
+ *
+ * 语义（和 mem_edge 的 bi-temporal 故意不同）：
+ *   旧事实**不标过期、不删**，只让新的那条"置顶"；旧的保留 superseded_by 指回去，
+ *   任何时候都能沿着链查到"她是什么时候改的口、原来怎么说的"。
+ *   · priority      同一件事的第几版（1=首次更新，越大越新），召回时新版压在上面
+ *   · pinned_at     被置顶（最近一次被确认/更新）的时间
+ *   · supersedes    新版取代了哪些旧 id（逗号分隔）
+ *   · superseded_by 旧版被哪条新版接上（只做溯源，不参与淘汰，也不代表失效）
+ *   · src_msg_id    溯源到原始消息（群里哪句话让她记住的）
+ */
+function migrateMemColumns(db) {
+  const want = [
+    ['pinned_at', 'INTEGER DEFAULT 0'],
+    ['priority', 'INTEGER DEFAULT 0'],
+    ['supersedes', "TEXT DEFAULT ''"],
+    ['superseded_by', "TEXT DEFAULT ''"],
+    ['src_msg_id', "TEXT DEFAULT ''"],
+  ];
+  let have = new Set();
+  try {
+    have = new Set(db.prepare('PRAGMA table_info(mem)').all().map((r) => r.name));
+  } catch {
+    return;
+  }
+  for (const [name, type] of want) {
+    if (have.has(name)) continue;
+    try { db.exec(`ALTER TABLE mem ADD COLUMN ${name} ${type}`); } catch { /* 加不上就退回旧行为 */ }
+  }
+  try { db.exec('CREATE INDEX IF NOT EXISTS idx_mem_pin ON mem(scope, priority)'); } catch { /* ignore */ }
+}
+
+/** FTS5 虚拟表：中文在 unicode61 下不分词，命中率有限，所以只是补充手段；建不出来就静默跳过。 */function tryCreateFts(db) {
   try {
     db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(id UNINDEXED, scope UNINDEXED, text)");
     return true;
@@ -617,6 +650,12 @@ function rowToItem(r, h = null) {
     hits: Number(r.hits) || 0,
     lastHit: Number(r.last_hit) || 0,
     src: r.src || '',
+    // 置顶/溯源（老库没这几列时按 0/空读，行为与以前一致）
+    priority: Number(r.priority) || 0,
+    pinnedAt: Number(r.pinned_at) || 0,
+    supersedes: String(r.supersedes || ''),
+    supersededBy: String(r.superseded_by || ''),
+    srcMsgId: String(r.src_msg_id || ''),
   };
 }
 
@@ -830,10 +869,14 @@ function invalidateEdgeConflicts(h, scope, edge, memId, ts) {
 function insertItem(h, scope, it, ignoreExisting = false) {
   const verb = ignoreExisting ? 'INSERT OR IGNORE' : 'INSERT OR REPLACE';
   const r = h.db.prepare(
-    `${verb} INTO mem(id, scope, kind, subj, text, vec, ts, hits, last_hit, src) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `${verb} INTO mem(id, scope, kind, subj, text, vec, ts, hits, last_hit, src,
+                      priority, pinned_at, supersedes, superseded_by, src_msg_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     String(it.id), String(scope), String(it.kind || 'fact'), String(it.subj || ''), encText(h, it.text),
     vecToBlob(it.vec), Number(it.ts) || Date.now(), Number(it.hits) || 0, Number(it.lastHit) || 0, String(it.src || ''),
+    Number(it.priority) || 0, Number(it.pinnedAt) || 0,
+    String(it.supersedes || ''), String(it.supersededBy || ''), String(it.srcMsgId || ''),
   );
   if (r.changes > 0) {
     clearIndexRows(h, scope, String(it.id));
@@ -871,6 +914,121 @@ function deleteIds(h, ids, scope = '') {
     throw e;
   }
   return n;
+}
+
+// ── 置顶 / 溯源：运维入口（2026-12-03 主人口径）────────────────────────
+/**
+ * 手动置顶一条记忆：priority 抬到该 scope 当前最高 +1，pinned_at = 现在。
+ * 和 remember() 的自动置顶用同一套字段，区别只是这条不是靠余弦判出来的。
+ */
+export function pinMemory(dataRoot, scope, id, { srcMsgId = '' } = {}) {
+  try {
+    const h = handle(dataRoot);
+    const sc = String(scope || 'unknown');
+    const row = h.db.prepare('SELECT id, priority FROM mem WHERE scope = ? AND id = ?').get(sc, String(id));
+    if (!row) return { ok: false, reason: 'not-found' };
+    const maxPrio = Number(h.db.prepare('SELECT MAX(COALESCE(priority, 0)) AS m FROM mem WHERE scope = ?').get(sc)?.m) || 0;
+    const next = Math.max(Number(row.priority) || 0, maxPrio) + 1;
+    h.db.prepare(
+      `UPDATE mem SET priority = ?, pinned_at = ?, src_msg_id = COALESCE(NULLIF(?, ''), src_msg_id) WHERE id = ?`,
+    ).run(next, Date.now(), String(srcMsgId || ''), String(id));
+    return { ok: true, id: String(id), priority: next };
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * 溯源链：这条记忆"接了谁/被谁接了"。
+ * 返回整条链（按时间从旧到新），旧版内容也一并给出 —— 问"我以前怎么说的"就靠它。
+ */
+export function pinChain(dataRoot, scope, id, { depth = 8 } = {}) {
+  try {
+    const h = handle(dataRoot);
+    const sc = String(scope || 'unknown');
+    const seen = new Set();
+    const rows = [];
+    const push = (rid) => {
+      const key = String(rid || '');
+      if (!key || seen.has(key)) return null;
+      seen.add(key);
+      const r = h.db.prepare('SELECT * FROM mem WHERE scope = ? AND id = ?').get(sc, key);
+      if (!r) return null;
+      const it = rowToItem(r, h);
+      const node = {
+        id: it.id, ts: it.ts, kind: it.kind, text: it.text, priority: it.priority,
+        supersedes: it.supersedes, supersededBy: it.supersededBy,
+      };
+      rows.push(node);
+      return it;
+    };
+    // ① 往后走：旧版 → 接替它的新版 → 再往后
+    let cur = String(id);
+    for (let i = 0; i < Math.max(1, depth); i += 1) {
+      const it = push(cur);
+      if (!it) break;
+      cur = it.supersededBy || '';
+      if (!cur) break;
+    }
+    // ② 往回走：这条（以及它的后代）取代过哪些旧版 —— 溯源要能看见"原来的说法"
+    for (const n of rows.slice()) {
+      for (const sid of String(n.supersedes || '').split(',')) if (sid) push(sid);
+    }
+    rows.sort((a, b) => a.ts - b.ts);
+    return { ok: true, chain: rows, legend: '旧→新；旧版保留原文，不标过期' };
+  } catch (e) {
+    return { ok: false, chain: [], reason: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * 一次性回填：把库里已有的"同一件事的多个版本"按时间串成置顶链。
+ * 只处理 fact/preference/relation/promise（量小，O(n²) 可接受）；
+ * 不删、不改文本，只补 priority / supersedes / superseded_by。
+ */
+export function backfillPins(dataRoot, scope, { pinCos = 0.78, limit = 800 } = {}) {
+  try {
+    const h = handle(dataRoot);
+    const sc = String(scope || 'unknown');
+    const rows = h.db.prepare(
+      "SELECT * FROM mem WHERE scope = ? AND kind IN ('fact','preference','relation','promise') ORDER BY ts ASC LIMIT ?",
+    ).all(sc, Math.max(1, Number(limit) || 800));
+    const live = [];
+    let chained = 0;
+    h.db.exec('BEGIN');
+    try {
+      for (const r of rows) {
+        const it = rowToItem(r, h);
+        if (!it.vec || !it.vec.length) continue;
+        const rel = [];
+        for (const old of live) {
+          const c = cos(it.vec, old.vec);
+          if (c >= pinCos && c < 0.92) rel.push(old);
+        }
+        if (rel.length) {
+          rel.sort((a, b) => b.pri - a.pri);
+          const pick = rel.slice(0, 3);
+          const next = Math.max(0, ...pick.map((x) => x.pri)) + 1;
+          const sup = pick.map((x) => x.id).join(',');
+          h.db.prepare('UPDATE mem SET priority = ?, pinned_at = ?, supersedes = ? WHERE id = ?')
+            .run(next, Number(it.ts) || Date.now(), sup, it.id);
+          const upOld = h.db.prepare("UPDATE mem SET superseded_by = ? WHERE id = ? AND COALESCE(superseded_by, '') = ''");
+          for (const x of pick) upOld.run(it.id, x.id);
+          chained += 1;
+          live.push({ id: it.id, vec: it.vec, pri: next });
+        } else {
+          live.push({ id: it.id, vec: it.vec, pri: 0 });
+        }
+      }
+      h.db.exec('COMMIT');
+    } catch (e) {
+      try { h.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw e;
+    }
+    return { ok: true, scope: sc, scanned: rows.length, chained };
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 // ── 索引补建 / 巩固 ─────────────────────────────────────────────────────
@@ -930,8 +1088,7 @@ export function consolidate(dataRoot, scope) {
   }
 }
 
-/** 实体/关系图（面板/调试）：返回实体与三元组，按热度截断。 */
-export function entityGraph(dataRoot, scope, { limit = 50 } = {}) {
+/** 实体/关系图（面板/调试）：返回实体与三元组，按热度截断。 */export function entityGraph(dataRoot, scope, { limit = 50 } = {}) {
   try {
     const h = handle(dataRoot);
     const sc = String(scope || 'unknown');
@@ -980,7 +1137,7 @@ export function cleanMemText(text) {
     .trim();
 }
 
-export async function remember(dataRoot, scope, { text, kind = 'fact', subj = '' } = {}, cfg = CONFIG) {
+export async function remember(dataRoot, scope, { text, kind = 'fact', subj = '', srcMsgId = '' } = {}, cfg = CONFIG) {
   const t = cleanMemText(text).slice(0, 300);
   if (t.length < 2) return { ok: false, reason: 'too-short' };
 
@@ -992,6 +1149,9 @@ export async function remember(dataRoot, scope, { text, kind = 'fact', subj = ''
   for (const it of items) {
     const c = cos(vec, it.vec);
     if (c >= cfg.dedupeCos) {
+      // 「更正」不能被当成重复吞掉：数值/日期不一样就是新信息，必须留下并置顶。
+      // （2026-12-03 实测：改生日的那句话跟旧句余弦 0.93，原来会被 dedupe 吃掉，等于永远不更新。）
+      if (differsInNumbers(t, it.text)) continue;
       h.db.prepare('UPDATE mem SET hits = COALESCE(hits, 0) + 1, last_hit = ? WHERE id = ?').run(Date.now(), it.id);
       return { ok: true, reason: 'deduped', id: it.id, cos: c };
     }
@@ -1007,13 +1167,68 @@ export async function remember(dataRoot, scope, { text, kind = 'fact', subj = ''
     }
   } catch { /* 老库没有该列组合也不影响插入 */ }
 
+  // ── 置顶：同一件事的新说法**不覆盖旧的**，而是把新的顶上去（主人 2026-12-03 定的口径）
+  //   判据：与已有条目的余弦落在 [pinCos, dedupeCos) —— 同一话题、但不是同一句话。
+  //   旧条目只写 superseded_by 指回新版：不删、不打"过期"，随时能溯源"她以前怎么说的"。
+  const pin = detectPinChain(h, String(scope || 'unknown'), items, vec, cfg);
+
   const entry = {
     id: newId(), ts: Date.now(), kind, text: t, subj: String(subj || ''),
     vec, hits: 0, lastHit: 0, src: '',
+    priority: pin.priority, pinnedAt: pin.pinnedAt,
+    supersedes: pin.supersedes, supersededBy: '', srcMsgId: String(srcMsgId || ''),
   };
   insertItem(h, scope, entry);
+  // 溯源链：旧版只被"指一下"，内容与排序权重都保留（不要在这里改 status）
+  if (pin.supersedes) {
+    try {
+      const up = h.db.prepare(
+        "UPDATE mem SET superseded_by = ? WHERE id = ? AND COALESCE(superseded_by, '') = ''",
+      );
+      for (const oldId of pin.supersedes.split(',')) if (oldId) up.run(entry.id, oldId);
+    } catch { /* 溯源链写不进去不影响主流程 */ }
+  }
   trimScope(h, scope, cfg);
-  return { ok: true, reason: 'added', id: entry.id };
+  return { ok: true, reason: 'added', id: entry.id, priority: pin.priority, supersedes: pin.supersedes };
+}
+
+/** 哪些 kind 参与"新版置顶"（她自己的话/泛事件不参与，否则同一句话会互相顶） */
+const PINNABLE = new Set(['fact', 'preference', 'relation', 'promise']);
+
+/** 数字序列（日期/金额/年龄/号码）：两句余弦再高，数字不同就是不同的事实 */
+function digitsOf(s) {
+  return (String(s || '').match(/\d+(?:\.\d+)?/g) || []).join('|');
+}
+function differsInNumbers(a, b) {
+  const x = digitsOf(a);
+  const y = digitsOf(b);
+  return Boolean(x) && Boolean(y) && x !== y;
+}
+
+/**
+ * 找出这条新记忆"顶掉了谁"。
+ * 只跟可置顶的 kind 比，最多认 3 条旧版；没有旧版就返回全空（priority=0 = 不是升级版）。
+ */
+function detectPinChain(h, scope, items, vec, cfg) {
+  const out = { priority: 0, supersedes: '', pinnedAt: 0 };
+  if (!vec || !vec.length) return out;
+  const pinCos = Math.max(0.5, Math.min(0.9, Number(cfg.pinCos) || 0.78));
+  const related = [];
+  for (const it of (items || [])) {
+    if (!it || !it.vec || !it.vec.length) continue;
+    if (!PINNABLE.has(String(it.kind || ''))) continue;
+    const c = cos(vec, it.vec);
+    // 上限不设 dedupeCos：更正式的"更正"两句余弦往往 0.93+，那恰恰是最该置顶的；
+    // 完全重复的早就在上面 dedupe 分支返回了，走不到这里。
+    if (c >= pinCos) related.push({ it, c });
+  }
+  if (!related.length) return out;
+  related.sort((a, b) => b.c - a.c);
+  const pick = related.slice(0, 3);
+  out.supersedes = pick.map((x) => x.it.id).join(',');
+  out.priority = Math.max(0, ...pick.map((x) => Number(x.it.priority) || 0)) + 1;
+  out.pinnedAt = Date.now();
+  return out;
 }
 
 /** 超容量：按 hits*新鲜度 从低到高淘汰（等价于 core 的 sort+truncate） */
@@ -1021,8 +1236,11 @@ function trimScope(h, scope, cfg) {
   const cap = Math.max(1, Number(cfg.cap) || DEFAULTS.cap);
   // 学习心得/成长心得不参与容量淘汰（主人 2026-10-26）：这是她自己长出来的东西，
   // 被静默删掉等于否定自我学习。超 cap 时优先淘汰别的 kind（信条另有文件，不在这）。
+  // 置顶链里的条目（新版 + 被它顶掉的旧版）不参与容量淘汰：
+  // 主人口径是"旧事实留着好溯源"，这里被静默删掉就等于把溯源链剪断了。
   const rows = h.db.prepare(
-    "SELECT id, hits, ts FROM mem WHERE scope = ? AND kind NOT IN ('insight','growth')",
+    `SELECT id, hits, ts FROM mem WHERE scope = ? AND kind NOT IN ('insight','growth')
+       AND COALESCE(priority, 0) = 0 AND COALESCE(superseded_by, '') = ''`,
   ).all(String(scope || 'unknown'));
   if (rows.length <= cap) return 0;
   const hl = Number(cfg.halfLifeDays) || DEFAULTS.halfLifeDays;
@@ -1175,6 +1393,9 @@ export async function recall(dataRoot, scope, queryText, cfg = CONFIG) {
           + (intent > 0 ? 0.5 : 0) + weightOf(it.kind))
         : Math.max(0, c + weightOf(it.kind)),
       kw, ent, ppr, intent,
+      // 置顶通道：priority>0 = 这件事的"新版"；supersededBy 非空 = 被新版接上的旧版。
+      pri: Number(it.priority) || 0,
+      isOld: !!it.supersededBy,
     });
   }
 
@@ -1191,19 +1412,24 @@ export async function recall(dataRoot, scope, queryText, cfg = CONFIG) {
   const rEnt = ranksOf('ent');
   const rPpr = ranksOf('ppr');
   const rInt = ranksOf('intent');
+  const rPri = ranksOf('pri');   // 置顶通道：只有"这件事的新版"参与
   const RRF_K = 60;
   for (const x of entries) {
     let fused = 0;
-    for (const m of [rVec, rKw, rEnt, rPpr, rInt]) {
+    for (const m of [rVec, rKw, rEnt, rPpr, rInt, rPri]) {
       const r = m.get(x.it.id);
       if (r) fused += 1 / (RRF_K + r);
     }
     // 乘回时间衰减 / 命中热度，×100 只是让数值好读。
     // 命中热度改成**次线性封顶**（最高 1.3×）：早先是 (1 + 0.1*min(hits,5))，满额 1.5×，
     // 而 RRF 里"排名差一位"只差约 1.6% —— 结果热门旧记忆会长期压住新鲜的字面精确命中。
+    // 置顶（2026-12-03）：新版按版本号小幅加权，被顶掉的旧版乘 0.55 —— 旧事实不删、不标过期，
+    // 只是排在后面；问"以前怎么说"时它照样能召回到（可溯源）。
     x.score = fused * 100
       * (0.5 + 0.5 * recency(x.it.ts, cfg.halfLifeDays))
-      * (1 + 0.3 * (1 - 1 / (1 + Math.log1p(x.it.hits || 0))));
+      * (1 + 0.3 * (1 - 1 / (1 + Math.log1p(x.it.hits || 0))))
+      * (1 + 0.12 * Math.min(x.pri, 5))
+      * (x.isOld ? 0.55 : 1);
   }
   entries.sort((a, b) => b.score - a.score);
 
@@ -1239,6 +1465,9 @@ export async function recall(dataRoot, scope, queryText, cfg = CONFIG) {
   return top.map((x) => ({
     id: x.it.id, text: x.it.text, kind: x.it.kind, ts: x.it.ts,
     cos: x.cos, score: x.score, kw: x.kw, ent: x.ent, ppr: x.ppr || 0, intent: x.intent || 0,
+    // 置顶/溯源：priority>0 是这件事的新版，supersededBy 指向接替它的新版
+    priority: x.pri || 0, pinnedAt: x.it.pinnedAt || 0,
+    supersedes: x.it.supersedes || '', supersededBy: x.it.supersededBy || '',
     // 面板/排查用：这条召回是在哪套向量后端下算的。
     // lexical 表示向量模型不可用、走了词频回退——此时的 cos 不能当作语义相似度来解释。
     vecMode: lexicalMode ? 'lexical' : _embedderMode,
@@ -2141,7 +2370,9 @@ export function digestScope(dataRoot, scope, cfg = CONFIG) {
 
     const from = new Date(batch[0].ts).toISOString().slice(5, 16).replace('T', ' ');
     const to = new Date(batch[batch.length - 1].ts).toISOString().slice(5, 16).replace('T', ' ');
-    const text = `（${from}~${to} 群里的 ${batch.length} 条消息，主要围绕）` + picked.map((p) => cleanMemText(p.text)).join('；');
+    // 摘要前缀按 scope 说人话：私聊里写"群里的"会让主人以为串号了（实际是本 scope 的 event）
+    const where = String(scope || '').startsWith('group:') ? '群里' : '这段对话里';
+    const text = `（${from}~${to} ${where}的 ${batch.length} 条消息，主要围绕）` + picked.map((p) => cleanMemText(p.text)).join('；');
 
     // 直接写一条 summary（不走去重：摘要本来就该独立存在）
     const entry = {

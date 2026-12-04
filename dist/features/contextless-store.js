@@ -15,6 +15,7 @@
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { diagWrite } from '../shared/diag.js';
+import { dshHome } from '../shared/paths.js';
 import { join, dirname } from 'node:path';
 const DEFAULT_SETTING = { enabled: false, window: 5, smart: false };
 let storePath = '';
@@ -36,10 +37,9 @@ function ensurePath() {
         return;
     try {
         // ⚠️ 这只是"最后兜底"：正常路径应由 bootstrap(插件侧) 或桥的 loadContextlessStore() 显式 init。
-        //    兜底路径放在 {DSH_HOME} 下，若真的用到它，说明调用方没 init（两份模块实例的老问题）。
-        const home = (process.env.DSH_HOME && process.env.DSH_HOME.trim())
-            || join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh');
-        storePath = join(home, 'qqbot-contextless.json');
+        //    兜底目录统一由 shared/paths.js 的 dshHome() 给（APPDATA / DSH_HOME / XDG / ~/.dsh 都覆盖），
+        //    不再自己拼 USERPROFILE——非 Windows 上那个变量根本不存在。
+        storePath = join(dshHome(), 'qqbot-contextless.json');
     }
     catch { /* ignore */ }
 }

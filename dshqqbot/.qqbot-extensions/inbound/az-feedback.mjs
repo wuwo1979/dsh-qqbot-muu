@@ -47,6 +47,7 @@ import {
   cleanChatText, getChatState, loadConfig, queryChat, remember, setChatState,
 } from '../lib/memory.mjs';
 import { GLOBAL_SCOPE } from '../lib/profile-core.mjs';
+import { scopeOfMessage } from '../lib/scope-util.mjs';
 
 export const name = 'az-feedback';
 
@@ -72,10 +73,7 @@ function dataRootOf() {
 }
 
 function scopeOf(ctx) {
-  const m = ctx?.message || {};
-  if (m.groupOpenid) return 'group:' + m.groupOpenid;
-  if (m.senderId) return 'c2c:' + m.senderId;
-  return '';
+  return scopeOfMessage(ctx?.message);
 }
 
 /** 纯函数：这条消息是不是在评价她刚才的回复 */

@@ -114,6 +114,7 @@ def main():
     ap.add_argument("--cfg", type=float, default=5.0)
     ap.add_argument("--seed", type=int, default=-1)
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--json", action="store_true", help="结束时打一行 JSON（给 ai-toolkit / agent 解析）")
     ap.add_argument("--timeout", type=int, default=3600)
     a = ap.parse_args()
 
@@ -168,6 +169,13 @@ def main():
                 os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
                 with open(path, "wb") as f:
                     f.write(raw)
+                ok = {"ok": True, "file": path, "files": [path], "model": "wan2.2-ti2v-5b",
+                      "width": a.w, "height": a.h, "frames": a.frames, "fps": a.fps,
+                      "steps": a.steps, "seed": seed,
+                      "seconds": round(time.time() - t0, 1),
+                      "mb": round(len(raw) / 1048576.0, 2)}
+                if a.json:
+                    print(json.dumps(ok, ensure_ascii=False))
                 print("[gen-video] saved %s (%.1f MB) in %.0fs" % (path, len(raw) / 1048576.0, time.time() - t0))
                 return 0
     print("[gen-video] 没有视频输出: %s" % json.dumps(hist.get("outputs", {}), ensure_ascii=False)[:400])

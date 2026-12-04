@@ -15,7 +15,7 @@
  *   · 没命中词表时原样返回（不产生空改动，免得日志噪音）。
  *   · 全部离线、纯 node、无外部依赖 —— 可以直接在自测脚本里 import。
  */
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** 风格数据目录（相对数据根） */
@@ -155,7 +155,10 @@ function writeJsonIfAbsent(path, value, created) {
     }
     catch { /* 不存在才写 */ }
     try {
-        writeFileSync(path, JSON.stringify({ v: 1, updatedAt: new Date().toISOString(), ...value }, null, 2) + '\n', 'utf8');
+        // 原子写：设置页可能同时在读这份文件，直接覆盖会读到半个 JSON
+        const tmp = `${path}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify({ v: 1, updatedAt: new Date().toISOString(), ...value }, null, 2) + '\n', 'utf8');
+        renameSync(tmp, path);
         created.push(path);
         return true;
     }

@@ -42,7 +42,6 @@ import { chat as llmChat, health as llmHealth, loadConfig as loadLlmConfig } fro
 import { observeTrait, replay as hippoReplay } from './memory-hippo.mjs';
 import { loadBedrock } from './bedrock.mjs';
 import { personalIds } from './personal-ids.mjs';
-import { isPrivateScope } from './private-guard.mjs';
 
 // 回放巩固的节流计数（进程内；重启清零不影响正确性，只是可能早/晚一轮）
 const replayCounter = new Map();
@@ -438,8 +437,9 @@ export async function runTurnAgent({
   const root = String(dataRoot || '').trim();
   const sc = String(scope || '').trim();
   if (!root || !sc) return { ok: false, reason: 'no-scope' };
-  // 私聊护城河（2026-11-16）：家人/朋友的私人对话只进 private-chat.db，不提炼进常规记忆
-  if (isPrivateScope(sc)) return { ok: false, reason: 'private-scope' };
+  // 2026-12-04 主人定：家人私聊也允许整理进 memory.db。
+  //   原先这里直接跳过 c2c 家人私聊，导致私聊只有入站流水、没有事实/印象卡，
+  //   而数据本来就已经写在 memory.db 里 —— 护城河只挡住了"整理"，没挡住"写入"。
   seedFamilyCards(root);
 
   const started = Date.now();
@@ -472,6 +472,8 @@ export async function runTurnAgent({
     if (rows.length < 2) return { ok: false, reason: 'no-chat', ms: Date.now() - started };
 
     const lastTs = Math.max(...rows.map((r) => Number(r.ts) || 0));
+    // 溯源锚点：这批事实是从哪条最新消息里提炼的（面板点一下能回看原话）
+    const lastMsgId = String([...rows].reverse().find((r) => r && r.msgId)?.msgId || '').slice(0, 96);
     const fresh = rows.filter((r) => (Number(r.ts) || 0) > (Number(state.lastTs) || 0));
     if (fresh.length < Math.max(1, Number(c.minNewMessages) || 3)) {
       return { ok: false, reason: 'few-new', newMessages: fresh.length, ms: Date.now() - started };
@@ -574,7 +576,7 @@ export async function runTurnAgent({
         if (!KINDS.has(kind)) kind = 'fact';
         const subj = clean((f && f.subj) || '', 12);
         let res = { ok: false, reason: 'not-run' };
-        try { res = await remember(root, sc, { text, kind, subj }); } catch (e) { res = { ok: false, reason: e instanceof Error ? e.message : String(e) }; }
+        try { res = await remember(root, sc, { text, kind, subj, srcMsgId: lastMsgId }); } catch (e) { res = { ok: false, reason: e instanceof Error ? e.message : String(e) }; }
         facts.push({ text, kind, subj, ok: !!(res && res.ok), deduped: !!(res && /dedup/i.test(String(res.reason || ''))) });
       }
     }

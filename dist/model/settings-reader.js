@@ -4,10 +4,107 @@
  * 从 ~/.dsh/settings.yaml 中读取模型配置信息。
  * 只读，不修改 settings.yaml。
  */
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { homedir } from 'node:os';
 import yaml from 'js-yaml';
+import { dshHomeCandidates } from '../shared/paths.js';
+
+/**
+ * 读 settings.yaml，并兼容 DSH 内核的「改名 + 搬家」行为。
+ *
+ * 2026-12-04（别的用户反馈的 bug）：DSH 内核每次启动会把 settings.yaml 改名成
+ * settings.yaml.imported 再写一份新的；只认 settings.yaml 的插件就读不到
+ * im-qqbot.groupAdmin，owner/群管权限整体失效。
+ * 另一处变化：DSH 0.14 起设置根从 ~/.dsh 搬到 %APPDATA%/dsh-desktop/harness，
+ * 只认 ~/.dsh 的读法在新版上同样读不到。
+ *
+ * 现在的做法：把所有候选目录（paths.js dshHomeCandidates + DSH_CONFIG_DIR）里的
+ * settings.yaml / settings.yaml.imported / settings.imported / settings.yml 全收进来，
+ * 按文件修改时间从新到旧合并（新的优先，旧的只补缺的键）。
+ * 改名不改 mtime，所以「刚写的新 settings.yaml」自然排在「被改名的旧 .imported」前面。
+ */
+export function settingsDir() {
+    // 目录本身也可能被宿主改：DSH_HOME / DSH_CONFIG_DIR 优先，其次 ~/.dsh。
+    const env = process.env;
+    const dir = String(env.DSH_HOME || env.DSH_CONFIG_DIR || '').trim();
+    if (dir)
+        return dir;
+    const cands = dshHomeCandidates();
+    for (const c of cands) {
+        try {
+            if (existsSync(c))
+                return c;
+        }
+        catch { /* ignore */ }
+    }
+    return cands[0] || resolve('.');
+}
+/** 所有候选目录（按新→旧），显式指定的环境变量排最前 */
+function settingsDirs() {
+    const out = [];
+    const push = (p) => {
+        const v = String(p || '').trim();
+        if (v && !out.includes(v))
+            out.push(v);
+    };
+    push(process.env.DSH_CONFIG_DIR);
+    push(process.env.DSH_HOME);
+    for (const c of dshHomeCandidates())
+        push(c);
+    push(settingsDir());
+    return out;
+}
+const SETTINGS_NAMES = ['settings.yaml', 'settings.yaml.imported', 'settings.imported', 'settings.yml'];
+/** 收集现存候选文件，按 mtime 新→旧 */
+function settingsFiles() {
+    const list = [];
+    const seen = new Set();
+    for (const dir of settingsDirs()) {
+        for (const name of SETTINGS_NAMES) {
+            const f = resolve(dir, name);
+            if (seen.has(f))
+                continue;
+            seen.add(f);
+            try {
+                if (!existsSync(f))
+                    continue;
+                list.push({ f, mtime: statSync(f).mtimeMs || 0 });
+            }
+            catch { /* 没权限 → 跳过 */ }
+        }
+    }
+    list.sort((a, b) => b.mtime - a.mtime);
+    return list.map((x) => x.f);
+}
+function readSettingsMerged() {
+    const files = settingsFiles();
+    let merged = null;
+    let found = false;
+    for (const f of files) {
+        try {
+            const j = yaml.load(readFileSync(f, 'utf8'));
+            if (!j || typeof j !== 'object')
+                continue;
+            found = true;
+            merged = merged ? mergeFill(merged, j) : j;
+        }
+        catch { /* 单个文件坏了不影响其它候选 */ }
+    }
+    return found ? merged : null;
+}
+
+/** 深合并：a 已有的键优先，b 只补 a 缺的（所以 settings.yaml 优先于 .imported） */
+function mergeFill(a, b) {
+    if (!a || typeof a !== 'object' || !b || typeof b !== 'object' || Array.isArray(a) || Array.isArray(b))
+        return a;
+    for (const [k, v] of Object.entries(b)) {
+        if (a[k] === undefined)
+            a[k] = v;
+        else if (a[k] && typeof a[k] === 'object' && v && typeof v === 'object')
+            mergeFill(a[k], v);
+    }
+    return a;
+}
 export class SettingsReader {
     /** settings.yaml 缓存 */
     settingsCache;
@@ -85,13 +182,7 @@ export class SettingsReader {
         if (!fresh && this.settingsCache !== undefined)
             return this.settingsCache;
         try {
-            const settingsPath = resolve(homedir(), '.dsh', 'settings.yaml');
-            if (!existsSync(settingsPath)) {
-                this.settingsCache = null;
-                return null;
-            }
-            const content = readFileSync(settingsPath, 'utf8');
-            this.settingsCache = yaml.load(content);
+            this.settingsCache = readSettingsMerged();
             return this.settingsCache;
         }
         catch {

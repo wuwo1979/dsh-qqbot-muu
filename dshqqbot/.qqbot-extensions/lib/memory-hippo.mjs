@@ -205,6 +205,19 @@ export async function hippoRecall(dataRoot, scope, queryText, cfg = loadConfig(d
     if (x.why.includes('gist')) x.rel = Math.max(x.rel, 0.6);
   }
 
+  // 置顶（2026-12-03 主人口径）：同一件事的多个版本，新的必须排在旧的上面；
+  // 旧版不删、不标过期，只是靠后 —— 供没有"最新"需求的场景溯源。
+  // 注意：MMR 会因两句几乎同义而惩罚后选的那条，所以先摆正新旧，再走 MMR。
+  {
+    const byId = new Map(list.map((x) => [x.id, x]));
+    for (const old of list) {
+      const newer = old.supersededBy ? byId.get(old.supersededBy) : null;
+      if (!newer) continue;
+      old.rel = old.rel * 0.8;
+      newer.rel = Math.max(newer.rel, Math.min(1, old.rel + 0.05));
+    }
+  }
+
   // MMR：先挑最相关，再挑「既相关又不重复」的（模式分离）
   const picked = [];
   const rest = list.slice();
@@ -248,6 +261,11 @@ export async function hippoRecall(dataRoot, scope, queryText, cfg = loadConfig(d
       ent: num(x.ent),
       why: x.why,
       mmr: x.mmr,
+      // 置顶/溯源字段透传（面板与注入块要能看出"这条是更新版/被谁接上"）
+      priority: num(x.priority),
+      pinnedAt: num(x.pinnedAt),
+      supersedes: String(x.supersedes || ''),
+      supersededBy: String(x.supersededBy || ''),
     });
   }
   return out;

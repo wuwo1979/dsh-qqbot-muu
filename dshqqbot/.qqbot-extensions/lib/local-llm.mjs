@@ -311,6 +311,11 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
     const msgs = Array.isArray(messages) ? messages : [];
     const temp = typeof temperature === 'number' ? temperature : c.temperature;
     const cap = typeof maxTokens === 'number' ? maxTokens : c.maxTokens;
+    // ★ 2026-12-02 修（本地代答"永远空回复"）：Strata/qwen3.6 默认开思考，
+    //   48 token 全被 reasoning 吃掉 → content 空 → local-answer 判 'empty' 回落云端。
+    //   本机端点(127.0.0.1/localhost)一律显式关思考；云端点不加这两个字段(严格的服务会 400)。
+    const localEndpoint = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/)/i.test(String(c.baseUrl || ''));
+    const noThink = localEndpoint ? { enable_thinking: false, chat_template_kwargs: { enable_thinking: false } } : {};
     // OpenAI 兼容端（Strata 8080 / vLLM / LM Studio / 中转）走 /v1/chat/completions；
     // 老的 Ollama 路径保持原样，两边字段名不同但都只依赖 Node 自带 fetch。
     const body = oa
@@ -321,12 +326,18 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
           temperature: temp,
           top_p: c.topP,
           max_tokens: cap,
+          ...noThink,
           ...(format === 'json' ? { response_format: { type: 'json_object' } } : {}),
         }
       : {
           model: wantModel,
           messages: msgs,
           stream: false,
+          // ★ 2026-12-03（换默认本地模型那天踩的）：qwen3 系（含 huihui abliterated）
+          //   默认先"想"一大段，48 token 全被 thinking 吃光 → content 空 → 本地代答永远
+          //   判 empty 回落云端。Ollama 认 think:false，但对 llama 系模型传它会报错，
+          //   所以只对会思考的模型开。
+          ...(/qwen3|qwq|huihui|deepseek|r1/i.test(wantModel) ? { think: false } : {}),
           // Ollama 的结构化输出：写脚本时传 'json'，解析成功率明显高
           ...(format ? { format } : {}),
           // ★ 2026-10-26：不再无条件常驻。没被 pin → '0'（显存立刻释放），

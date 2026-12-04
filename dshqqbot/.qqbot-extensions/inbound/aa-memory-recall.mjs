@@ -59,6 +59,8 @@ import { loreFor } from '../lib/lore-core.mjs';
 // 印象卡 + 心情 + 关系温度：让"对熟人更熟、今天状态不同"能被主模型看见
 // 2026-10-23：印象卡与熟识度在底层统一成 persona.fam:<senderId>，注入只留一个 [印象] 块
 import { familiarityBlockFor, moodBlockFor, getPersonaValue } from '../lib/profile-core.mjs';
+// scope / subj 统一口径（与 outbound/memory-agent、tools/memory 共用一份实现）
+import { scopeOfMessage, subjOfMessage } from '../lib/scope-util.mjs';
 // 记忆轨迹：给浮窗「记忆」页显示召回/整理是否真的跑了
 import { trace as traceMemory } from '../lib/memory-trace.mjs';
 // 反重复：把她刚说过的几句附在后面（AI 味最大来源就是重复）
@@ -171,12 +173,9 @@ function dataRootOf(cfg) {
   return (cfg && cfg.dataRoot) || __repoRoot() + "/dshqqbot";
 }
 
-/** 会话作用域：群按群 openid，私聊按用户 openid */
+/** 会话作用域：群按群 openid，私聊按用户 openid（唯一口径见 lib/scope-util.mjs） */
 function scopeOf(ctx) {
-  const m = ctx?.message || {};
-  if (m.groupOpenid) return 'group:' + m.groupOpenid;
-  if (m.senderId) return 'c2c:' + m.senderId;
-  return '';
+  return scopeOfMessage(ctx?.message);
 }
 
 /** 注入量埋点（与微信侧 contextChars 对等）：只写字数/预算，不写消息内容与原始 scope */
@@ -189,8 +188,13 @@ function meterInject(dataRoot, scope, chars, dropped) {
   } catch { /* 统计失败绝不影响聊天 */ }
 }
 
-/** 归一化：去 @、去空白、去标点，只留汉字/字母/数字 —— 用于自匹配判重 */
-function normText(s) {
+/** 溯源用：各宿主/各版本的消息号字段名不一致，挨个兜一遍 */
+function msgIdOf(m) {
+  if (!m || typeof m !== 'object') return '';
+  return String(m.msgId ?? m.msg_id ?? m.messageId ?? m.message_id ?? m.id ?? '').slice(0, 96);
+}
+
+/** 归一化：去 @、去空白、去标点，只留汉字/字母/数字 —— 用于自匹配判重 */function normText(s) {
   return String(s || '')
     .replace(/<@[^>]*>/g, '')
     .replace(/[\s\u3000]+/g, '')
@@ -754,7 +758,11 @@ export async function onInbound(ctx, next) {
       await remember(dataRoot, scope, {
         text: original.slice(0, 200),
         kind: 'event',
-        subj: String(ctx?.message?.senderName || ctx?.message?.senderId || ''),
+        // subj 只写"人名"：以前兜底写 senderId，库里就多出 82 条主体是 32 位 openid 的记忆，
+        // 面板按主体统计时看起来像"记到别人名下"。拿不到真名就留空（空比错好）。
+        subj: subjOfMessage(ctx?.message),
+        // 溯源：记住这句话是从哪条原始消息来的（不同宿主字段名不一样，挨个兜）
+        srcMsgId: msgIdOf(ctx?.message),
       }, cfg);
     } catch (e) {
       ctx?.logger?.debug?.(`[memory] 沉淀失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);

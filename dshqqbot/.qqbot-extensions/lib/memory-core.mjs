@@ -15,7 +15,6 @@
 import { existsSync, readFileSync, appendFileSync, writeFileSync, mkdirSync, renameSync, statSync, readdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { findPluginDir } from './plugin-dir.mjs';
-import { isPrivateScope } from './private-guard.mjs';
 
 // ── 参数（可被 memory-config.json 覆盖）────────────────────────────────
 const DEFAULTS = {
@@ -278,8 +277,7 @@ function lexOverlap(qUnits, text) {
  * 给当前消息召回 topK 条记忆。返回 [{ text, score, kind, ts }]。
  */
 export async function recall(dataRoot, scope, queryText, cfg = CONFIG) {
-  // 私聊护城河（2026-11-16）：人和家人的私人对话只在 private-chat.db，不进常规记忆
-  if (isPrivateScope(scope)) return [];
+  // 2026-12-04：与 memory-db 后端保持一致 —— 家人私聊已经允许整理/召回（主人选定）
   const q = String(queryText || '').trim();
   if (q.length < 2) return [];
   const items = loadMemories(dataRoot, scope, cfg);
@@ -506,7 +504,9 @@ export function digestScope(dataRoot, scope, cfg = CONFIG) {
 
   const from = new Date(batch[0].ts).toISOString().slice(5, 16).replace('T', ' ');
   const to = new Date(batch[batch.length - 1].ts).toISOString().slice(5, 16).replace('T', ' ');
-  const text = `（${from}~${to} 群里的 ${batch.length} 条消息，主要围绕）` + picked.map((p) => p.text).join('；');
+  // 摘要前缀按 scope 说人话：私聊里写"群里的"会让主人以为串号了（实际是本 scope 的 event）
+  const where = String(scope || '').startsWith('group:') ? '群里' : '这段对话里';
+  const text = `（${from}~${to} ${where}的 ${batch.length} 条消息，主要围绕）` + picked.map((p) => p.text).join('；');
 
   // 直接写一条 summary（不走去重：摘要本来就该独立存在）
   const entry = {

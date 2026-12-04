@@ -69,7 +69,9 @@ def gpu_temp():
 
 
 def cool_down(idle_temp=55):
-    """任务结束回归：风扇回自动 + 卸模型 + 等降温。"""
+    """任务结束回归：默认**不碰风扇**（只有显式开了 QQBOT_FAN_TASK 才成对恢复）。"""
+    if os.environ.get("QQBOT_FAN_TASK", "") not in ("1", "true", "yes", "on"):
+        return
     import subprocess
     script = os.path.join(ROOT, "scripts", "gpu-mode.py")
     if not os.path.exists(script):
@@ -83,7 +85,12 @@ def cool_down(idle_temp=55):
 
 
 def task_boost():
-    """任务开始：能提风扇就提（Afterburner），提不了就只提示散热。"""
+    """任务开始：**默认不动风扇**（2026-12-02 主人反馈：空转风扇很吵，别替他做决定）。
+
+    需要拉高风扇时显式给环境变量 QQBOT_FAN_TASK=1（或在自己脚本里先跑 fan-mode.py --task）。
+    """
+    if os.environ.get("QQBOT_FAN_TASK", "") not in ("1", "true", "yes", "on"):
+        return
     import subprocess
     script = os.path.join(ROOT, "scripts", "gpu-mode.py")
     if not os.path.exists(script):

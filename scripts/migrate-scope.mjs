@@ -45,6 +45,7 @@ const __repoRoot = (() => {
 
 import { existsSync, copyFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
