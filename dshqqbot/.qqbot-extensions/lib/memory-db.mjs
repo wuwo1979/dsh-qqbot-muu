@@ -1,4 +1,5 @@
 import { existsSync as __existsSync } from 'node:fs'
+import { sanitizeForStore } from './sensitive.mjs';
 const __repoRoot = (() => {
   let cached = ''
   const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
@@ -1138,7 +1139,7 @@ export function cleanMemText(text) {
 }
 
 export async function remember(dataRoot, scope, { text, kind = 'fact', subj = '', srcMsgId = '' } = {}, cfg = CONFIG) {
-  const t = cleanMemText(text).slice(0, 300);
+  const t = sanitizeForStore(cleanMemText(text)).slice(0, 300);
   if (t.length < 2) return { ok: false, reason: 'too-short' };
 
   const h = handle(dataRoot);

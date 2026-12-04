@@ -58,3 +58,23 @@ export function isOwnerId(id) {
   const s = String(id || '').trim();
   return Boolean(s) && ownerIds().has(s);
 }
+
+/**
+ * 入库前清洗（2026-12-04）：遮码只保护"显示"，密码/验证码/密钥这类**根本没有记忆价值**的
+ * 字符串不该被长期保存 —— 一旦落库，面板、备份、导出、模型上下文全是风险点。
+ * 所以这里只削"秘密本身"（密码/口令/验证码/密钥/token/cookie），
+ * 手机号、地址、人名等有语义的字段保持原样（那些靠显示层按身份遮蔽，主人仍可看全）。
+ */
+const STORE_SECRET_PATTERNS = [
+  { re: /((?:密码|口令|验证码|支付密码)\s*(?:是|为|[:：=])?\s*)\S{4,}/g, to: '$1（略）' },
+  { re: /\b(?:sk|ghp|gho|ghu|ghs|github_pat|npm|xoxb)[-_][A-Za-z0-9_-]{12,}/g, to: '（密钥略）' },
+  { re: /((?:token|cookie|secret|passwd|password)\s*[:：=]\s*)\S{6,}/gi, to: '$1（略）' },
+];
+
+export function sanitizeForStore(text) {
+  let s = String(text || '');
+  for (const p of STORE_SECRET_PATTERNS) {
+    try { s = s.replace(p.re, p.to); } catch { /* 运行时限制，跳过 */ }
+  }
+  return s;
+}
