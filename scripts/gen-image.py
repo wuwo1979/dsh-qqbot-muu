@@ -21,6 +21,20 @@ import time
 import urllib.parse
 import urllib.request
 
+# 画风配方（2026-12-05 浅川. 日系细线稿搬运）：--style <id> → suffix()/loras()/params()
+import importlib.util as _ilu
+_sr_spec = _ilu.spec_from_file_location("qqbot_style_recipes",
+                                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "style-recipes.py"))
+if _sr_spec:
+    try:
+        _sr_mod = _ilu.module_from_spec(_sr_spec)
+        _sr_spec.loader.exec_module(_sr_mod)
+    except Exception as _e:
+        _sr_mod = None
+        print("[gen-image] style-recipes 没读: %s" % _e)
+else:
+    _sr_mod = None
+
 HOST = os.environ.get("COMFY_URL", "http://127.0.0.1:8191")
 OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,6 +66,22 @@ MODELS = {
                 "te": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
                 "vae": "qwen_image_vae.safetensors",
                 "steps": 20, "cfg": 2.5, "shift": 3.1, "w": 1024, "h": 1024},
+    # SD 系（2026-12-06）：动漫底模 + 线稿 LoRA 的路线，与 FLUX 做同提示词 A/B。
+    # 本机现成只有 Counterfeit SD1.5；要跑 SDXL 把 ckpt 换成 SDXL 底模名即可（同一张节点图）。
+    "sd15":    {"arch": "sd", "ckpt": "Counterfeit-V3.0_fix_fp16.safetensors",
+                "steps": 28, "cfg": 7.0, "w": 832, "h": 480},
+    # SDXL 动漫（2026-12 下载）：官方底模 + 社区调优版，分辨率按 SDXL bucket 走 1344×768
+    "illustrious": {"arch": "sd", "ckpt": "Illustrious-XL-v2.0.safetensors",
+                    "steps": 30, "cfg": 5.5, "w": 1344, "h": 768},
+    "animagine":   {"arch": "sd", "ckpt": "animagine-xl-4.0-opt.safetensors",
+                    "steps": 28, "cfg": 5.0, "w": 1344, "h": 768},
+    # kontext（2026-12-06 新增）：**唯一能锁角色的档位**。纯文生图每镜都会重新"发明"一个
+    # 角色（服装/发饰/尾巴位置每张不同），kontext 走参考图编辑，角色从设定图继承。
+    # 参数照官方 templates/flux_kontext_dev_basic.json：20 步 / cfg 1 / euler+simple / guidance 2.5。
+    # 输出尺寸由**参考图**决定（FluxKontextImageScale 会贴到最近的偏好分辨率，
+    # 16:9 参考图 → 1392×752），所以 --w/--h 在这个档位不生效。
+    "kontext": {"arch": "kontext", "unet": "flux1-kontext-dev-Q6_K.gguf", "t5": T5_Q8,
+                "steps": 20, "guidance": 2.5, "w": 1392, "h": 752},
 }
 
 
@@ -185,8 +215,33 @@ def free_ollama():
         pass
 
 
+def build_sd_workflow(prompt, neg, w, h, steps, seed, cfg, ckpt):
+    """SD1.5 / SDXL 单 checkpoint 文生图（最朴素的官方链路，不加花活）。
+
+    为什么要它（2026-12-06）：画风要的是「日系细线稿 + 硬 cel」，FLUX 系给的是厚涂/电影感；
+    SD 系动漫底模 + 线稿 LoRA 才是那条视频的路子。先接进来做同提示词 A/B，别嘴上判生死。
+
+    节点：CheckpointLoaderSimple → CLIPTextEncode(±) → EmptyLatentImage → KSampler → VAEDecode → SaveImage
+    """
+    return {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": prompt}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": neg}},
+        "4": {"class_type": "EmptyLatentImage",
+              "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "5": {"class_type": "KSampler",
+              "inputs": {"model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0],
+                         "latent_image": ["4", 0], "seed": seed, "steps": steps,
+                         "cfg": cfg, "sampler_name": "euler_ancestral", "scheduler": "normal",
+                         "denoise": 1.0}},
+        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+        "7": {"class_type": "SaveImage",
+              "inputs": {"images": ["6", 0], "filename_prefix": "qqbot/sd"}},
+    }
+
+
 def build_workflow(prompt, neg, w, h, steps, seed, cfg, unet, guidance=0.0, t5=T5_Q5,
-                   init_name="", denoise=1.0):
+                   init_name="", denoise=1.0, loras=None):
     wf = {
         "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}},
         "2": {"class_type": "DualCLIPLoaderGGUF",
@@ -218,11 +273,28 @@ def build_workflow(prompt, neg, w, h, steps, seed, cfg, unet, guidance=0.0, t5=T
         wf["12"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["11", 0], "vae": ["3", 0]}}
         wf["7"]["inputs"]["latent_image"] = ["12", 0]
         wf["7"]["inputs"]["denoise"] = float(denoise)
+    return _with_loras(wf, loras, model_node="1", sampler_node="7")
+
+
+def _with_loras(wf, loras, model_node="1", sampler_node="7"):
+    """画风里配 LoRA 时接串 LoraLoader（loras 名 = .models/image/loras/ 下的文件名，extra_model_paths 已映射）。"""
+    prev = [model_node, 0]
+    nid = max(int(k) for k in wf) + 1
+    for item in (loras or []):
+        wf[str(nid)] = {"class_type": "LoraLoader",
+                        "inputs": {"model": prev, "clip": ["2", 0],
+                                   "lora_name": item["name"],
+                                   "strength_model": float(item.get("strength", 1.0)),
+                                   "strength_clip": float(item.get("strength", 1.0))}}
+        wf[sampler_node]["inputs"]["model"] = [str(nid), 0]
+        prev = [str(nid), 1]
+        nid += 1
     return wf
 
 
 def build_qwen_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae, shift=3.1,
-                        init_name="", denoise=1.0):
+                        init_name="", denoise=1.0, loras=None,
+                        hires=0.0, hires_denoise=0.4, hires_steps=0):
     """Qwen-Image-2512（DiT，20B）：UNET(GGUF) + qwen2.5-vl 文本塔 + qwen_image vae。
 
     与 FLUX 的差别（别照抄 FLUX 那套）：
@@ -231,7 +303,7 @@ def build_qwen_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae, shif
       · cfg 走真 classifier-free（2.5~3.0），**不用** FluxGuidance
       · 负向一般留空即可；中文提示词原生支持，不用硬翻英文
     """
-    return {
+    wf = {
         "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}},
         "2": {"class_type": "CLIPLoader",
               "inputs": {"clip_name": te, "type": "qwen_image", "device": "default"}},
@@ -251,6 +323,75 @@ def build_qwen_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae, shif
         "10": {"class_type": "SaveImage",
                "inputs": {"images": ["9", 0], "filename_prefix": "qqbot/gen"}},
     }
+    wf = _with_loras(wf, loras, model_node="1", sampler_node="8")
+    if hires and hires > 1.0:
+        # hires fix：先把 latent 放大，再用低 denoise 精修一遍 —— 细节是真加出来，
+        # 不是把 720p 硬拉大（那只会糊）。Qwen-Image 在 2x 精修时 denoise 0.35~0.45 最稳。
+        wf["11"] = {"class_type": "LatentUpscaleBy",
+                    "inputs": {"samples": ["8", 0], "upscale_method": "nearest-exact",
+                               "scale_by": float(hires)}}
+        wf["12"] = {"class_type": "KSampler",
+                    "inputs": {"model": ["7", 0], "positive": ["4", 0], "negative": ["5", 0],
+                               "latent_image": ["11", 0], "seed": seed,
+                               "steps": int(hires_steps or steps),
+                               "cfg": cfg, "sampler_name": "euler", "scheduler": "simple",
+                               "denoise": float(hires_denoise)}}
+        wf["9"]["inputs"]["samples"] = ["12", 0]
+    return wf
+
+
+def build_kontext_workflow(prompt, ref_names, steps, seed, guidance, unet, t5=T5_Q8):
+    """FLUX.1 Kontext dev 参考图编辑 —— 节点图照抄官方模板，不自己发明。
+
+    官方 templates/flux_kontext_dev_basic.json（Comfy-Org/workflow_templates）的链路：
+        UNETLoader → KSampler.model
+        DualCLIPLoader → CLIPTextEncode(prompt)
+          ├─ ConditioningZeroOut → KSampler.negative
+          └─ ReferenceLatent(conditioning=文本, latent=参考图VAE) → FluxGuidance(2.5) → KSampler.positive
+        LoadImage → FluxKontextImageScale → VAEEncode → KSampler.latent_image（denoise=1）
+        KSampler(20 步 / cfg 1 / euler / simple) → VAEDecode → SaveImage
+
+    两个必须照抄的细节，抄错就不出图：
+      1. **negative 是文本条件的 ZeroOut**，不是再编码一遍空串；
+      2. **latent_image 用参考图的 latent**（不是空 latent），denoise=1.0 —— kontext 的
+         "画布"就是参考图，所以输出尺寸 = 参考图尺寸（经 FluxKontextImageScale 贴到偏好分辨率）。
+    多参考图：ReferenceLatent 支持串接（节点内部 append=True），每个参考图一条
+    LoadImage → Scale → VAEEncode → ReferenceLatent 链，条件依次往后串。
+    """
+    wf = {
+        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}},
+        "2": {"class_type": "DualCLIPLoaderGGUF",
+              "inputs": {"clip_name1": CLIP_L, "clip_name2": t5, "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+    }
+    prev_cond = ["4", 0]
+    first_latent = None
+    nid = 20
+    for ref in ref_names:
+        load_id, scale_id, enc_id, ref_id = (str(nid), str(nid + 1), str(nid + 2), str(nid + 3))
+        wf[load_id] = {"class_type": "LoadImage", "inputs": {"image": ref}}
+        wf[scale_id] = {"class_type": "FluxKontextImageScale", "inputs": {"image": [load_id, 0]}}
+        wf[enc_id] = {"class_type": "VAEEncode",
+                      "inputs": {"pixels": [scale_id, 0], "vae": ["3", 0]}}
+        wf[ref_id] = {"class_type": "ReferenceLatent",
+                      "inputs": {"conditioning": prev_cond, "latent": [enc_id, 0]}}
+        if first_latent is None:
+            first_latent = [enc_id, 0]
+        prev_cond = [ref_id, 0]
+        nid += 4
+    wf["10"] = {"class_type": "FluxGuidance",
+                "inputs": {"conditioning": prev_cond, "guidance": guidance}}
+    wf["11"] = {"class_type": "KSampler",
+                "inputs": {"model": ["1", 0], "positive": ["10", 0], "negative": ["5", 0],
+                           "latent_image": first_latent, "seed": seed, "steps": steps,
+                           "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
+                           "denoise": 1.0}}
+    wf["12"] = {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["3", 0]}}
+    wf["13"] = {"class_type": "SaveImage",
+                "inputs": {"images": ["12", 0], "filename_prefix": "qqbot/gen"}}
+    return wf
 
 
 def _with_img2img(wf, init_name, denoise, latent_node="6", sampler_node="8", vae_node="3", encode_id="11", load_id="12"):
@@ -281,7 +422,15 @@ def main():
                     help="FLUX dev 的 FluxGuidance 强度，默认 3.5（schnell 不用）")
     ap.add_argument("--seed", type=int, default=-1)
     ap.add_argument("--init", default="", help="img2img 底图（本机路径）；用于同一角色换衣服/加细节")
+    ap.add_argument("--ref", default="", help="kontext 参考图（本机路径，逗号分隔多张）；"
+                                              "第一张决定输出尺寸，角色设定图放第一张")
     ap.add_argument("--denoise", type=float, default=0.55, help="img2img 改动幅度：0.35 只修细节，0.6 换衣服，0.8 接近重画")
+    ap.add_argument("--hires", type=float, default=0.0, help="hires fix 放大倍数（2=两倍边长；0=不做）")
+    ap.add_argument("--hires-denoise", type=float, default=0.4, help="hires 精修的 denoise（0.35~0.45 最稳）")
+    ap.add_argument("--hires-steps", type=int, default=0, help="hires 精修步数，0=同主步数")
+    ap.add_argument("--style", default="", help="画风配方（style-recipes.py list 里看 id；suffix+LoRA+参数建议一起接）")
+    ap.add_argument("--anime", default=None, help="配方里 <{anime}> 占位填（默认配方里的 defaults，如 Bocchi the Rock!)")
+    ap.add_argument("--studio", default=None, help="配方里 <{studio}> 占位填（默认 CloverWorks)")
     ap.add_argument("--start", action="store_true")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--timeout", type=int, default=600)
@@ -290,21 +439,50 @@ def main():
     a = ap.parse_args()
 
     prof = MODELS[a.model]
+    # 画风配方：suffix 拼到 prompt 里照抄，loras 接 workflow 里，params 只填没显式给时（显式 CLI 优先）
+    recipe_loras = []
+    if a.style:
+        if _sr_mod is None:
+            print("[gen-image] style-recipes.py 没可用，--style 跳过")
+            return 8
+        rsuf = _sr_mod.suffix(a.style, a.anime, a.studio)
+        rp = _sr_mod.params(a.style)
+        rl = _sr_mod.loras(a.style)
+        if rsuf is None:
+            print("[gen-image] 配方没找到: %s（style-recipes.py list 里看）" % a.style)
+            return 8
+        if rsuf:
+            a.prompt = (a.prompt + " " + rsuf).strip()
+        if not a.negative and rp.get("negative"):
+            a.negative = rp["negative"]
+        recipe_loras = rl
+        if not a.steps and rp.get("steps"):
+            a.steps = int(rp["steps"])
+        if a.guidance <= 0 and rp.get("guidance"):
+            a.guidance = float(rp["guidance"])
+        if rp.get("model") and rp["model"] in MODELS:
+            prof = MODELS[rp["model"]]
     is_qwen = prof.get("arch") == "qwen"
-    is_dev = a.model != "schnell" and not is_qwen
+    is_kontext = prof.get("arch") == "kontext"
+    is_sd = prof.get("arch") == "sd"
+    is_dev = a.model != "schnell" and not is_qwen and not is_kontext and not is_sd
     if a.steps <= 0:
         a.steps = prof["steps"]
     if a.cfg <= 0:
-        # dev/krea 用 FluxGuidance（cfg 固定 1.0）；qwen 走真 CFG
-        a.cfg = 2.5 if is_qwen else 1.0
-    if a.guidance <= 0 and is_dev:
+        # dev/krea 用 FluxGuidance（cfg 固定 1.0）；qwen 走真 CFG；kontext 官方模板也是 cfg 1.0
+        a.cfg = 2.5 if is_qwen else (prof.get("cfg", 7.0) if is_sd else 1.0)
+    if a.guidance <= 0 and (is_dev or is_kontext):
         a.guidance = prof["guidance"]
     if a.w <= 0:
         a.w = prof["w"]
     if a.h <= 0:
         a.h = prof["h"]
-    unet = prof["unet"]
+    unet = prof.get("unet", "")
     t5 = a.t5 or prof.get("t5", "")
+    if is_kontext and not a.ref:
+        print("[gen-image] kontext 档必须给 --ref 参考图（角色设定图）；"
+              "纯文生图请用 --model krea")
+        return 2
 
     if a.status:
         ok = alive()
@@ -325,31 +503,63 @@ def main():
     free_ollama()
     task_boost()
     init_name = ""
-    if a.init:
-        # ComfyUI 的 LoadImage 只认它自己 input/ 目录里的文件名 → 先拷进去
-        src = os.path.abspath(a.init)
+    in_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "services", "comfyui", "ComfyUI", "input")
+
+    def _to_input(src, tag):
+        """ComfyUI 的 LoadImage 只认自己 input/ 目录里的文件名 → 先拷进去。"""
+        src = os.path.abspath(src)
         if not os.path.exists(src):
-            print("[gen-image] 底图不存在: %s" % src)
-            return 7
-        in_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                              "services", "comfyui", "ComfyUI", "input")
+            print("[gen-image] %s 不存在: %s" % (tag, src))
+            return None
         try:
             os.makedirs(in_dir, exist_ok=True)
-            init_name = "qqbot-init-" + os.path.basename(src).replace(" ", "_")
+            name = "qqbot-%s-%s" % (tag, os.path.basename(src).replace(" ", "_"))
             import shutil
-            shutil.copyfile(src, os.path.join(in_dir, init_name))
+            shutil.copyfile(src, os.path.join(in_dir, name))
+            return name
         except Exception as e:
-            print("[gen-image] 拷贝底图失败: %s" % e)
+            print("[gen-image] 拷贝 %s 失败: %s" % (tag, e))
+            return None
+
+    if a.init:
+        init_name = _to_input(a.init, "init")
+        if not init_name:
             return 7
-    # 底图尺寸优先：img2img 时 latent 来自底图，--w/--h 不生效（枚举值仍会打日志）
-    wf = (build_qwen_workflow(a.prompt, a.negative, a.w, a.h, a.steps, seed, a.cfg,
-                              unet, prof["te"], prof["vae"], prof.get("shift", 3.1))
-          if is_qwen else
-          build_workflow(a.prompt, a.negative, a.w, a.h, a.steps, seed, a.cfg, unet,
-                         a.guidance, t5))
-    wf = _with_img2img(wf, init_name, a.denoise,
-                       sampler_node="8" if is_qwen else "7",
-                       vae_node="3", encode_id="13", load_id="14")
+    ref_names = []
+    for i, r in enumerate([x.strip() for x in (a.ref or "").split(",") if x.strip()]):
+        nm = _to_input(r, "ref%d" % i)
+        if not nm:
+            return 7
+        ref_names.append(nm)
+    # 底图尺寸优先：img2img / kontext 时 latent 来自底图，--w/--h 不生效（枚举值仍会打日志）
+    if is_kontext:
+        wf = build_kontext_workflow(a.prompt, ref_names, a.steps, seed, a.guidance, unet, t5)
+    elif is_qwen:
+        wf = build_qwen_workflow(a.prompt, a.negative, a.w, a.h, a.steps, seed, a.cfg,
+                                 unet, prof["te"], prof["vae"], prof.get("shift", 3.1),
+                                 hires=a.hires, hires_denoise=a.hires_denoise,
+                                 hires_steps=a.hires_steps)
+    elif is_sd:
+        wf = build_sd_workflow(a.prompt, a.negative, a.w, a.h, a.steps, seed, a.cfg,
+                               prof["ckpt"])
+    else:
+        wf = build_workflow(a.prompt, a.negative, a.w, a.h, a.steps, seed, a.cfg, unet,
+                            a.guidance, t5)
+    if not is_kontext:
+        if is_sd:
+            # SD 的 VAE 在 CheckpointLoaderSimple 的第 3 个输出（index 2），
+            # 不能直接用通用 _with_img2img（那边写死 vae index 0 = MODEL，会 400）
+            if init_name:
+                wf["8"] = {"class_type": "VAEEncode",
+                           "inputs": {"pixels": ["9", 0], "vae": ["1", 2]}}
+                wf["9"] = {"class_type": "LoadImage", "inputs": {"image": init_name}}
+                wf["5"]["inputs"]["latent_image"] = ["8", 0]
+                wf["5"]["inputs"]["denoise"] = float(a.denoise)
+        else:
+            wf = _with_img2img(wf, init_name, a.denoise,
+                               sampler_node="8" if is_qwen else "7",
+                               vae_node="3", encode_id="13", load_id="14")
     cid = "gen-%d-%d" % (int(time.time()), random.randint(1000, 9999))
     resp = json.loads(http("/prompt", {"prompt": wf, "client_id": cid}).decode("utf-8"))
     pid = resp.get("prompt_id")

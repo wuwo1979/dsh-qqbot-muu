@@ -64,16 +64,19 @@ export function resolveGatewayKey(cfg) {
 }
 
 export const DEFAULT_CONFIG = Object.freeze({
-    enabled: false,
+    enabled: true,
     asr: false,
     ocr: false,
     tts: false,
-    llm: false,
+    llm: true,
     image: false,
     localaiUrl: 'http://127.0.0.1:8188',
     ollamaUrl: 'http://127.0.0.1:11434',
     strataUrl: 'http://127.0.0.1:8080/v1',
-    strataModel: 'qwen3.6-35b-a3b-ud-q4_k_xl',
+    strataModel: 'qwen4-35b-a3b-ud-fast',
+    // 被调用时自己不在（白天空闲卸载过）→ 用这个脚本拉起，再重试一次。
+    // 2026-12-05 修：之前 dsh 直接报 Connection error，就是因为没人负责"叫醒"。
+    strataStartCmd: 'F:\\qqbot\\services\\compute\\start_strata_qwen4_ud_fast.bat',
     gatewayUrl: 'http://127.0.0.1:8090/v1',
     // 2026-11-29 安全：不再把本地网关的 key 写死在包里（发布闸门会把它当成泄漏的云密钥）。
     //   留空 = 运行时自动读 QQBOT_GATEWAY_KEY 环境变量，或本机 services/gateway/clients.json
@@ -105,6 +108,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     ttsNeedVramMb: 7000,
     ttsIdleUnload: false,
     timeoutMs: 60000,
+    strataBootWaitMs: 180000,
+    llmModel: 'muu-8b-v7-q4:latest',
     heavyTimeoutMs: 300000,
     vramGuardNote: '显存守卫：Strata 35B 常驻约占 20.5G；TTS 约 5.2G、SD 约 3-6G，冲突时先 /tts/unload?kill=1 或停 strata，别和 35B 抢卡',
 });
@@ -639,6 +644,63 @@ function llmTimeout(opts) {
     return Number(opts?.timeoutMs) || Number(CFG.llmTimeoutMs) || CFG.timeoutMs;
 }
 
+/**
+ * 叫醒 Strata（Qwen4 常驻脚本）。
+ *
+ * 为什么需要：模型是"有需求才拉起、空闲就卸载"的（显存一共 22GB），
+ * 但 dsh 的本地调用是直连 8080 的，服务被卸载后它就只会报 Connection error。
+ * 这里在连接失败时拉一次启动脚本；3 分钟内只拉一次，避免每次失败都开一个进程。
+ */
+let _strataWakeAt = 0;
+async function wakeStrata() {
+    const cmd = String(CFG.strataStartCmd || '').trim();
+    if (!cmd) return false;
+    const now = Date.now();
+    if (now - _strataWakeAt < 180000) return false;
+    _strataWakeAt = now;
+    try {
+        // 不能 detached + start：Windows 上 detached 子进程会拥有自己的控制台，
+        // windowsHide 压不住，任务栏会弹黑窗（2026-12-05 wake-proxy 已踩过同一坑）。
+        spawn('cmd.exe', ['/c', cmd], {
+            stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true,
+        }).unref();
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * 等 Strata 真正可推理（冷启实测：fast 档约 110s，compact 约 45s）。
+ * 不能用 /v1/models：该路径由 8080 代理自己应答，引擎没加载完也返回 200，
+ * 会被误判成就绪，导致「本地失败回落云，引擎却在后台起来空转」。
+ * 这里发一次 max_tokens=1 的真实推理，能返回内容才算就绪。
+ */
+async function waitStrata(maxMs) {
+    const t0 = Date.now();
+    const budget = Math.max(5000, Number(maxMs) || 180000);
+    while (Date.now() - t0 < budget) {
+        const r = await request(`${CFG.strataUrl}/chat/completions`, {
+            method: 'POST',
+            ...jsonBody({
+                model: String(CFG.strataModel),
+                messages: [{ role: 'user', content: 'ping' }],
+                max_tokens: 1,
+                stream: false,
+                enable_thinking: false,
+                chat_template_kwargs: { enable_thinking: false },
+            }),
+            timeoutMs: 10000,
+        });
+        // 8080 在引擎加载期间会回 200 + 错误体，光看 ok 会再次误判；
+        // 必须拿到 choices[0].message 才算真正能推理。
+        const msg = r.json?.choices?.[0]?.message;
+        if (r.ok && msg && typeof msg.content === 'string') return { ok: true, ms: Date.now() - t0 };
+        await new Promise((res) => setTimeout(res, 3000));
+    }
+    return { ok: false, ms: Date.now() - t0 };
+}
+
 async function llmLocalai(prompt, opts) {
     const body = { prompt, max_tokens: Number(opts.maxTokens ?? 512) };
     if (opts.model) body.model = opts.model;
@@ -664,10 +726,23 @@ async function llmStrata(prompt, opts) {
         enable_thinking: false,
         chat_template_kwargs: { enable_thinking: false },
     };
-    const r = await request(`${CFG.strataUrl}/chat/completions`, {
+    const ask = () => request(`${CFG.strataUrl}/chat/completions`, {
         method: 'POST', ...jsonBody(body), timeoutMs: llmTimeout(opts),
     });
-    if (!r.ok) return { ...r, backend: 'strata', model };
+    let r = await ask();
+    let bootMs = 0;
+    // 2026-12-09 阶段 0：**默认不再"调用失败就冷启 20G 引擎"**。
+    //   老行为：连不上 → wakeStrata() → waitStrata(180s)，于是云端调一次 local_llm
+    //   就可能白等 3 分钟，或在宿主工具超时后"云端自己答一遍 + 本地稍后再做一遍"
+    //   （doc: docs/arch-v3/00-stage0-audit.md §3.8④）。
+    //   现在只有显式 allowColdStart:true（=调用方明确要求付冷启成本）才允许拉起，
+    //   否则直接返回连接失败，由调用方（云端）自己决定怎么办。
+    if (!r.ok && opts.allowColdStart === true && (await wakeStrata())) {
+        const w = await waitStrata(Number(CFG.strataBootWaitMs) || 180000);
+        bootMs = w.ms;
+        if (w.ok) r = await ask();
+    }
+    if (!r.ok) return { ...r, backend: 'strata', model, bootMs };
     const j = r.json || {};
     const msg = j?.choices?.[0]?.message || {};
     const text = String(msg.content ?? '');
@@ -676,7 +751,7 @@ async function llmStrata(prompt, opts) {
             backend: 'strata', model, ms: r.ms, usage: j.usage,
         });
     }
-    return { ok: true, backend: 'strata', model, text, usage: j.usage, ms: r.ms };
+    return { ok: true, backend: 'strata', model, text, usage: j.usage, ms: r.ms, bootMs };
 }
 
 /** 网关 8090：OpenAI 兼容聚合（local-first + 配额），模型名默认 local-auto */
@@ -705,14 +780,18 @@ async function llmGateway(prompt, opts) {
 async function llmOllama(prompt, opts) {
     const model = opts.model || CFG.llmModel;
     if (!model) return err('bad_arg', 'ollama 需要指定模型（localModels.llmModel 或调用参数 model）', { backend: 'ollama' });
-    const body = { model, prompt, stream: false, options: { num_predict: Number(opts.maxTokens ?? 512) } };
+    const body = { model, prompt, stream: false, think: false, options: { num_predict: Number(opts.maxTokens ?? 512), repeat_penalty: 1.15 } };
     const r = await request(`${CFG.ollamaUrl}/api/generate`, {
         method: 'POST', ...jsonBody(body), timeoutMs: llmTimeout(opts),
     });
     if (!r.ok) return { ...r, backend: 'ollama' };
     const j = r.json || {};
-    const text = String(j.response ?? '');
-    if (!text.trim()) return err('empty_content', 'ollama 返回空文本', { backend: 'ollama', model, ms: r.ms });
+    const raw = String(j.response ?? '');
+    // 8B 陪伴模型会先吐 <think>…</think>，不剥掉会把思考过程当回答发出去
+    let text = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    // 未闭合的 <think> 说明思维链吃光了 token、还没开始回答，按失败处理让它降级
+    if (/^<think>/i.test(text)) text = '';
+    if (!text) return err('empty_content', 'ollama 返回空文本（think 未闭合或只输出了思维链）', { backend: 'ollama', model, ms: r.ms, raw: raw.slice(0, 120) });
     return { ok: true, backend: 'ollama', model, text, ms: r.ms };
 }
 
@@ -727,7 +806,9 @@ export async function localLlm(prompt, opts = {}) {
     const p = String(prompt || '').trim();
     if (!p) return err('bad_arg', 'prompt 不能为空');
     const backend = String(opts.backend || CFG.llmBackend || 'auto').toLowerCase();
-    const chain = backend === 'auto' ? ['localai', 'strata', 'gateway', 'ollama'] : [backend];
+    // 交互链路优先 8B：22G 卡上 35B 会溢出换页（实测 1~2 token 要 58~118s），
+    // 8B 实测 87 tok/s、显存 6G，才扛得住聊天/定时问候。35B 留给能等的批量任务。
+    const chain = backend === 'auto' ? ['ollama', 'localai', 'strata', 'gateway'] : [backend];
     const attempts = [];
     for (const b of chain) {
         let r;
@@ -1353,10 +1434,14 @@ export function buildLocalModelTools(defineTool, opts = {}) {
             backend: { type: 'string', enum: ['auto', 'localai', 'strata', 'gateway', 'ollama'], description: '指定后端（默认 auto 依次试）' },
             model: { type: 'string', description: '指定模型名（ollama 必填；gateway 默认 local-auto；留空用配置）' },
             maxTokens: { type: 'number', description: '最多生成 token，默认 512' },
-            timeoutMs: { type: 'number', description: '超时毫秒（默认 120000，35B 冷启要等）' },
+            timeoutMs: { type: 'number', description: '超时毫秒（默认 120000）' },
+            allow_cold_start: { type: 'boolean', description: '默认 false：本地模型凉着就直接返回失败，不自作主张冷启（冷启约 70s）。只有明确要等本地算力时才传 true' },
         },
         async (a) => {
-            const r = await localLlm(a.prompt, { backend: a.backend, model: a.model, maxTokens: a.maxTokens, timeoutMs: a.timeoutMs });
+            const r = await localLlm(a.prompt, {
+                backend: a.backend, model: a.model, maxTokens: a.maxTokens, timeoutMs: a.timeoutMs,
+                allowColdStart: a.allow_cold_start === true,
+            });
             if (!r.ok) return r;
             const txt = String(r.text || '').trim();
             return { ok: true, msg: `[${r.backend}${r.model ? `/${r.model}` : ''} ${r.ms}ms] ${txt || '（空回复）'}` };

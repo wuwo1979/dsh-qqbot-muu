@@ -27,18 +27,30 @@ from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType as QT, GGUFValueTy
 QK = QT.Q8_0
 QS = QT.Q8_0
 
+# 2026-12-05 修：原来 --qtype 只认 Q8_0，其余一律落成 Q4_0 —— 所谓"Q4_K_M"其实是 Q4_0，
+# 质量崩掉（鲸鲸×40）就是它。现在按 llama.cpp 的 K 系列规则映射：
+# Q4_K_M / Q5_K_M 的 _M 指"敏感层用更高的 Q6_K"，其余用主体类型。
+K_MIX = {
+    'Q4_K_M': (QT.Q4_K, QT.Q6_K),
+    'Q5_K_M': (QT.Q5_K, QT.Q6_K),
+    'Q6_K': (QT.Q6_K, QT.Q6_K),
+}
+# llama.cpp 里这几个张量对量化最敏感（attention value / ffn_down / 输出层 / 词嵌入）
+SENSITIVE = ('attn_v', 'ffn_down', 'output.weight', 'token_embd')
 
-def pick_qtype(name: str, data: np.ndarray, qt: QT = QT.Q8_0) -> QT | None:
+
+def pick_qtype(name: str, data: np.ndarray, qt: QT = QT.Q8_0, qhi: QT | None = None) -> QT | None:
     """返回量化类型；None 表示保持原样（norm 这类 1D 权重）。
 
-    可选 Q8_0（默认，8.7GB，质量≈f16）或 Q4_0（4.6GB，给 16G 内存的
-    核显笔记本用）。Q4_K/Q6_K 的量化器在 gguf 的 Python 实现里不存在，
-    ollama 0.40 在 Windows 上又不许对 GGUF 做 create 时量化，所以只能二选一。
+    K 系列要求每行长度是 256 的倍数（QK_K），普通量化是 32，不满足就保留原精度。
     """
     if data.ndim < 2:
         return None
-    if data.shape[-1] % 32 != 0:
+    need = 256 if qt in (QT.Q4_K, QT.Q5_K, QT.Q6_K) else 32
+    if data.shape[-1] % need != 0:
         return None
+    if qhi is not None and any(k in name for k in SENSITIVE):
+        return qhi
     return qt
 
 
@@ -46,9 +58,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--src', required=True)
     ap.add_argument('--dst', required=True)
-    ap.add_argument('--qtype', default='Q8_0', help='Q8_0（默认）或 Q4_0（小内存设备）')
+    ap.add_argument('--qtype', default='Q8_0', help='Q8_0 / Q4_0 / Q5_0 / Q5_1 / Q4_K_M / Q5_K_M / Q6_K（K 系列需要 llama-quantize.exe，纯 Python 不支持）')
     a = ap.parse_args()
-    qt_main = QT.Q8_0 if str(a.qtype).upper() == 'Q8_0' else QT.Q4_0
+    name_up = str(a.qtype).upper()
+    if name_up == 'Q8_0':
+        qt_main, qt_hi = QT.Q8_0, None
+    elif name_up == 'Q4_0':
+        qt_main, qt_hi = QT.Q4_0, None
+    elif name_up == 'Q5_0':
+        qt_main, qt_hi = QT.Q5_0, None
+    elif name_up == 'Q5_1':
+        qt_main, qt_hi = QT.Q5_1, None
+    elif name_up in K_MIX:
+        qt_main, qt_hi = K_MIX[name_up]
+    else:
+        raise SystemExit(f'不支持的量化类型：{a.qtype}（可选 Q8_0 / Q4_0 / Q4_K_M / Q5_K_M / Q6_K）')
 
     r = GGUFReader(a.src)
     arch = r.get_field('general.architecture').contents()
@@ -62,11 +86,11 @@ def main():
         sub = field.types[-1] if vt == GGUFValueType.ARRAY else None
         w.add_key_value(field.name, field.contents(), vt, sub_type=sub)
 
-    print('[2/3] 量化张量（Q4_K / Q6_K，norm 保持 F32）')
+    print('[2/3] 量化张量（K 系列按敏感层混档，norm 保持 F32）')
     stats = {'q4': 0, 'q6': 0, 'keep': 0}
     for i, t in enumerate(r.tensors):
         data = t.data
-        qt = pick_qtype(t.name, data, qt_main)
+        qt = pick_qtype(t.name, data, qt_main, qt_hi)
         if qt is None:
             w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
             stats['keep'] += 1

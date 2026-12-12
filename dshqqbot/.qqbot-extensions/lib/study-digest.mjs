@@ -69,7 +69,10 @@ export function netLearnings(root, { days = 7 } = {}) {
   const lines = [];
   // ① bili-ops 任务标题（发布过的 / 最近在做的）
   try {
-    const jobsDir = join(root, '..', 'data', 'bili-ops', 'jobs');
+    // 2026-12-06：job 已归档到 out/episodes/_archive/bili-ops（旧址 data/bili-ops/jobs 已空）
+    const jobsDir = existsSync(join(root, '..', 'out', 'episodes', '_archive', 'bili-ops'))
+      ? join(root, '..', 'out', 'episodes', '_archive', 'bili-ops')
+      : join(root, '..', 'data', 'bili-ops', 'jobs');
     if (existsSync(jobsDir)) {
       const rows = [];
       for (const id of readdirSync(jobsDir).slice(-60)) {

@@ -22,6 +22,8 @@
 
 const DEFAULT_BASE = 'http://127.0.0.1:11434';
 
+import { spawn } from 'node:child_process';
+
 export const POLICY_DEFAULTS = {
   enabled: true,
   baseUrl: DEFAULT_BASE,
@@ -45,6 +47,7 @@ const state = {
   /** 看门狗：累计卸载次数（给面板/日志看） */
   unloads: 0,
   lastUnloadAt: 0,
+  lastStopAt: 0,
   lastUnloadModels: [],
   /** 最近一次错误，仅供诊断 */
   lastError: '',
@@ -198,6 +201,24 @@ async function tick(opts = {}) {
   const idleMs = Math.max(0, Number(p.idleUnloadSec) * 1000);
   const since = nowMs() - (state.lastUse || 0);
   if (state.lastUse && since < idleMs) return;
+  // 非 Ollama 端点（本机 Strata 8090）：没有 keep_alive 可调，只能把整个服务停掉。
+  // 配置里给了 stopCmd 就走这条；下次调用失败时 local-llm 会用 autoStartCmd 再拉起来。
+  const stopCmd = String(p.stopCmd || '').trim();
+  if (stopCmd) {
+    if (state.lastStopAt && nowMs() - state.lastStopAt < idleMs) return;
+    try {
+      // .cmd 必须经 cmd.exe 起，Node 直接 spawn 批处理会 EINVAL
+      const cp = spawn('cmd.exe', ['/c', stopCmd, 'launch', '--stop'], { detached: true, stdio: 'ignore', windowsHide: true });
+      cp.unref();
+      state.lastStopAt = nowMs();
+      state.unloads += 1;
+      state.lastUnloadAt = state.lastStopAt;
+      state.lastUnloadModels = ['launch --stop'];
+    } catch (e) {
+      state.lastError = e instanceof Error ? e.message : String(e);
+    }
+    return;
+  }
   const cur = await ps(p.baseUrl);
   if (!cur.ok || !cur.models.length) return;
   await unload({ baseUrl: p.baseUrl });

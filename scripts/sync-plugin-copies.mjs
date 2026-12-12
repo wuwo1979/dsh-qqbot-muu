@@ -94,6 +94,10 @@ const PAIRS = [
   [__repoRoot() + "/config/models.registry.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/models.registry.json'],
   // 存储分区表（2026-11-30）：过程性文件（截图/OCR/转码/临时）的唯一目录地图，随包一起走
   [__repoRoot() + "/config/storage.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/storage.json'],
+  // 单实例守护（2026-12-12）：bootstrap 用 QQBOT_ROOT 直接 import 这个脚本，而它就是副本自己 ——
+  //   不同步的话副本里永远停在 12-01 之前的旧版（模块顶层调 __repoRoot() 直接抛错），
+  //   启动日志一直刷「单实例守护失败：__repoRoot is not defined」，残留 DSH 进程没人清（会双回复）。
+  [__repoRoot() + "/scripts/dsh-instance-guard.mjs", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/scripts/dsh-instance-guard.mjs'],
   // 包元数据（2026-12-04）：副本里的 package.json 是 pnpm 装那一刻拷的，不同步就永远停在旧版本号
   //   （0.1.22 重启后副本还显示 0.1.18，判断"到底跑的是哪版"全靠猜）
   [__repoRoot() + "/package.json", 'dsh-qqbot-muu@', 'dsh-qqbot-muu/package.json'],

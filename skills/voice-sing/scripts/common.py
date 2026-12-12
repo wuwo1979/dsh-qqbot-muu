@@ -17,8 +17,10 @@ import sys
 import time
 from pathlib import Path
 
-# 本机唯一可用 ffmpeg（无 ffprobe）
-FFMPEG_KNOWN = r"F:\qqbot\.venv-draw\Lib\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v7.1.exe"
+# 本机唯一可用 ffmpeg（无 ffprobe）。路径按仓库根反推，别写死盘符。
+REPO = Path(__file__).resolve().parents[3]
+FFMPEG_KNOWN = str(REPO / ".venv-draw" / "Lib" / "site-packages" / "imageio_ffmpeg"
+                   / "binaries" / "ffmpeg-win-x86_64-v7.1.exe")
 
 _DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)")
 

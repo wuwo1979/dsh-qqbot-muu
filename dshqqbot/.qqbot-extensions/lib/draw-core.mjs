@@ -255,6 +255,47 @@ function sameModel(serverModel, wantModel) {
 }
 
 /**
+ * 向算力面板（8199）要一张 GPU 凭证。
+ * 拿到凭证 = 面板已经腾退本地 LLM、按实测预算校验过显存、并把调度状态切到
+ * IMAGE_VIDEO_PRIORITY；出图结束必须 jobRelease 还回去，否则 Strata 不会自己回显存。
+ * 面板没起 = degraded，调用方走老路径（只 freeLlm），绝不因为面板缺失卡住出图。
+ */
+const computePanel = () => String(process.env.COMPUTE_PANEL || 'http://127.0.0.1:8199').replace(/\/+$/, '');
+
+async function jobAcquire(kind, c) {
+  const panel = computePanel();
+  try {
+    const r = await fetch(panel + '/api/job/acquire', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind, backend: 'comfyui' }),
+      signal: AbortSignal.timeout(num(c?.jobAcquireTimeoutMs, 180000)),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j?.ok) {
+      return { ok: false, degraded: false, reason: j?.message || ('http-' + r.status) };
+    }
+    return { ok: true, token: j.token, panel, mode: j?.job?.mode, plan: j?.plan };
+  } catch (e) {
+    return { ok: false, degraded: true, reason: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+async function jobRelease(credit) {
+  if (!credit?.ok || !credit.token) return;
+  try {
+    await fetch(String(credit.panel) + '/api/job/release', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: credit.token, reason: 'draw-core' }),
+      signal: AbortSignal.timeout(120000),
+    });
+  } catch {
+    /* 收尾失败不影响出图结果：面板看门狗到点会自己回收凭证 */
+  }
+}
+
+/**
  * 出图前把 Ollama 的模型从显存里请出去（6GB 卡上两个模型不能共存）。
  * 失败一律忽略 —— 显存够的机器根本不需要这一步。
  */
@@ -413,8 +454,20 @@ export async function draw(prompt, opts = {}, cfg) {
 /** FLUX GGUF 工作流（ComfyUI 自带 GGUF 节点；cfg 固定 1）。
  *  蒸馏版 schnell 不吃 guidance/负面词；dev / krea 必须靠 FluxGuidance 节点注入（cfg 仍为 1），
  *  否则 cfg=1 + 没 guidance 会出「灰蒙蒙、不听提示词」的图。comfyGuidance=0 表示不加该节点。
+ *
+ *  2026-12-08 改成两段式（二采）+ 可选 4x 超分，原因：单段一次成型时细节全靠模型硬扛，
+ *  1216x832 的脸和材质明显发糊。现在的链路：
+ *    ① 基础采样（构图/主体/光影）→ ② latent 放大 → ③ 低 denoise 二次采样（补细节）
+ *    → ④ 可选 4x-UltraSharp（像素空间）→ ⑤ 缩到最终尺寸
+ *  二采 denoise 超过 0.6 会改构图，低于 0.3 等于没采，默认 0.42。
+ *  超分只跑一次，不要和二采叠加多轮，否则会出现「过度锐化 + 脸变样」。
  */
 function comfyFluxWorkflow(c, prompt, negative, w, h, steps, seed, guidance = 0) {
+  const twoPass = c.comfyTwoPass !== false;
+  const upscaleBy = Math.max(1, Math.min(2, num(c.comfyUpscaleBy, 1.35)));
+  const upscaler = String(c.comfyUpscaler || '').trim();
+  const refineSteps = Math.max(2, Math.min(20, Math.round(num(c.comfyRefineSteps, 8))));
+  const refineDenoise = Math.max(0.15, Math.min(0.65, num(c.comfyRefineDenoise, 0.42)));
   const wf = {
     '1': { class_type: 'UnetLoaderGGUF', inputs: { unet_name: String(c.comfyUnet || 'flux1-schnell-Q6_K.gguf') } },
     '2': {
@@ -436,12 +489,41 @@ function comfyFluxWorkflow(c, prompt, negative, w, h, steps, seed, guidance = 0)
         seed, steps, cfg: 1, sampler_name: 'euler', scheduler: 'simple', denoise: 1,
       },
     },
-    '8': { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['3', 0] } },
-    '9': { class_type: 'SaveImage', inputs: { images: ['8', 0], filename_prefix: 'qqbot/draw' } },
   };
   if (num(guidance, 0) > 0) {
     wf['10'] = { class_type: 'FluxGuidance', inputs: { conditioning: ['4', 0], guidance: num(guidance, 0) } };
     wf['7'].inputs.positive = ['10', 0];
+  }
+
+  // 第二段：latent 放大 + 低 denoise 重采。步数少是因为起点已经是成图，不是噪声。
+  let sampleOut = ['7', 0];
+  if (twoPass) {
+    wf['20'] = { class_type: 'LatentUpscaleBy', inputs: { samples: ['7', 0], upscale_method: 'bislerp', scale_by: upscaleBy } };
+    wf['21'] = {
+      class_type: 'KSampler',
+      inputs: {
+        model: ['1', 0], positive: wf['7'].inputs.positive, negative: ['5', 0], latent_image: ['20', 0],
+        seed: seed + 1, steps: refineSteps, cfg: 1, sampler_name: 'euler', scheduler: 'simple', denoise: refineDenoise,
+      },
+    };
+    sampleOut = ['21', 0];
+  }
+  wf['8'] = { class_type: 'VAEDecode', inputs: { samples: sampleOut, vae: ['3', 0] } };
+
+  if (upscaler) {
+    wf['30'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: upscaler } };
+    wf['31'] = { class_type: 'ImageUpscaleWithModel', inputs: { upscale_model: ['30', 0], image: ['8', 0] } };
+    // 4x 模型出图巨大，等比缩到 comfyFinalMax 的长边，避免几百 MB 的 PNG 和后续发图超时。
+    // 必须用 ImageScaleBy（等比），ImageScale 指定固定宽高会把 3:2 压成 1:1（2026-12-08 实测踩过：出图变 2048x2048）。
+    const finalMax = Math.max(1024, Math.min(3072, Math.round(num(c.comfyFinalMax, 2048))));
+    const longest4 = Math.max(w, h) * upscaleBy * 4;
+    wf['32'] = {
+      class_type: 'ImageScaleBy',
+      inputs: { image: ['31', 0], upscale_method: 'lanczos', scale_by: Math.round((finalMax / longest4) * 10000) / 10000 },
+    };
+    wf['9'] = { class_type: 'SaveImage', inputs: { images: ['32', 0], filename_prefix: 'qqbot/draw' } };
+  } else {
+    wf['9'] = { class_type: 'SaveImage', inputs: { images: ['8', 0], filename_prefix: 'qqbot/draw' } };
   }
   return wf;
 }
@@ -475,13 +557,22 @@ function comfyQwenWorkflow(c, prompt, negative, w, h, steps, seed, cfg = 2.5) {
   };
 }
 
-/** 走 ComfyUI 出图：提交 → 轮询 /history → 取回 /view 落盘 */
+/** 走 ComfyUI 出图：抢 GPU 凭证 → 提交 → 轮询 /history → 取回 /view 落盘 → 还凭证 */
 async function drawComfy(text, opts, c, out) {
+  const credit = await jobAcquire('image', c);
+  try {
+    return await drawComfyOnce(text, opts, c, out, credit);
+  } finally {
+    await jobRelease(credit);
+  }
+}
+
+async function drawComfyOnce(text, opts, c, out, credit) {
   const base = comfyBase(c);
   const ready = await ensureComfy(c);
   if (!ready.ok) return { ok: false, reason: 'server: ' + (ready.reason || '?') };
-  // Ollama 常驻 ~5G，FLUX 要 ~11G，先把它请下去
-  await freeLlm(c);
+  // 拿到凭证说明面板已经腾过显存；只有降级（面板没起）时才需要自己 freeLlm
+  if (!credit?.ok) await freeLlm(c);
 
   const snap = (n, d) => {
     const v = Math.round(num(n, d) / 16) * 16;
@@ -535,6 +626,10 @@ async function drawComfy(text, opts, c, out) {
     if (!got.ok) return { ok: false, reason: 'comfy-view-http-' + got.status };
     const buf = Buffer.from(await got.arrayBuffer());
     writeFileSync(out, buf);
+    // 显存回收交给算力面板（8199）：POST /api/job/release 会卸模型 + 冲 /free 的 flag
+    // （0.4.0 的 /free 只打 flag，要补一个不含模型的小 prompt 才立刻生效），
+    // 再把调度状态切回 LLM_PRIORITY 并在后台叫醒 Strata（68s 回到 141 专家）。
+    // 兜底还有 --cache-none（services/comfyui/run_comfy.py），双保险。
     return { ok: true, path: out, ms: Date.now() - t0, seed, bytes: buf.length, device: 'cuda' };
   } catch (e) {
     return { ok: false, reason: 'comfy-save-failed: ' + (e instanceof Error ? e.message : String(e)) };

@@ -49,6 +49,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { keepAliveFor, noteUse, ensureWatcher, snapshot as policySnapshot } from './model-policy.mjs';
+import { trace as traceCall, newId } from './local-exec.mjs';
 
 export const CONFIG_NAME = 'local-llm-config.json';
 
@@ -256,7 +257,7 @@ let _health = { key: '', at: 0, ok: false, models: [], error: null };
  * 探测 Ollama 是否活着、模型是否已拉下来。
  * @returns {{ok:boolean, models:string[], hasModel:boolean, error:string|null}}
  */
-export async function health(cfg, force = false) {
+export async function health(cfg, force = false, opts = {}) {
   const now = Date.now();
   const ttl = Number(cfg && cfg.healthTtlMs) || DEFAULTS.healthTtlMs;
   const oa = useOpenAI(cfg);
@@ -281,16 +282,42 @@ export async function health(cfg, force = false) {
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   }
-  // ★ 2026-12-04：Ollama 桌面版被关掉 → 整晚每条简单消息都回落云端（实测 local-answer-log
-  //   连着 `cloud / ollama-offline`，`ollama ps` 空、无服务无进程）。这里做限频自愈：
-  //   60 秒最多拉起一次，拉不起来照常降级，不阻塞消息。
+  // ★ 2026-12-09（阶段 0）：**探测不再有副作用**。
+  //   老行为：health() 不通就 tryStartStrata()，于是"看一眼模型在不在"会把 20G 引擎点着，
+  //   云端答完后本地又冷启 68s 跑一遍（doc: docs/arch-v3/00-stage0-audit.md §3.10）。
+  //   现在只有调用方显式 health(cfg, true, { allowStart: true }) 才允许拉起，
+  //   普通聊天/面板/摘要一律只读。
   let started = false;
-  if (!ok) started = tryStartOllama(cfg);
+  if (!ok && opts && opts.allowStart === true) {
+    started = oa ? tryStartStrata(cfg) : tryStartOllama(cfg);
+  }
   _health = { key, at: now, ok, models, error, started };
   return { ok, models, error, started, hasModel: models.includes(String(cfg?.model || DEFAULTS.model)) };
 }
 
 let _autoStartAt = 0;
+let _strataStartAt = 0;
+/**
+ * OpenAI 兼容的本机端点（strata 8080）没起来时，用配置里的 autoStartCmd 拉起。
+ * 为什么要有：Qwen4 空闲会被脚本 stop 掉释放显存（"用了再唤醒"），
+ * 下一条消息进来时如果这里不拉起，就会一直回落云端，本地模型等于白装。
+ * 同样 60 秒限频，拉不起来照常降级。
+ */
+function tryStartStrata(cfg) {
+  try {
+    const cmd = String(cfg?.autoStartCmd || '').trim();
+    if (!cmd) return false;
+    const now = Date.now();
+    if (now - _strataStartAt < 60_000) return false;
+    _strataStartAt = now;
+    const p = spawn('cmd.exe', ['/c', 'start', '', '/min', cmd], { detached: true, stdio: 'ignore', windowsHide: true });
+    p.unref();
+    return true;
+  } catch { return false; }
+}
+
+/** 记一次"本地端点被用过"——服务脚本靠它的 mtime 判断空闲多久 */
+
 /**
  * 尝试把 Ollama 拉起来（仅 ollama 协议；OpenAI 兼容端点不碰）。
  * 依次试：OLLAMA_EXE 环境变量 → PATH 里的 ollama → 桌面版默认安装位置。
@@ -335,9 +362,18 @@ export function resetHealthCache() {
  * @param {object} [p.cfg]
  * @returns {Promise<{ok:boolean, text?:string, ms?:number, model?:string, error?:string}>}
  */
-export async function chat({ messages, cfg, model, timeoutMs, maxTokens, temperature, format } = {}) {
+export async function chat({ messages, cfg, model, timeoutMs, maxTokens, temperature, format, traceMeta } = {}) {
   const c = cfg || loadConfig(dataRootOf());
   const started = Date.now();
+  // 阶段 0：每次模型调用都留一条可追溯记录（谁、为什么、哪个模型、多久、成没成）
+  const _callId = newId('call');
+  const _meta = traceMeta && typeof traceMeta === 'object' ? traceMeta : {};
+  const _log = (extra) => traceCall({
+    event: 'model_call', execution_id: _callId, task_source: String(_meta.task_source || 'ext-hook'),
+    turn_id: String(_meta.turn_id || ''), task_id: String(_meta.task_id || ''),
+    request_id: String(_meta.request_id || ''), model_provider: 'strata',
+    model_id: String(model || (c && c.model) || ''), ...extra,
+  });
   // [qqbot-mod] ollama-prefix 2026-10-27：配置里允许写 'ollama:qwen2.5:7b'（说明自己也是这么写的），
   //   但 ollama API 不认这个前缀 —— digest 历史切片就因此 404 秒失败（10-24 后切片再没长过）。
   //   统一在入口剥掉，写不写前缀都通。
@@ -376,7 +412,7 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
           //   默认先"想"一大段，48 token 全被 thinking 吃光 → content 空 → 本地代答永远
           //   判 empty 回落云端。Ollama 认 think:false，但对 llama 系模型传它会报错，
           //   所以只对会思考的模型开。
-          ...(/qwen3|qwq|huihui|deepseek|r1/i.test(wantModel) ? { think: false } : {}),
+          ...(/qwen3|qwq|huihui|deepseek|r1|muu-8b/i.test(wantModel) ? { think: false } : {}),
           // Ollama 的结构化输出：写脚本时传 'json'，解析成功率明显高
           ...(format ? { format } : {}),
           // ★ 2026-10-26：不再无条件常驻。没被 pin → '0'（显存立刻释放），
@@ -388,8 +424,10 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
             top_k: 40,
             min_p: 0.05,
             num_predict: cap,
-            // 小模型容易发散，压低重复惩罚让它更像人说话
-            repeat_penalty: 1.15,
+            // 2026-12-05 实测：repeat_penalty 抬到 1.25 会让 8B 发散成长篇（"我刚跑完步…"），
+            // 真正管住短话的是低温 + top_k 收窄，所以这里回退成 1.0。
+            repeat_penalty: 1.0,
+            top_k: 40,
           },
         };
     const res = await timedFetch(urlOf(c, oa ? '/chat/completions' : '/api/chat'), {
@@ -402,6 +440,7 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
         ? (oa ? '模型不存在(端点没这个模型: ' + wantModel + ')' : '模型不存在(需要 ollama pull ' + wantModel + ')')
         : 'HTTP ' + res.status;
       noteUse('chat', wantModel);
+      _log({ state: 'failed', error: hint, ms: Date.now() - started });
       return { ok: false, error: hint, ms: Date.now() - started, model: wantModel };
     }
     const j = await res.json();
@@ -417,11 +456,16 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
           promptTokens: Number(j?.prompt_eval_count) || 0,
           completionTokens: Number(j?.eval_count) || 0,
         };
-    if (!text) return { ok: false, error: 'empty', ms: Date.now() - started, model: wantModel, usage };
+    if (!text) {
+      _log({ state: 'failed', error: 'empty', ms: Date.now() - started, usage });
+      return { ok: false, error: 'empty', ms: Date.now() - started, model: wantModel, usage };
+    }
+    _log({ state: 'completed', ms: Date.now() - started, usage, output_chars: text.length });
     return { ok: true, text, ms: Date.now() - started, model: wantModel, usage };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const friendly = /abort/i.test(msg) ? 'timeout' : msg;
+    _log({ state: 'failed', error: friendly, ms: Date.now() - started });
     return { ok: false, error: friendly, ms: Date.now() - started, model: wantModel };
   }
 }

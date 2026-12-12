@@ -21,6 +21,13 @@ FFMPEG = r"F:\qqbot\bin\ffmpeg\ffmpeg.exe"
 HOST = "127.0.0.1"
 PORT = int(__import__("os").environ.get("COMFY_PORT", "8191"))
 
+# GPU 凭证客户端（算力面板 8199）。面板没起时它会 degraded 返回，我们按老路径裸跑。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import gpu_job
+except Exception:  # noqa: BLE001
+    gpu_job = None
+
 
 def base():
     return "http://%s:%d" % (HOST, PORT)
@@ -165,6 +172,21 @@ def main():
     seed = a.seed or int(time.time()) % 1000000
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
 
+    # 抢 GPU 凭证：面板先腾退 LLM（Strata 19.4G）、按实测预算校验显存，再放我们进来。
+    # 凭证同时写 logs/vram.hold，期间唤醒代理不会把 Strata 抢回显存。
+    job = gpu_job.acquire(a.mode) if gpu_job else None
+    if job is not None and not job.get("ok"):
+        sys.stderr.write("gpu 凭证：%s%s\n" % (
+            job.get("message") or job.get("reason") or "?",
+            "（面板不可达，降级裸跑）" if job.get("degraded") else ""))
+    try:
+        _run(a, seed)
+    finally:
+        if job is not None:
+            gpu_job.release(job.get("token"), reason="comfy_gen:%s" % a.mode)
+
+
+def _run(a, seed):
     if a.mode == "image":
         steps = a.steps or 4
         wf = wf_image(a.prompt, a.neg, a.width, a.height, steps, seed, "qqbot/tmp/image")

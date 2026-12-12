@@ -1115,7 +1115,13 @@ export class SessionManager {
      *    热更新内容变化 → 注入新版(历史保留旧版, 后续回合靠新版 KV cache)。
      */
     async ensureGroupRules(_record) {
-        const hostCtx = (this.ctx.root ?? this.ctx);
+        // 2026-12-12 修：DSH Next 新 cordis 下 `ctx.root` 未 inject 会抛
+        //   `cannot get property "root" without inject`；裸读会让调用方整段失败（守则/工具注册全丢）。
+        let hostCtx = this.ctx;
+        try {
+            hostCtx = (this.ctx.root ?? this.ctx);
+        }
+        catch { /* 未 inject root：退回插件 ctx */ }
         if (!hostCtx?.on || this.__rulesMounted)
             return;
         this.__rulesMounted = true;

@@ -23,26 +23,36 @@
   "activeProfile": "flux-hq",
   "profiles": {
     "flux-draft": {
-      "_说明": "草稿档：schnell 768x768 / 4 步，约 20 秒，只用来试构图",
+      "_说明": "草稿档：schnell 768x768 / 4 步，约 20 秒，只用来试构图。单段，不开二采/超分。",
       "width": 768,
       "height": 768,
-      "steps": 4
+      "steps": 4,
+      "comfyTwoPass": false,
+      "comfyUpscaler": ""
     },
     "flux-balanced": {
-      "_说明": "快速档：schnell 1024x1024 / 4 步，约 40~60 秒（群里要快就切到这档）",
+      "_说明": "快速档：schnell 1024x1024 / 4 步，约 40~60 秒（群里要快就切到这档）。单段。",
       "width": 1024,
       "height": 1024,
-      "steps": 4
+      "steps": 4,
+      "comfyTwoPass": false,
+      "comfyUpscaler": ""
     },
     "flux-hq": {
-      "_说明": "画质档（当前默认）：krea Q8 + T5 Q8，1216x832 / 28 步 / guidance 4.5，约 90 秒，写实质感与审美最好",
+      "_说明": "画质档（当前默认）：krea Q8 + T5 Q8，1216x832 / 28 步 / guidance 4.5，再 latent 放大 1.2x + 6 步 0.42 denoise 二采，最后 4x-UltraSharp 缩到 2048。实测二采加到 1.35x/8 步会顶到 300s 超时，1.2x/6 步是 22G 卡上的时延上限。",
       "comfyUnet": "flux1-krea-dev-Q8_0.gguf",
       "comfyT5": "t5-v1_1-xxl-encoder-Q8_0.gguf",
       "comfySteps": 28,
       "comfyGuidance": 4.5,
       "width": 1216,
       "height": 832,
-      "steps": 28
+      "steps": 28,
+      "comfyTwoPass": true,
+      "comfyUpscaleBy": 1.2,
+      "comfyRefineSteps": 6,
+      "comfyRefineDenoise": 0.42,
+      "comfyUpscaler": "4x-UltraSharp.pth",
+      "comfyFinalMax": 2048
     },
     "qwen-image": {
       "_说明": "最强画质档：Qwen-Image-2512（20B DiT，Q4_K_M GGUF）+ qwen2.5-vl 文本塔 + qwen_image VAE，1024x1024 / 20 步 / cfg 2.5。中文提示词、画内文字、人物审美都明显强于 FLUX。实测 2080Ti 22G：1328x1328 是 39 秒/步（20 步≈13 分钟，太慢）；1024x1024 约 23 秒/步（≈8 分钟），首张另加 2 分钟加载。注意 comfyArch=qwen 才会走 Qwen 工作流。",

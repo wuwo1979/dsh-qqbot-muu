@@ -9,6 +9,8 @@ import { disableStreamingWithExt } from '../features/runtime-tuning.js';
 import { hasOutboundExtensions } from '../features/firstrun.js';
 // 2026-11-25 任务 C：出站「去鱼味」后处理（削八股腔/客服腔/AI 腔，保护代码块与媒体标记）
 import { softenOutbound } from '../features/style-layer.js';
+// 2026-11-25 任务 D：出站精修（同条去重 / 标点收敛 / 会话口癖；默认关）
+import { refineOutbound } from '../features/style-refine.js';
 /**
  * `reply_gate` 的参数里是不是"判定静默"？
  *
@@ -649,6 +651,21 @@ class OutboundRouter {
                 }
                 catch (err) {
                     this.logger.debug?.('im-qqbot: style 后处理失败(用原文): ' + (err instanceof Error ? err.message : String(err)));
+                }
+            }
+            // 2026-11-25 任务 D：出站精修（去重/标点/口癖；默认关，异常只记 debug 不抛）
+            if (this.config.styleRefineOn === true) {
+                try {
+                    body = refineOutbound(body, {
+                        sessionKey: _record?.sessionKey || 'default',
+                        config: this.config,
+                        logger: this.logger,
+                        now: Date.now(),
+                        rng: Math.random,
+                    }).text;
+                }
+                catch (err) {
+                    this.logger.debug?.('im-qqbot: style 精修失败(用原文): ' + (err instanceof Error ? err.message : String(err)));
                 }
             }
             const outText = await rewriteLocalMarkdownImages(body, mdTarget);

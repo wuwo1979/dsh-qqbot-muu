@@ -71,13 +71,22 @@ function dataRootOf() {
 
 function loadCfg(root) {
   const cfg = { ...DEFAULTS };
+  // 2026-12-12 修：主人一直在 `.qqbot-extensions/alive-config.json` 里改参数（prob:0 = 关拆包），
+  //   但旧实现只读 `<dataRoot>/alive-config.json` —— 那个文件根本不存在，
+  //   ⇒ 永远吃 DEFAULTS(prob 0.4) ⇒ 配置里写着"关"，线上仍按 40% 概率切片，
+  //   浮窗显示一句、群里收到两三句，前后矛盾。现在两个位置都认，`.qqbot-extensions` 优先。
+  const cands = [
+    join(root, '.qqbot-extensions', 'alive-config.json'),
+    join(root, 'alive-config.json'),
+  ];
   try {
-    const p = join(root, 'alive-config.json');
-    if (existsSync(p)) {
+    for (const p of cands) {
+      if (!existsSync(p)) continue;
       const raw = JSON.parse(readFileSync(p, 'utf8'));
       for (const k of Object.keys(DEFAULTS)) {
         if (raw[k] !== undefined && raw[k] !== null) cfg[k] = raw[k];
       }
+      break;
     }
   } catch { /* 配置坏了用默认 */ }
   return cfg;
@@ -192,10 +201,15 @@ export async function onOutbound(ctx, next) {
         ctx?.logger?.debug?.(`[split] 补发失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);
       }));
     } else {
-      // 老宿主没有 background：退回链内补发（仍可能超时，但不至于丢条）
-      try { await flush(); } catch (e) {
-        ctx?.logger?.debug?.(`[split] 补发失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);
-      }
+      // 老宿主没有 background：**也不能在链内 await**（2026-12-12 修）。
+      //   链内补发 + gapMs 间隔会把出站耗时拖过宿主 3000ms 硬超时 ⇒ 宿主放弃改写、
+      //   按原文整条再发一遍 ⇒ 用户看到"两拨、内容不一样"（一片段 + 一整条）。
+      //   用 setTimeout 脱离整条链：正文立刻返回，尾巴稍后自己发。
+      setTimeout(() => {
+        flush().catch((e) => {
+          ctx?.logger?.debug?.(`[split] 补发失败(已忽略): ${e instanceof Error ? e.message : String(e)}`);
+        });
+      }, 0);
     }
     return;
   } catch (e) {

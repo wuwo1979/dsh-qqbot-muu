@@ -317,9 +317,15 @@ export function paths(dataRoot) {
   } catch {
     /* 用默认 */
   }
+  // 2026-12-06：产物统一到「一条作品一个目录」= out/episodes/<slug>/。
+  // 历史 job 已归档到 out/episodes/_archive/bili-ops（映射见 out/episodes/_archive/MIGRATION.md）。
+  // 旧产线（bili-ops，当前 enabled:false）若再开，job 也落这里，不再散回 data/bili-ops/jobs。
+  const jobsLegacy = join(root, 'jobs');
+  const jobsUnified = __repoRoot() + '/out/episodes/_archive/bili-ops';
+  const jobs = __existsSync(jobsUnified) ? jobsUnified : jobsLegacy;
   return {
     root,
-    jobs: join(root, 'jobs'),
+    jobs,
     records: join(root, 'records.jsonl'),
     comments: join(root, 'comment-drafts.jsonl'),
     drafts: join(root, 'script-drafts.jsonl'),

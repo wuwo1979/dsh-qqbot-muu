@@ -1,6 +1,6 @@
 ---
 name: voice-sing
-description: 给「小蓝」做本地唱歌/换声：Demucs 拆人声 → RVC 换声（或纯变调）→ 混回 -14 LUFS 的 mp3。一条命令跑完，也可分步调参。当有人要「让机器人唱歌」「把这首歌换成她的声音」「翻唱」「干声换声」时用。
+description: 给「小蓝」做本地唱歌/换声：Demucs 拆人声 → RVC 换声（或纯变调）→ 混回 -15 LUFS 的 mp3。一条命令跑完，也可分步调参。当有人要「让机器人唱歌」「把这首歌换成她的声音」「翻唱」「干声换声」时用。
 ---
 
 # voice-sing — 小蓝唱歌流水线
@@ -10,7 +10,19 @@ description: 给「小蓝」做本地唱歌/换声：Demucs 拆人声 → RVC �
 > 解释器必须用 **`F:\qqbot\.models\voice-sing-venv\Scripts\python.exe`**（torch 2.1.1+cu118）。
 > 完整安装/踩坑说明见同目录 **RUNBOOK.md**，本文件只讲怎么用。
 
-三段式：**拆轨（Demucs）→ 换声（RVC，缺权重时降级变调）→ 混音（loudnorm -14 LUFS）**。
+三段式：**拆轨（Demucs）→ 换声（RVC，缺权重时降级变调）→ 混音（loudnorm -15 LUFS，主路）**。
+
+> **2026-12-06 变更（唱歌链路补课）**
+> - 拆轨失败**不再静默退化**：缺 htdemucs 权重或 demucs 报错时直接失败（退化产物=跟着原唱一起唱）；
+>   确实想凑一条加 --allow-no-demucs。权重放 F:\qqbot\tmp\torch-home\hub\checkpoints\955717e8-8726e21a.th（84MB）。
+> - sing.py --voice-name luomi|asa|female1|dafeiyu：直接选注册音色，不用再写整条路径；
+>   female1 是本地唯一的 48k 音色，高频保留最好。
+> - meta.json 的 pitch 现在是**实际生效值**（auto-pitch 改写过），另存 pitchRequested。
+> - 交付目录会带 sources.json（合规要求），不再只留在 work/fetch/。
+> - 脚本里的 F:\qqbot 字面量改成按仓库根反推；check_env.py 会扫 .models/rvc-voices，
+>   缺 demucs 权重 / 缺 RVC 权重时**退出码 2**（以前只看 ffmpeg，会假绿）。
+> - 混音统一 -15 LUFS；人声/伴奏 mix 改 duration=longest，人声比伴奏长不再截尾。
+> - 本机是 RTX 2080 Ti 22G，**不再按 6GB 降参**：--segment 7 是历史遗留，显存够可放大。
 
 ## 硬规则：每首歌都必须交代「原曲出处」
 
@@ -48,6 +60,23 @@ $venv = 'F:\qqbot\.models\voice-sing-venv\Scripts\python.exe'
 
 `OMP_NUM_THREADS=1` 不是可选项：不设时 faiss 索引 + torch 会在 Windows 上 OpenMP 死锁，
 5 秒音频能卡十几分钟（`demo_pipeline.py` 已内部兜底）。
+
+## 0. 参数表与常用开关（2026-12-06）
+
+混音口径全部在 `F:\qqbot\config\mix-profiles.json` 的 `singing` 段（见 `docs\混音参数表.md`），
+脚本不再写死数字。
+
+```powershell
+& $venv F:\qqbot\skills\voice-sing\scripts\sing.py `
+  --local F:\qqbot\out\audio\sing\sample-30s\work\song-cut.wav `
+  --voice-name luomi --style normal --start 15 --max-seconds 30 `
+  --out F:\qqbot\out\audio\sing\sample-30s --final-name sample-30s
+```
+
+- `--profile singing`（默认）：读参数表混音；`--no-profile` 回退旧混音（-14 LUFS 单遍）
+- `--start/--max-seconds`：只做片段样例；`--final-name`：指定成品名
+- `meta.json` 里 `mixProfile` / `mixReport` 会带出参数表路径和逐级实测
+- 混音器单独跑：`scripts\mix.py --vocal X --instrumental Y --out Z --profile singing --json report.json`
 
 ## 1. 分步 / 降级链路
 

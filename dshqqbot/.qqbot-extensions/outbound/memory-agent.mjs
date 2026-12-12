@@ -18,6 +18,7 @@
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scopeOfTarget } from '../lib/scope-util.mjs';
+import { probeWarm, trace, newId } from '../lib/local-exec.mjs';
 
 export const name = 'memory-agent';
 
@@ -99,12 +100,30 @@ export async function onOutbound(ctx, next) {
     // 故意不 await：整理要调本地模型（几百 ms ~ 几秒），不能拖慢收尾
     Promise.resolve()
       .then(async () => {
+        // 阶段 0（doc: docs/arch-v3/00-stage0-audit.md §3.4 / §3.10③）：
+        // 回合整理是"旁路任务"，**不值得付 68s 冷启**。模型凉着就直接跳过，
+        // 等下一次真正有人用本地算力时再整理（并留一条 trace 说明为什么跳过）。
+        const meta = (ctx && ctx.turnTrace) || {};
+        const turnId = String(meta.turn_id || newId('turn'));
+        const warm = await probeWarm(1200);
+        if (!warm.warm) {
+          trace({
+            event: 'skip_cold', turn_id: turnId, task_id: newId('task'),
+            conversation_id: String(meta.conversation_id || scope),
+            task_source: 'outbound-hook', model_provider: 'strata',
+            reason: 'local-model-cold', step: 'memory-agent',
+          });
+          return null;
+        }
         let llmCfg = null;
         try {
           const llm = await import('../lib/local-llm.mjs');
           llmCfg = llm.loadConfig(root);
         } catch { /* 没有本地模型就交给 runTurnAgent 自己判 */ }
-        const r = await runTurnAgent({ dataRoot: root, scope, cfg, llmCfg, reply: String(ctx?.text || '') });
+        const r = await runTurnAgent({
+          dataRoot: root, scope, cfg, llmCfg, reply: String(ctx?.text || ''),
+          traceMeta: { turn_id: turnId, task_source: 'outbound-hook', conversation_id: String(meta.conversation_id || scope) },
+        });
         // 回合整理成功 = 这段对话真的在推进，顺手看一眼"这个人的历史印象"要不要重建。
         // 慢（本地模型几十秒），所以继续往后扔，不阻塞收尾。
         maybeDigest(root, scope, cfg, !!(r && r.ok)).catch(() => { /* 卡片没更新不影响聊天 */ });

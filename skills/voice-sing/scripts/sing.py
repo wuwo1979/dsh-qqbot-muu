@@ -46,16 +46,29 @@ FFMPEG = QQBOT / ".venv-draw" / "Lib" / "site-packages" / "imageio_ffmpeg" / "bi
 
 # 音色预设：名字 -> (pth, index, 默认半音)
 # child = 童真：女声软糯音色 + 抬 4 个半音，接近小孩嗓子。
+# 2026-12-06：路径改成相对仓库根（以前写死 F:\qqbot，搬家就断）；并把本机已有但没接进主路的
+# female1（48k，高频保留最好）和 dafeiyu 一起挂上，供 A/B。
+_RVC = QQBOT / ".models" / "rvc-voices"
 VOICES = {
     "luomi": (
-        r"F:\qqbot\.models\rvc-voices\sucrose-luomi\sucrose_e100_s5400.pth",
-        r"F:\qqbot\.models\rvc-voices\sucrose-luomi\added_IVF902_Flat_nprobe_1_sucrose_v2.index",
+        str(_RVC / "sucrose-luomi" / "sucrose_e100_s5400.pth"),
+        str(_RVC / "sucrose-luomi" / "added_IVF902_Flat_nprobe_1_sucrose_v2.index"),
         0,
     ),
     "asa": (
-        r"F:\qqbot\.models\rvc-voices\raiden-asa\ei_raiden_e110_s5060.pth",
+        str(_RVC / "raiden-asa" / "ei_raiden_e110_s5060.pth"),
         "",
         -2,
+    ),
+    "female1": (
+        str(_RVC / "female1" / "Female_1.pth"),
+        str(_RVC / "female1" / "Female_1.index"),
+        0,
+    ),
+    "dafeiyu": (
+        str(_RVC / "dafeiyu" / "dafeiyu.pth"),
+        str(_RVC / "dafeiyu" / "added_IVF1314_Flat_nprobe_1_dafeiyu_v2.index"),
+        0,
     ),
 }
 STYLES = {
@@ -136,9 +149,13 @@ def to_wav(src: Path, dst: Path, sr=44100, mono=True) -> bool:
     return cp.returncode == 0 and dst.exists()
 
 
-def trim(src: Path, dst: Path, seconds: int) -> bool:
-    cp = subprocess.run([str(FFMPEG), "-y", "-hide_banner", "-loglevel", "error",
-                         "-i", str(src), "-t", str(seconds), "-c", "copy", str(dst)],
+def trim(src: Path, dst: Path, seconds: int, start: float = 0.0) -> bool:
+    """从 start 秒处裁 seconds 秒（重编码成 pcm_s16le，避免 -c copy 卡在关键帧上）。"""
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
+    if start > 0:
+        cmd += ["-ss", f"{start:.3f}"]
+    cmd += ["-i", str(src), "-t", str(seconds), "-c:a", "pcm_s16le", str(dst)]
+    cp = subprocess.run([str(c) for c in cmd],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL)
     return cp.returncode == 0 and dst.exists()
@@ -181,9 +198,20 @@ def main(argv=None) -> int:
     ap.add_argument("--local", default="", help="本地音频路径，给了就不在线取歌")
     ap.add_argument("--style", default="child", choices=sorted(STYLES), help="音色风格")
     ap.add_argument("--voice", default="", help="覆盖音色：名字=pth[|index]")
+    ap.add_argument("--voice-name", default="", choices=[""] + sorted(VOICES),
+                    help="直接选注册音色（luomi/asa/female1/dafeiyu），比 --voice 少写路径")
     ap.add_argument("--pitch", type=int, default=None, help="覆盖半音")
     ap.add_argument("--out", required=True, help="输出目录")
     ap.add_argument("--max-seconds", type=int, default=0, help="只做前 N 秒（试听/压测）")
+    ap.add_argument("--start", type=float, default=0.0,
+                    help="从第 N 秒开始取样（配 --max-seconds，别从 0 开始切）")
+    ap.add_argument("--final-name", default="cover",
+                    help="成品文件名（不带后缀，默认 cover → cover.mp3）")
+    # 混音口径：默认就走参数表的 singing 段；参数表不在就退回旧的写死混音。
+    ap.add_argument("--profile", default="singing", help="混音参数表段名（默认 singing）")
+    ap.add_argument("--mix-config", default="",
+                    help="参数表路径（默认 <repo>/config/mix-profiles.json）")
+    ap.add_argument("--no-profile", action="store_true", help="强制走旧的写死混音（不吃参数表）")
     ap.add_argument("--skip-demucs", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -218,11 +246,16 @@ def main(argv=None) -> int:
         log("转 wav 失败")
         return 4
     dur = probe_seconds(song_wav)
-    if args.max_seconds and dur > args.max_seconds:
+    cut_span = None
+    need_cut = (args.start > 0) or bool(args.max_seconds and dur > args.max_seconds)
+    if need_cut:
         cut = work / "song-cut.wav"
-        if trim(song_wav, cut, args.max_seconds):
+        secs = args.max_seconds or max(1, int(round(dur - args.start)))
+        if trim(song_wav, cut, secs, args.start):
             song_wav = cut
+            cut_span = [round(args.start, 2), round(args.start + secs, 2)]
             dur = probe_seconds(song_wav)
+            log(f"  裁 {cut_span[0]}s ~ {cut_span[1]}s")
     log(f"  时长 {dur:.1f}s")
 
     # ---- 2. 音色 ----
@@ -231,6 +264,10 @@ def main(argv=None) -> int:
         name, rest = args.voice.split("=", 1)
         model, _, index = rest.partition("|")
         pitch = args.pitch if args.pitch is not None else 0
+    elif args.voice_name:
+        model, index, base = VOICES[args.voice_name]
+        pitch = args.pitch if args.pitch is not None else base
+        name = args.voice_name
     else:
         model, index, base = VOICES[style_voice]
         pitch = args.pitch if args.pitch is not None else base + style_shift
@@ -250,7 +287,8 @@ def main(argv=None) -> int:
            "--voice", f"{name}={model}" + (f"|{index}" if index else ""),
            "--pitch", f"{name}={pitch}",
            "--out-prefix", str(work / "cover"),
-           "--workdir", str(work)]
+           "--workdir", str(work),
+           "--report", str(work / "pipeline-report.json")]
     # 2026-11-09 五调：童真不再用固定半音。同一首歌原唱可能是童声（本来就高），
     # 再叠 +3 就尖得没法听——改成让 demo_pipeline 按原曲人声中位基频自动算，
     # 目标 380Hz（童声区），夹在 [-2, +4]，宁可不那么童也别尖。
@@ -258,6 +296,14 @@ def main(argv=None) -> int:
         cmd += ["--auto-pitch", "380", "--auto-lo", "-2", "--auto-hi", "4"]
     if args.skip_demucs:
         cmd.append("--skip-demucs")
+    # 混音口径接进链路：默认找 config/mix-profiles.json 的 singing 段，找不到就回退旧混音。
+    mix_cfg = (Path(args.mix_config).resolve() if args.mix_config
+               else (QQBOT / "config" / "mix-profiles.json"))
+    use_profile = bool(args.profile) and not args.no_profile and mix_cfg.is_file()
+    if use_profile:
+        cmd += ["--profile", args.profile, "--mix-config", str(mix_cfg)]
+    elif not args.no_profile:
+        log(f"  ! 参数表不在 {mix_cfg}，混音回退旧默认（-14 LUFS 单遍 loudnorm）")
     log(f"[1/3] 拆轨 + 换声（{name}，pitch={pitch:+d}）...")
     rc, out = run(cmd, label="pipeline")
     print(out, flush=True)
@@ -266,16 +312,34 @@ def main(argv=None) -> int:
         log(f"流水线失败，产物缺失: {made}")
         return 5
 
-    # ---- 4. 收尾：落到 cover.mp3 ----
-    final = outdir / "cover.mp3"
+    # ---- 4. 收尾：落到 <final-name>.mp3 ----
+    final = outdir / f"{slugify(args.final_name) or 'cover'}.mp3"
     shutil.copyfile(made, final)
     secs = probe_seconds(final)
+    # auto-pitch 会在 demo_pipeline 里改写实际音高，meta 必须记实际值（以前记 CLI 传的，
+    # 台账写着 +3、实际是 +0，事后没人能信）。
+    actual_pitch = pitch
+    rep_path = work / "pipeline-report.json"
+    if rep_path.exists():
+        try:
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            actual_pitch = (rep.get("pitches") or {}).get(name, pitch)
+        except Exception:  # noqa: BLE001
+            pass
+    # 合规：sources.json 要和成品放一起（SKILL.md 的硬规则），以前只落在 work\fetch。
+    src_meta = work / "fetch" / "sources.json"
+    if src_meta.exists():
+        try:
+            shutil.copyfile(src_meta, outdir / "sources.json")
+        except Exception:  # noqa: BLE001
+            pass
     meta = {
         "ok": True,
         "song": args.song or Path(args.local).stem,
         "url": url,
         "voice": name,
-        "pitch": pitch,
+        "pitch": actual_pitch,
+        "pitchRequested": pitch,
         "style": args.style,
         "seconds": round(secs, 2),
         "bytes": final.stat().st_size,
@@ -283,7 +347,30 @@ def main(argv=None) -> int:
         "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "elapsedSec": round(time.time() - t0, 1),
         "engine": "demucs+rvc",
+        "trim": {"start": cut_span[0], "end": cut_span[1]} if cut_span else None,
+        "mixProfile": args.profile if use_profile else "",
+        "mixConfig": str(mix_cfg) if use_profile else "",
     }
+    # 混音实测（各级 LUFS/TP、ducking 压了多少 dB）从 mix.py 的报告合并进来，
+    # 这样一条 meta.json 里就有「音色/音高/口径路径/各轨实测」。
+    mix_rep = work / "mix-report.json"
+    if use_profile and mix_rep.exists():
+        try:
+            rep = json.loads(mix_rep.read_text(encoding="utf-8"))
+            meta["mix"] = {
+                "profile": rep.get("profile"),
+                "mixConfig": rep.get("mixConfig"),
+                "sampleRate": rep.get("sampleRate"),
+                "chain": rep.get("chain"),
+                "stages": rep.get("stages"),
+                "ducking": rep.get("ducking"),
+                "targets": rep.get("targets"),
+                "gainTrimDb": rep.get("gainTrimDb"),
+                "notes": rep.get("notes"),
+            }
+            shutil.copyfile(mix_rep, outdir / "mix-report.json")
+        except Exception as exc:  # noqa: BLE001
+            log(f"  ! 混音报告合并失败（{type(exc).__name__}），meta 里只有基础信息")
     (outdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2),
                                       encoding="utf-8")
     log(f"[3/3] 成品 {final} ({secs:.1f}s, {meta['bytes']/1024:.0f}KB, 用时 {meta['elapsedSec']}s)")

@@ -166,11 +166,36 @@ def load_story(spec):
 
 
 # ── 步骤 ────────────────────────────────────────────────────────────────────
+def gen_size(story):
+    """出图尺寸：按成片画幅挑 FLUX 友好尺寸（16 的倍数），别让 Ken Burns 把画面裁掉。
+
+    显式给 gen_w/gen_h 时照用；否则按 width/height 比例三档（宽 16:9 / 竖 9:16 / 3:2）。
+    """
+    gw, gh = int(story.get("gen_w") or 0), int(story.get("gen_h") or 0)
+    if gw > 0 and gh > 0:
+        return gw, gh
+    w = float(story.get("width") or 1280)
+    h = float(story.get("height") or 720)
+    r = (w / h) if h else 1.78
+    if r > 1.45:
+        return 1216, 688
+    if r < 0.70:
+        return 832, 1216
+    return 1216, 832
+
+
+def shot_prompt(story, shot):
+    """分镜提示词。story.style 是画风配方 id（style-recipes.py），配方后缀由 gen-image 拼。"""
+    return shot.get("image_prompt") or shot["image"]
+
+
 def step_images(story, work, force=False, timeout=1800):
     out = []
     fdir = os.path.join(work, "frames")
     os.makedirs(fdir, exist_ok=True)
     model = story.get("model") or "krea"
+    style = (story.get("style") or "").strip()
+    gw, gh = gen_size(story)
     for s in story["shots"]:
         dst = os.path.join(fdir, "shot-%s.png" % s["id"])
         if os.path.exists(dst) and not force:
@@ -178,8 +203,18 @@ def step_images(story, work, force=False, timeout=1800):
             log("image %s 已存在，跳过" % s["id"])
             continue
         args = [PY, "-u", os.path.join(SCRIPTS, "gen-image.py"),
-                "-p", s["image"], "--model", model, "--w", "1216", "--h", "832",
+                "-p", shot_prompt(story, s), "--model", model, "--w", str(gw), "--h", str(gh),
                 "--seed", str(s["seed"]), "-o", dst, "--no-cool", "--json"]
+        # 画风配方：后缀（薄线稿句）由 gen-image 拼，LoRA/参数建议也一并接
+        shot_style = (s.get("style") or style or "").strip()
+        if shot_style:
+            args += ["--style", shot_style]
+            anime = s.get("anime") or story.get("anime")
+            studio = s.get("studio") or story.get("studio")
+            if anime:
+                args += ["--anime", str(anime)]
+            if studio:
+                args += ["--studio", str(studio)]
         if story.get("negative"):
             args += ["-n", story["negative"]]
         if story.get("steps"):
@@ -430,15 +465,38 @@ def step_final(story, work, clips, force=False, bgm=""):
     ass, total = write_ass(story, work, clips)
     fade_out = max(0.0, total - 0.8)
     vf = "ass=subs.ass,fade=t=in:st=0:d=0.6,fade=t=out:st=%.2f:d=0.8" % fade_out
-    args = [FFMPEG, "-y", "-i", merged, "-vf", vf,
-            "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-c:v", "libx264", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", final]
+    bgm_path = ""
+    for cand in ([bgm] if bgm else []) + [
+            os.path.join(ROOT, "data", "bili-ops", "bgm", "underwater.m4a")]:
+        if cand and os.path.exists(cand):
+            bgm_path = cand
+            break
+    if bgm_path:
+        # BGM 铺底：循环到片长、按 story.bgm_gain 抬到人声之下的垫底位（源曲很轻，
+        # data/bili-ops/bgm/underwater 实测 mean -39dB、peak -30dB，所以要抬不要压）。
+        # 人声先单独 loudnorm 到 -16 LUFS，再 normalize=0 的 amix 合流——整体 loudnorm
+        # 会把 BGM 一起抬上来，人声间隙反而比说话还响（第一版就踩了这个坑）。
+        gain = float(story.get("bgm_gain") or 2.0)
+        fc = ("[0:v]%s[v];" % vf
+              + "[0:a]aresample=48000,loudnorm=I=-16:TP=-1.5:LRA=11[vo];"
+              + "[1:a]aresample=48000,volume=%.3f,afade=t=in:st=0:d=1.2,"
+                "afade=t=out:st=%.2f:d=1.5[bg];" % (gain, max(0.0, total - 1.5))
+              + "[vo][bg]amix=inputs=2:duration=first:normalize=0,"
+                "alimiter=limit=0.95[a]")
+        args = [FFMPEG, "-y", "-i", merged, "-stream_loop", "-1", "-i", bgm_path,
+                "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", "%.2f" % total,
+                "-c:v", "libx264", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", final]
+    else:
+        args = [FFMPEG, "-y", "-i", merged, "-vf", vf,
+                "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+                "-c:v", "libx264", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", final]
     r2 = run(args, 1800, cwd=work)
     if r2["rc"] != 0:
         raise RuntimeError("终混失败: %s" % r2["stderr_tail"])
     return {"path": final, "cached": False, "dur": round(probe_dur(final), 2),
-            "subs_seconds": total, "call": r2}
+            "subs_seconds": total, "bgm": bgm_path, "call": r2}
 
 
 def main(argv=None):

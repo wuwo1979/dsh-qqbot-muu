@@ -69,9 +69,10 @@ export default {
         return { ok: true, msg: lines.join('\n') };
       }
       if (action === 'start' || action === 'warm') {
-        let h = await health(cfg, true);
+        // 阶段 0：只有"明确要求拉起"这里的调用才允许唤醒（health 默认不再有副作用）
+        let h = await health(cfg, true, { allowStart: true });
         if (!h.ok) {
-          // health() 内部会限频拉起 Ollama 桌面版；这里等它把端口开出来
+          // health() 内部会限频拉起 Ollama / Strata；这里等它把端口开出来
           for (let i = 0; i < 5 && !h.ok; i += 1) {
             await new Promise((r) => setTimeout(r, 2000));
             h = await health(cfg, true);

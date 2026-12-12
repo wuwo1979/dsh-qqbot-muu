@@ -937,7 +937,16 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     });
     setApprovalDispatch(myNs, myApprovalHandler);
     // 挂到宿主根 ctx(与 Web GUI 审批转发器同层)并 prepend 插链首 —— 保证本 bot 的审批先被 QQ 通道接管
-    const approvalCtx = ((ctx.root) || ctx);
+    // 2026-12-12 修（DSH Next 0.2.x / 新 cordis 实证）：
+    //   新内核下 `ctx.root` 属于"需要 inject 才能取的服务" —— 直接读会抛
+    //   `cannot get property "root" without inject`。旧代码在 bootstrap 主线上裸读，
+    //   于是**整个网关启动失败**（日志：凭据热更新后启动网关失败 / 此后无 Bot ready）。
+    //   这里退回当前 ctx 即可：审批监听仍然注册得上，最坏只是挂的层级浅一层。
+    let approvalCtx = ctx;
+    try {
+        approvalCtx = (ctx.root || ctx);
+    }
+    catch { /* 未 inject root：退回当前 ctx */ }
     approvalCtx.on('approval/request', makeApprovalListener(myApprovalHandler), { prepend: true });
     // ── expose:'all' 的扩展工具：**启动即注册**（2026-10-10 主人定）────────────
     //  ⚠️ 之前它只挂在 agent/pre-step 上（那是"每个 QQ 会话每步"才触发）⇒

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import difflib
 import hashlib
 import json
 import os
@@ -266,6 +267,32 @@ IMPERATIVE = re.compile(
 ACK_ONLY = re.compile(
     r'^[\s。，！？…~～、了吧啊呀哦噢嗯哈呵嘿额诶嘛嘞哟喔好行对是可中成的|？?呸草乐绷嘶滴捏嗷呜喂]+$')
 
+# 噪声目标：乱码式复读（orz/OTZ 串、连打十个哈、同一个字重复 6 次以上）。
+# 这类样本学进去只会让模型学会"复读"，是 v3 产物变呆的原因之一。
+GARBAGE_RE = re.compile(r'(orz|OTZ|233{2,}|[哈草笑]{6,}|([^\s])\2{5,})', re.I)
+
+
+# ── 回复类型（--style-only 用）──────────────────────────────────────────
+# 目标不是"判得多准"，而是让数据集里**每条短回复是哪一类**可统计、可抽检。
+# 分类顺序有意义：先认"短问"，再认"撒娇/附和/接梗"，剩下的算"其他"。
+REPLY_TYPE_RULES = (
+    ('短问', re.compile(r'[？?]\s*$')),
+    ('撒娇', re.compile(r'(嘛|呜呜|哼|抱抱|贴贴|蹭|不要嘛|讨厌|本鲸要|咕噜咕噜)')),
+    ('附和', re.compile(r'^(对|是|确实|真的|可不|就是说|对啊|是的|嗯+|啊这|笑死|草|哈哈|好家伙|离谱)')),
+    ('接梗', re.compile(r'(本鲸|咕噜|鲸|（）|\(\)|草|绷|乐|🐟|噗)')),
+    ('转移', re.compile(r'^(那|话说|诶|哎|所以|然后|要不)')),
+)
+
+
+def reply_type_of(tgt: str) -> str:
+    t = str(tgt or '').strip()
+    if not t:
+        return '不回'
+    for name, rx in REPLY_TYPE_RULES:
+        if rx.search(t):
+            return name
+    return '其他'
+
 
 def _progress(done: int, total: int, t0: float, label: str, every: int = 300) -> None:
     """训练数据构建也要有可见进度：百分比 + 已用/预计剩余，全部 stdout。"""
@@ -277,9 +304,47 @@ def _progress(done: int, total: int, t0: float, label: str, every: int = 300) ->
     print(f'  {label} {done}/{total} ({pct:5.1f}%) 已用 {el:5.1f}s 预计还需 {eta:5.1f}s', flush=True)
 
 
+def context_turns(seq, i, ctx_max, reply_gap_min, max_target, target_from, ctx_gap_min=None):
+    """从目标前一句往前取上下文，返回 [{'role','content'}]（已合并连续同角色）。
+
+    target_from = 目标回复是谁说的；跟他同一人的历史算 assistant，其余算 user。
+    ctx_gap_min = 上下文允许的最大静默（默认同 reply_gap_min）。事件型聊天里上下文
+    可以比"这句是不是回话"松，所以单独一个参数。
+    """
+    gap_min = reply_gap_min if ctx_gap_min is None else ctx_gap_min
+    turns = []
+    last_ts = seq[i]['ts']
+    for back in range(1, ctx_max + 1):
+        j = i - back
+        if j < 0:
+            break
+        c = seq[j]
+        # 上下文自身也不能跨话题断档（会话切过分，这里再兜一层）
+        if last_ts - c['ts'] > gap_min * 60:
+            break
+        text = c['text'].strip()
+        if not (1 <= len(text) <= max_target):
+            # 中间少一句就会把不相邻的两句拼成一段，宁可从这里截断
+            break
+        role = 'assistant' if c['from'] == target_from else 'user'
+        if role == 'user':
+            text = f"{c['from']}：{text}"
+        # 从后往前插：要合并的是**更早**的那条（turns[0]），不是 turns[-1]
+        if turns and turns[0]['role'] == role:
+            turns[0]['content'] = text + '\n' + turns[0]['content']
+        else:
+            turns.insert(0, {'role': role, 'content': text})
+        last_ts = c['ts']
+    # 上下文从"自己上一句"开头不符合标准 chat 格式，也没信息价值：去掉前导 assistant
+    while turns and turns[0]['role'] == 'assistant':
+        turns.pop(0)
+    return turns
+
+
 def make_samples(msgs: list[dict], system: str, ctx_max=6, max_chars=600,
                  min_target=2, max_target=200, val_ratio=0.05, seed=42,
-                 session_gap_min=45, reply_gap_min=15, val_mode='session'):
+                 session_gap_min=45, reply_gap_min=15, val_mode='session',
+                 style_only=False, neg_ratio=0.12, target_max=40, views=1):
     """按「时间 → 会话 → 对话人 → 顺序」切样本。
 
     和 v4 的区别（v4 答非所问的根因）：
@@ -293,8 +358,14 @@ def make_samples(msgs: list[dict], system: str, ctx_max=6, max_chars=600,
     sessions = split_sessions(msgs, session_gap_min)
     total = sum(len(s) for s in sessions)
     print(f'  会话 {len(sessions)} 段 / 消息 {total} 条（断档阈值 {session_gap_min} 分钟）')
+    if style_only:
+        max_target = min(max_target, target_max)
+        ctx_max = max(1, min(ctx_max, 6))
+        print(f'  [style-only] 只留 {min_target}~{max_target} 字短回复，上文最多 {ctx_max} 句，'
+              f'"没回"负样本上限 {neg_ratio:.0%}')
 
-    samples, stat = [], collections.Counter()
+    samples, negatives, stat = [], [], collections.Counter()
+    seen_sig = set()
     t0 = time.time()
     done = 0
     for raw in sessions:
@@ -304,7 +375,7 @@ def make_samples(msgs: list[dict], system: str, ctx_max=6, max_chars=600,
         for i, m in enumerate(seq):
             done += 1
             _progress(done, total, t0, '切样本')
-            if m['from'] not in HUMANS:
+            if m['from'] in BOT:
                 stat['skip_not_human'] += 1
                 continue
             tgt = m['text'].strip()
@@ -316,6 +387,9 @@ def make_samples(msgs: list[dict], system: str, ctx_max=6, max_chars=600,
                 continue
             if IMPERATIVE.search(tgt):
                 stat['skip_imperative'] += 1
+                continue
+            if style_only and GARBAGE_RE.search(tgt):
+                stat['skip_garbage'] += 1
                 continue
             if i == 0:
                 stat['skip_no_prev'] += 1
@@ -329,32 +403,20 @@ def make_samples(msgs: list[dict], system: str, ctx_max=6, max_chars=600,
                 stat['skip_stale'] += 1
                 continue
 
-            turns = []
-            last_ts = m['ts']
-            for back in range(1, ctx_max + 1):
-                j = i - back
-                if j < 0:
-                    break
-                c = seq[j]
-                # 上下文自身也不能跨话题断档（会话切过分，这里再兜一层）
-                if last_ts - c['ts'] > reply_gap_min * 60:
-                    break
-                text = c['text'].strip()
-                if not (1 <= len(text) <= max_target):
-                    # 中间少一句就会把不相邻的两句拼成一段，宁可从这里截断
-                    break
-                role = 'assistant' if c['from'] == m['from'] else 'user'
-                if role == 'user':
-                    text = f"{c['from']}：{text}"
-                # 从后往前插：要合并的是**更早**的那条（turns[0]），不是 turns[-1]
-                if turns and turns[0]['role'] == role:
-                    turns[0]['content'] = text + '\n' + turns[0]['content']
-                else:
-                    turns.insert(0, {'role': role, 'content': text})
-                last_ts = c['ts']
-            # 上下文从"自己上一句"开头不符合标准 chat 格式，也没信息价值：去掉前导 assistant
-            while turns and turns[0]['role'] == 'assistant':
-                turns.pop(0)
+            turns = context_turns(seq, i, ctx_max, reply_gap_min, 150, m['from'], ctx_gap_min=30)
+            # 复述过滤：目标如果把上一句原样（或换几个字）说回来，学进去就只会复读。
+            # 这是 v4 里"今天加班… → 哈，今天加班…"的直接来源。
+            if style_only and turns and turns[-1]['role'] == 'user':
+                norm = lambda x: re.sub(r'[\W_]+', '', x)
+                u_norm = norm(turns[-1]['content'])
+                t_norm = norm(tgt)
+                if len(t_norm) >= 4:
+                    echo = t_norm in u_norm or u_norm in t_norm
+                    if not echo and len(t_norm) >= 6 and len(u_norm) >= 6:
+                        echo = difflib.SequenceMatcher(None, t_norm, u_norm).ratio() >= 0.6
+                    if echo:
+                        stat['skip_echo'] += 1
+                        continue
             if not turns or turns[-1]['role'] != 'user':
                 stat['skip_no_user_tail'] += 1
                 continue
@@ -362,14 +424,65 @@ def make_samples(msgs: list[dict], system: str, ctx_max=6, max_chars=600,
             if total_chars > max_chars:
                 stat['skip_too_long'] += 1
                 continue
+            # 近似重复：同一个"上一句 + 同一句回复"反复出现时只留一条，
+            # 否则模型把这句当固定答案背下来（旧数据集里"没绷住"出现过几十次）
+            sig = (m['from'], re.sub(r'\W', '', turns[-1]['content'])[-16:], re.sub(r'\W', '', tgt))
+            if style_only and sig in seen_sig:
+                stat['skip_dup'] += 1
+                continue
+            seen_sig.add(sig)
             samples.append({
                 'messages': [{'role': 'system', 'content': system}] + turns
                             + [{'role': 'assistant', 'content': tgt}],
                 'meta': {'scope': scope, 'src': src, 'session': int(seq[0]['ts']),
                          'from': m['from'], 'ts': m['ts_raw'], 'parts': m['parts'],
-                         'turns': len(turns), 'len': len(tgt)},
+                         'turns': len(turns), 'len': len(tgt),
+                         'reply_type': reply_type_of(tgt) if style_only else '未分类'},
             })
             stat['built'] += 1
+            # 多视角（--views N）：同一条回复按 1 轮 / 3 轮 / 5 轮上文各出一份，
+            # 让模型学会"给多少上下文都能接"，而不是只背某一种配对。
+            if views >= 2 and len(turns) > 1:
+                k = 1
+                while 2 * k - 1 < len(turns) and k < views:
+                    sub = turns[-(2 * k - 1):]
+                    k += 1
+                    if sub[0]['role'] != 'user':
+                        continue
+                    samples.append({
+                        'messages': [{'role': 'system', 'content': system}] + sub
+                                    + [{'role': 'assistant', 'content': tgt}],
+                        'meta': {'scope': scope, 'src': src, 'session': int(seq[0]['ts']),
+                                 'from': m['from'], 'ts': m['ts_raw'], 'parts': m['parts'],
+                                 'turns': len(sub), 'len': len(tgt), 'view': f'short{len(sub)}',
+                                 'reply_type': reply_type_of(tgt) if style_only else '未分类'},
+                    })
+                    stat['built_short'] += 1
+
+        # ── "她没回"负样本（只有 --style-only）──────────────────────────
+        # 真人的群聊里，很多话就是没人接。学会"这条不该我说话"比多答十句更像人；
+        # 样本形态是空 assistant（模型输出立即结束），运行时若拿到空串就不发。
+        if style_only and neg_ratio > 0:
+            for i, m in enumerate(seq[:-1]):
+                nxt = seq[i + 1]
+                if m['from'] in BOT or nxt['from'] in BOT:
+                    continue                     # 要么她接了，要么是她在说
+                if nxt['ts'] - m['ts'] > reply_gap_min * 60:
+                    continue                     # 隔太久，属于"不在场"，不是"在场没接"
+                tgt = m['text'].strip()
+                if not (min_target <= len(tgt) <= max_target):
+                    continue
+                turns = context_turns(seq, i, ctx_max, reply_gap_min, 150, m['from'], ctx_gap_min=30)
+                if not turns or turns[-1]['role'] != 'user':
+                    continue
+                negatives.append({
+                    'messages': [{'role': 'system', 'content': system}] + turns
+                                + [{'role': 'assistant', 'content': ''}],
+                    'meta': {'scope': scope, 'src': src, 'session': int(seq[0]['ts']),
+                             'from': m['from'], 'ts': m['ts_raw'], 'parts': m['parts'],
+                             'turns': len(turns), 'len': 0, 'reply_type': '不回'},
+                })
+                stat['neg_built'] += 1
 
     print(f'  切样本完成：{stat["built"]} 条（{time.time() - t0:.1f}s）')
 
@@ -378,10 +491,43 @@ def make_samples(msgs: list[dict], system: str, ctx_max=6, max_chars=600,
     for s in samples:
         asst = s['messages'][-1]['content']
         fp = hashlib.sha1((str(int(s['meta']['session'])) + '|' + s['meta']['ts'] + '|'
+                           + str(len(s['messages'])) + '|'
                            + re.sub(r'\s+', '', asst)).encode('utf-8')).hexdigest()
         if fp not in best or s['meta']['turns'] > best[fp]['meta']['turns']:
             best[fp] = s
     samples = list(best.values())
+    # 说话人均衡：两个人各占一半最好；一边独大时模型会变成"某一个人的口吻"，
+    # 而不是"像个人"。按最少那位的 1.2 倍封顶，多出来的随机丢。
+    if style_only and samples:
+        by_from = collections.defaultdict(list)
+        for s in samples:
+            by_from[s['meta']['from']].append(s)
+        counts = {k: len(v) for k, v in by_from.items()}
+        # 只在"两个人量级相当"时才均衡；某人本来就只有几条（朵朵），
+        # 拿他当基准会把数据集砍成几十条（踩过）
+        if min(counts.values()) >= 0.2 * max(counts.values()):
+            cap = max(1, int(min(counts.values()) * 1.2))
+            rnd2 = random.Random(seed + 2)
+            keep = []
+            for v in by_from.values():
+                rnd2.shuffle(v)
+                keep.extend(v[:cap])
+            stat['skip_speaker_cap'] = len(samples) - len(keep)
+            samples = keep
+            print(f'  说话人均衡：每人上限 {cap} 条，'
+                  + ' '.join(f'{k}={min(n, cap)}' for k, n in sorted(counts.items())))
+        else:
+            print('  说话人均衡：跳过（'
+                  + ' '.join(f'{k}={n}' for k, n in sorted(counts.items())) + '，量级差太多）')
+    if negatives:
+        # 负样本不许压过正样本：按比例截断后打散混入（同会话仍归同一侧，不影响泄漏检查）
+        cap = max(0, int(len(samples) * float(neg_ratio)))
+        rnd = random.Random(seed + 1)
+        rnd.shuffle(negatives)
+        picked = negatives[:cap]
+        samples.extend(picked)
+        stat['neg_kept'] = len(picked)
+        print(f'  "没回"负样本：候选 {len(negatives)} 条，按 {neg_ratio:.0%} 上限留 {len(picked)} 条')
     train, val, info = split_train_val(samples, val_ratio=val_ratio, seed=seed, mode=val_mode)
     stat['val_sessions'] = info['val_sessions']
     stat['train_sessions'] = info['train_sessions']
@@ -490,6 +636,14 @@ def main():
     ap.add_argument('--max-samples', type=int, default=4200)
     ap.add_argument('--session-gap', type=int, default=45, help='静默多少分钟算新会话（默认 45）')
     ap.add_argument('--reply-gap', type=int, default=15, help='距上一句超过多少分钟就不算"回话"（默认 15）')
+    ap.add_argument('--style-only', action='store_true',
+                    help='拟人度专用：只留 ≤40 字短回复、上文 ≤3 句、带 reply_type 标签、混入"没回"负样本')
+    ap.add_argument('--views', type=int, default=1,
+                    help='每个目标出几份样本：2 = 完整上文 + 只带最后一句各一份（样本量约翻倍）')
+    ap.add_argument('--target-max', type=int, default=40,
+                    help='--style-only 时目标回复的最大字数（默认 40；调大能多拿样本，但语气会变长）')
+    ap.add_argument('--neg-ratio', type=float, default=0.12,
+                    help='--style-only 时"没回"负样本最多占正样本的比例（默认 0.12）')
     a = ap.parse_args()
 
     paths = [
@@ -509,7 +663,8 @@ def main():
     train, val, stat = make_samples(
         msgs, system, ctx_max=a.ctx_max, max_chars=a.max_chars,
         val_ratio=a.val_ratio, session_gap_min=a.session_gap, reply_gap_min=a.reply_gap,
-        val_mode=a.val_mode)
+        val_mode=a.val_mode, style_only=a.style_only, neg_ratio=a.neg_ratio,
+        target_max=a.target_max, views=a.views)
     if len(train) > a.max_samples:
         train = train[:a.max_samples]
     print('  ' + ' '.join(f'{k}={v}' for k, v in sorted(stat.items())))
@@ -543,9 +698,32 @@ def main():
     srcfile_cnt = collections.Counter(r['meta'].get('src', '') for r in train)
     speaker_cnt = collections.Counter(r['meta']['from'] for r in train)
     turn_cnt = collections.Counter(r['meta'].get('turns', 0) for r in train)
+    # ── 拟人度专项统计：短回复够不够短、类型够不够散、长问短答占多少 ──
+    style = {}
+    if a.style_only:
+        lens = [r['meta']['len'] for r in train]
+        buckets = collections.Counter(
+            '0-10' if n <= 10 else '11-20' if n <= 20 else '21-30' if n <= 30 else '31-40' for n in lens)
+        style['len_buckets'] = dict(sorted(buckets.items()))
+        style['len_avg'] = round(sum(lens) / max(1, len(lens)), 1)
+        style['len_p50'] = sorted(lens)[len(lens) // 2] if lens else 0
+        style['reply_type'] = dict(collections.Counter(r['meta'].get('reply_type', '') for r in train).most_common())
+        neg = sum(1 for r in train if r['meta'].get('reply_type') == '不回')
+        style['neg_ratio'] = round(neg / max(1, len(train)), 3)
+        long_short = sum(
+            1 for r in train
+            if r['messages'][-2]['role'] == 'user' and len(r['messages'][-2]['content']) >= 15
+            and r['meta']['len'] <= 10)
+        style['long_q_short_a'] = long_short
+        style['long_q_short_a_ratio'] = round(
+            long_short / max(1, sum(1 for r in train if r['messages'][-2]['role'] == 'user'
+                                    and len(r['messages'][-2]['content']) >= 15)), 3)
+        print('  【拟人度】' + json.dumps(style, ensure_ascii=False))
     stats = {
         'at': time.strftime('%Y-%m-%d %H:%M:%S'),
         'train': len(train), 'val': len(val), 'raw_after_dedupe': len(msgs),
+        'style_only': bool(a.style_only),
+        'style': style,
         'by_scope': dict(src_cnt), 'by_source_file': dict(srcfile_cnt), 'by_speaker': dict(speaker_cnt),
         'by_turns': dict(sorted(turn_cnt.items())),
         'avg_target_chars': round(sum(r['meta']['len'] for r in train) / max(1, len(train)), 1),

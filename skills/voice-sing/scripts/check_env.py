@@ -35,9 +35,14 @@ RVC_TRAIN_ASSETS = {
 }
 MODEL_ROOTS = [
     Path(r"F:\qqbot\.models\rvc"),
+    Path(r"F:\qqbot\.models\rvc-assets"),
+    Path(r"F:\qqbot\.models\rvc-voices"),   # 2026-12-06：以前没扫这里，自检会报「音色模型 没有」其实是 4 个
     Path(r"F:\qqbot\.models\demucs"),
 ]
-DEMUCS_TORCH_HUB = Path(os.environ.get("TORCH_HOME", str(Path.home() / ".cache" / "torch"))) / "hub" / "checkpoints"
+# 必须和 demo_pipeline / sing.py 里 setdefault 的 TORCH_HOME 同一个值，否则自检看得见、
+# 运行看不见（以前一个查用户目录、一个用仓库 tmp）。
+DEMUCS_TORCH_HUB = Path(os.environ.get("TORCH_HOME", r"F:\qqbot\tmp\torch-home")) / "hub" / "checkpoints"
+DEMUCS_CKPT_SIZE = 84_141_911  # htdemucs 955717e8-8726e21a.th
 
 
 def head(title: str) -> None:
@@ -151,7 +156,7 @@ def main() -> int:
             for pth in sorted(root.rglob("*.pth")):
                 if pth.name in {Path(k).name for k in RVC_TRAIN_ASSETS} or pth.name in RVC_ASSETS:
                     continue
-                if "pretrained" in pth.parts:
+                if any(str(p).startswith("pretrained") for p in pth.parts):
                     continue
                 idx = list(pth.parent.glob("*.index"))
                 user_models.append({"pth": str(pth), "index": str(idx[0]) if idx else None,
@@ -169,11 +174,20 @@ def main() -> int:
     if DEMUCS_TORCH_HUB.is_dir():
         demucs_files = [p.name for p in DEMUCS_TORCH_HUB.glob("*.th")] + \
                        [p.name for p in DEMUCS_TORCH_HUB.glob("*.pt")]
-    if demucs_files:
-        log(f"torch hub 里已有: {', '.join(demucs_files)}")
-    else:
-        log(f"没有（首次跑 demucs 会自动下到 {DEMUCS_TORCH_HUB}，htdemucs 约 80MB）")
+    demucs_weight_ok = False
+    for n in demucs_files:
+        if n.startswith("955717e8"):
+            p = DEMUCS_TORCH_HUB / n
+            sz = file_size(p)
+            demucs_weight_ok = sz > DEMUCS_CKPT_SIZE * 0.98
+            log(f"htdemucs : {n}  {human_size(sz)}  {'✓' if demucs_weight_ok else '! 大小不对，重下'}")
+            break
+    if not demucs_files:
+        log(f"没有（放在 {DEMUCS_TORCH_HUB}，htdemucs 约 80MB；现在拆轨失败会**硬失败**不再静默退化）")
+    elif not demucs_weight_ok:
+        log(f"没找到 htdemucs 主权重 955717e8-*.th（现有: {', '.join(demucs_files)}）")
     report["demucs_weights"] = demucs_files
+    report["demucs_weight_ok"] = demucs_weight_ok
 
     # ---------- 6. 小测试：ffmpeg 合成 1 秒正弦并读时长 ----------
     head("ffmpeg 冒烟测试")
@@ -194,13 +208,13 @@ def main() -> int:
     # ---------- 7. 结论 ----------
     head("结论")
     ffmpeg_ok = bool(report.get("ffmpeg"))
-    demucs_ok = pkgs["demucs"] and (torch_ver not in (None, "broken"))
+    demucs_ok = pkgs["demucs"] and (torch_ver not in (None, "broken")) and demucs_weight_ok
     rvc_ok = pkgs["rvc_python"] and (torch_ver not in (None, "broken"))
     asset_ok = len(found_assets) == len(RVC_ASSETS)
 
-    log(f"人声分离 Demucs : {'可跑' if demucs_ok else '缺包 → 会降级成 ffmpeg 中置消音'}")
+    log(f"人声分离 Demucs : {'可跑' if demucs_ok else '不可跑（缺包或缺 htdemucs 权重）→ 拆轨会硬失败'}")
     log(f"换声 RVC        : {'可跑' if (rvc_ok and asset_ok) else '缺包/缺权重 → 会降级成 ffmpeg 变调(可爱模式)'}")
-    log(f"混音 -14 LUFS   : {'可跑' if ffmpeg_ok else '不可用'}")
+    log(f"混音 -15 LUFS   : {'可跑' if ffmpeg_ok else '不可用'}")
 
     log("")
     log("[精确安装命令]")
@@ -222,14 +236,23 @@ def main() -> int:
     for c in install_cmds:
         log("  " + c)
     report["install"] = install_cmds
-    report["ok"] = ffmpeg_ok and not blockers
+    # 退出码必须跟结论一致：以前只看 ffmpeg，缺 demucs/权重也 exit 0，拿它当门禁会被骗。
+    report["ok"] = bool(ffmpeg_ok and demucs_ok and rvc_ok and asset_ok and not blockers)
     report["degraded"] = {"demucs": not demucs_ok, "rvc": not (rvc_ok and asset_ok)}
+    if not demucs_ok:
+        report.setdefault("install", []).append(
+            f"curl -L -o {DEMUCS_TORCH_HUB / '955717e8-8726e21a.th'} "
+            "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th")
 
     if args.json:
         Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         log(f"\n报告已写入 {args.json}")
 
-    return 0 if report["ok"] else 2
+    if report["ok"]:
+        log("\n结论：可以唱（拆轨 / 换声 / 混音全绿）")
+        return 0
+    log("\n结论：还差东西，见上面 [精确安装命令]")
+    return 2
 
 
 if __name__ == "__main__":

@@ -55,3 +55,40 @@ if (missing.length > 0) {
 //   → 整个插件 import 失败（宿主只报一句难懂的 "failed to import"）。
 //   这是个语法级错误：哪怕自检全过，插件也永远加载不起来。
 export * from './dist/index.js';
+
+/**
+ * 2026-12-05：本地算力链路的「谁负责拉起」。
+ *
+ * dsh 反复报 Connection error 的真正原因是没人负责把 0 显存的叫醒代理（8080）和
+ * 网关（8090）留在那里：它们一旦跟着某个终端会话退出，dsh 下一次调用就是 TRANSPORT
+ * 层的 Connection error。dsh 是用户一定开着的程序，所以插件加载时顺手确保代理在跑：
+ *   代理（0 显存）→ 网关（0 显存）→ 用到哪个模型才拉起哪个（空闲 5 分钟卸）。
+ * 幂等：已经在跑就直接返回；不加 detached，避免 Windows 给子进程开独立控制台窗口。
+ */
+import('node:child_process').then(async ({ spawn }) => {
+  const script = 'F:\\qqbot\\scripts\\llm-wake-proxy.mjs';
+  const nodeExe = 'F:\\nodejs\\node.exe';
+  try {
+    if (!existsSync(script) || !existsSync(nodeExe)) return;
+    try {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 1500);
+      try {
+        const r = await fetch('http://127.0.0.1:8080/wake/status', { signal: ac.signal });
+        if (r.ok) return;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch { /* 没在跑 → 继续拉起 */ }
+    spawn(nodeExe, [script], { stdio: 'ignore', windowsHide: true }).unref();
+    try {
+      // 留个证据：以后只要看到这行，就说明"由 dsh 拉起"这条路真的生效了
+      const { appendFileSync, mkdirSync } = await import('node:fs');
+      mkdirSync('F:\\qqbot\\logs', { recursive: true });
+      appendFileSync('F:\\qqbot\\logs\\dsh-hook.log', `${new Date().toISOString()} hook fired, dsh pid=${process.pid}\n`);
+    } catch { /* 日志失败不影响主流程 */ }
+    console.log('[dsh-qqbot-muu] 叫醒代理未运行，已拉起（8080/8081，0 显存）');
+  } catch (e) {
+    console.warn(`[dsh-qqbot-muu] 叫醒代理启动失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+}).catch(() => {});

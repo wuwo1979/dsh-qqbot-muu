@@ -1,5 +1,17 @@
 # 更新日志
 
+## 0.1.24 — 2026-12-12
+
+### 改了什么
+- **新版 DSH / 新 cordis 下 QQ Bot 连不上、回复中途断掉（本次最关键的修复）**：网关启动、频道工具、会话管理三处直接读 `ctx.root`，新内核会直接抛 `cannot get property "root" without inject` —— 整个启动链断在这里，面板一直「离线」、私聊发消息完全没反应。现在三处都改成 try/catch 兜底：拿不到 root 就按降级路径继续跑，绝不让读取失败把整条链路带走。
+- **同一条回复发两遍（先一片段、再一整条）**：`split-reply` 的配置只认 `<数据根>/alive-config.json`，而实际文件在 `.qqbot-extensions/alive-config.json`，于是永远吃默认 40% 概率切片；更糟的是老宿主没有 `background` 时在出站链里 `await` 补发，超过宿主 3 秒硬超时后宿主放弃改写、按原文整条再发一次。现在两个位置都读（`.qqbot-extensions` 优先），没有 background 时用 `setTimeout` 脱离出站链。
+- **本地算力一启动风扇不升档（热到降频，看起来「跑不满」）**：`fan-mode.py --task` 锁的是不存在的 `active` 档，每次只打一句「未知档位: active」就返回 —— GPU 已经满负载，风扇还挂在日常 22%；停止脚本又连着切三次档。现在 `--task` 切 `task` 档（没有 task.json 时退回 `medium`，数值全部取自你自己的配置文件），停止只切一次 daily，并且已在该档且风扇到位时不重复重载 FanControl。
+- **运行时副本里的单实例守护一直是 12-01 之前的旧版**：那个版本在模块顶层调 `__repoRoot()` 直接抛错，日志里那句「单实例守护失败：__repoRoot is not defined」就是它，残留的旧 DSH 进程没人清 → 两个实例各回一次。`sync-plugin-copies` 现在把 `scripts/dsh-instance-guard.mjs` 一起同步进 pnpm 副本。
+
+### 兼容性
+- 旧配置缺字段 → 按内置默认值；旧接口保留；`ctx.root` 拿不到时走降级路径，不再中断启动。
+- 版本号只前进一格，未改任何配置结构；appSecret 依旧可以用插件原生支持的 `QQBOT_SECRET` 环境变量兜底。
+
 ## 0.1.23 — 2026-12-04
 
 ### 改了什么

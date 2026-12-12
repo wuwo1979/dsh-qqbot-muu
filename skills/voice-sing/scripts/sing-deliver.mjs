@@ -13,7 +13,7 @@
  *   node sing-deliver.mjs --song "茶花开了" --conv <...> --pitch 6     # 换半音
  *
  * 默认只唱 45 秒当语音条（微信语音条不支持超长），--full 才整首。
- * 产物固定落 F:/qqbot/out/audio/sing/<slug>-<style>/cover.mp3 + meta.json（本地留档，统一产出目录）。
+ * 产物固定落 F:/qqbot/out/episodes/<slug>-<style>/cover.mp3 + meta.json（一条作品一个目录，2026-12-06 统一）。
  */
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, closeSync, writeFileSync } from 'node:fs';
@@ -27,7 +27,8 @@ const SING_PY = join(HERE, 'sing.py');
 const SEND = join(REPO, 'wechat-bridge', 'send-direct.mjs');
 const FFMPEG = join(REPO, '.venv-draw', 'Lib', 'site-packages', 'imageio_ffmpeg',
   'binaries', 'ffmpeg-win-x86_64-v7.1.exe');
-const MEDIA = join(REPO, 'out', 'audio', 'sing');
+// 2026-12-06：产物统一到「一条作品一个目录」= out/episodes/<slug>/（旧址 out/audio/sing 已归档）
+const MEDIA = join(REPO, 'out', 'episodes');
 const TMP = join(REPO, 'tmp', 'sing');
 // DSH 若以 Electron 跑，process.execPath 是 GUI 程序；优先用系统 node 跑子脚本
 const NODE = existsSync('F:/nodejs/node.exe') ? 'F:/nodejs/node.exe' : process.execPath;
@@ -129,7 +130,7 @@ const main = async () => {
   // 维护一份总索引：主人问「都唱过什么、存哪了」时直接看这个（dry 也记，方便查库存）
   const recordIndex = () => {
     try {
-      const idxPath = join(MEDIA, 'index.json');
+      const idxPath = join(MEDIA, '_shared', 'sing-index.json');
       let idx = [];
       try { idx = JSON.parse(readFileSync(idxPath, 'utf8')); } catch { idx = []; }
       if (!Array.isArray(idx)) idx = [];

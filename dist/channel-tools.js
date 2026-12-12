@@ -3784,7 +3784,12 @@ export function ensureExtToolsGlobal(globalCtx) {
             //   证据：主人日志里 context_* + qq_group_admin + 人家的两个工具被**一起移除** ——
             //   说明它们其实都挂在**会话作用域**上（会话一换就没了），也就是说 this.ctx 不是根。
             //   cordis 的 ctx.root 才是根作用域；拿不到就退回原值（行为不变）。
-            const rootCtx = ((globalCtx?.root) ?? globalCtx);
+            // 2026-12-12 修：新 cordis 下 `ctx.root` 未 inject 会抛，裸读会让整段注册直接失败。
+            let rootCtx = globalCtx;
+            try {
+                rootCtx = ((globalCtx?.root) ?? globalCtx);
+            }
+            catch { /* 未 inject root：退回传入的 ctx */ }
             extGlobDiag('root=' + (rootCtx === globalCtx ? 'same-as-passed' : 'DIFFERS'));
             const gctx = rootCtx;
             let toolsObj;
@@ -3918,7 +3923,12 @@ export function ensureExtToolsGlobal(globalCtx) {
 export function ensureContextToolsGlobal(globalCtx) {
     // 2026-10-21 修（trace 实证）：restrict 报 "names unknown global tools" => 我们注册的层不是「全局层」。
     //   cordis 的 ctx.root 才是根作用域；拿不到就退回传入值（行为不变）。
-    const rootOfGlobal = (globalCtx.root ?? globalCtx);
+    // 2026-12-12 修：新 cordis 下 `ctx.root` 未 inject 会抛，裸读会让整段注册直接失败。
+    let rootOfGlobal = globalCtx;
+    try {
+        rootOfGlobal = (globalCtx.root ?? globalCtx);
+    }
+    catch { /* 未 inject root：退回传入值 */ }
     if (rootOfGlobal !== globalCtx)
         traceToolReg('[ctxtool-reg] 用 root ctx 注册（不同于传入的 ctx）');
     try {

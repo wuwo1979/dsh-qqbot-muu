@@ -79,17 +79,17 @@ export const REFERENCE_CONTEXT = [
  * 关着时 local_* 工具照样注册，但一调就回 disabled + 「在哪开」，不会去连后端。
  */
 const localModelsSchema = Schema.object({
-    enabled: Schema.boolean().default(false)
-        .description('本地模型总开关(默认关): 关=local_asr/local_ocr/local_tts/local_llm/local_image 全部直接返回 disabled, 不连后端'),
+    enabled: Schema.boolean().default(true)
+        .description('本地模型总开关(默认开): 关=local_asr/local_ocr/local_tts/local_llm/local_image 全部直接返回 disabled, 不连后端'),
     asr: Schema.boolean().default(false).description('语音转文字(faster-whisper, localai /asr)分开关(默认关)'),
     ocr: Schema.boolean().default(false).description('图片识别(PaddleOCR, localai /ocr)分开关(默认关)'),
     tts: Schema.boolean().default(false).description('语音合成(localai /tts)分开关(默认关; 显存策略见 ttsIdleUnload/ttsNeedVramMb)'),
-    llm: Schema.boolean().default(false).description('本地大模型(localai /llm → strata 35B → 网关 8090 → ollama)分开关(默认关)'),
+    llm: Schema.boolean().default(true).description('本地大模型(localai /llm → strata 35B → 网关 8090 → ollama)分开关(默认开: 短句/闲聊/归纳先走本地, 省云 token)'),
     image: Schema.boolean().default(false).description('文生图(默认走 ai-toolkit 的 FLUX Q8 画质档; 退化到 sd_server 7861 / 8188-8189-7860)分开关(默认关)'),
     localaiUrl: Schema.string().default('http://127.0.0.1:8188').description('localai 地址(asr/ocr/tts/llm 都走它)'),
     ollamaUrl: Schema.string().default('http://127.0.0.1:11434').description('ollama 地址(LLM 兜底)'),
     strataUrl: Schema.string().default('http://127.0.0.1:8080/v1').description('Strata/OpenAI 兼容地址(LLM 主力, 自动补 /v1)'),
-    strataModel: Schema.string().default('qwen3.6-35b-a3b-ud-q4_k_xl').description('Strata 模型名(调它时强制 enable_thinking=false, 否则狂吐思维链)'),
+    strataModel: Schema.string().default('qwen4-35b-a3b-ud-fast').description('Strata 模型名(调它时强制 enable_thinking=false, 否则狂吐思维链; fast 档实测不崩且首字快)'),
     gatewayUrl: Schema.string().default('http://127.0.0.1:8090/v1').description('网关 8090 地址(OpenAI 兼容聚合, 自动补 /v1)'),
     gatewayKey: Schema.string().default('').description('网关鉴权 key(Bearer)。留空=自动读本机 services/gateway/clients.json 或 QQBOT_GATEWAY_KEY（2026-11-29 起不再写死在包里）'),
     gatewayModel: Schema.string().default('').description('网关默认模型名(留空=local-auto)'),
@@ -491,6 +491,31 @@ const ConfigSchemaRaw = Schema.object({
         .description('梗指南(默认开): 按情境在提示词里注入 1~2 条梗候选, 不贴切就不注入(宁缺毋滥)'),
     memesMaxPerTurn: Schema.number().default(1).description('每轮最多注入几条梗候选(1~3, 默认 1)'),
     memeRiskMax: Schema.union(['low', 'mid', 'high']).default('mid').description('梗的风险上限: low=只用安全的; mid=允许轻微阴阳(默认)'),
+    // ── 2026-11-25 任务 D：出站精修（同条去重 / 标点收敛 / 会话口癖；默认关）──
+    styleRefineOn: Schema.boolean().default(false)
+        .description('出站精修总开关(默认关): 开启后才执行同条回复去重、标点收敛与会话口癖'),
+    styleDedupeOn: Schema.boolean().default(true)
+        .description('同条回复去重(默认开): 折叠相邻重复的 2~12 字片段、连续相同整句、连续同句首前缀'),
+    styleDedupeMinLen: Schema.number().min(2).max(12).default(2)
+        .description('相邻重复片段的最小长度(2~12 字, 默认 2; 单字叠词「谢谢/看看」不参与)'),
+    styleDedupeMaxPerReply: Schema.number().min(0).default(3)
+        .description('单条回复最多删除几处重复(默认 3; 删减超过正文实字数 30% 则放弃本轮去重)'),
+    styleCatchphraseOn: Schema.boolean().default(false)
+        .description('会话口癖(默认关): 按概率在最后一段散文末尾追加「咕噜。」或「咕噜噜。」'),
+    styleCatchphraseVariant: Schema.union(['random', 'gulu', 'gululu']).default('random')
+        .description('口癖变体: random=首次命中时随机并锁定 / gulu=咕噜。 / gululu=咕噜噜。'),
+    styleCatchphraseChance: Schema.number().min(0).max(1).default(0.15)
+        .description('口癖命中概率(0~1, 默认 0.15; 未命中不追加)'),
+    styleCatchphraseCooldownMs: Schema.number().min(0).default(1200000)
+        .description('同会话口癖冷却毫秒(默认 1200000=20 分钟; 冷却内不重复注入)'),
+    styleCatchphraseMinChars: Schema.number().min(0).default(4)
+        .description('触发口癖所需正文实字数下限(默认 4; 太短不追加)'),
+    stylePunctOn: Schema.boolean().default(true)
+        .description('标点收敛(默认开): 连续同种标点压到上限, 省略号组归一为「……」并压到上限'),
+    stylePunctMaxRun: Schema.number().min(1).default(1)
+        .description('连续同种标点最多保留几个(默认 1; 数字/字母紧邻的 . 和 : 跳过)'),
+    stylePunctEllipsisMax: Schema.number().min(1).default(1)
+        .description('省略号最多保留几组(默认 1; 「……」计 1 组, ... 和 。。。归一为 …… )'),
 
     access: Schema.object({
         c2cMode: Schema.union(['care', 'open', 'allowlist', 'disabled']).default('care').description('C2C访问模式（默认 care：只允许「特别关心的人」私聊，名单同人格体系的 group-tiers.json）'),

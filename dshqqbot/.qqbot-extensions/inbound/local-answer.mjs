@@ -17,7 +17,7 @@
  *   · 本地模型出话会做一次清洗：去 @、去 markdown、去 [MEDIA:]，超 60 字截断。
  */
 
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { classify, isTask } from '../lib/router-core.mjs';
 import { loadConfig, health, chat, dataRootOf, appendLog, warmup } from '../lib/local-llm.mjs';
@@ -259,6 +259,8 @@ function sanitizeReply(s, maxChars) {
   t = t.replace(/^["'“”‘’「」]+|["'“”‘’「」]+$/g, '');
   t = t.replace(/[*_`#>]+/g, '');
   t = t.replace(/^小蓝[:：]\s*/i, '');
+  // 小模型会把入站前缀当成话的一部分抄回来（实测「群：你在群里说话好少」），这里剥掉
+  t = t.replace(/^[\u4e00-\u9fa5A-Za-z0-9_]{1,8}[:：]\s*/, '');
   // 小模型爱用敬语，人设里不许"您"
   t = t.replace(/您/g, '你');
   t = t.replace(/\s+/g, ' ').trim();
@@ -444,6 +446,34 @@ export function gagReply(text) {
 }
 
 /**
+ * 梗库检索（2026-12-05 主人定的方案）：
+ * 不再"死梗直答"——同一条梗在不合适的场景里直答会出事故。
+ * 改成把命中的梗当**候选**交给本地模型，由它看场景决定用不用。
+ * 梗本体仍来自 worldbook.json（joke / meme / gag* / kb:memes:*），不另建一份表。
+ */
+export function memeCandidates(root, text) {
+  try {
+    const p = join(String(root || '.'), '.qqbot-extensions', 'worldbook.json');
+    if (!existsSync(p)) return [];
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    const list = Array.isArray(j?.entries) ? j.entries : [];
+    const t = String(text || '');
+    const hits = [];
+    for (const e of list) {
+      const id = String(e?.id || '');
+      if (!/(^joke$|^meme$|^gag|^kb:memes)/.test(id)) continue;
+      const keys = Array.isArray(e?.keys) ? e.keys : [];
+      if (!keys.some((k) => k && t.includes(String(k)))) continue;
+      const body = String(e?.text || '').trim();
+      if (body) hits.push(body.slice(0, 80));
+    }
+    return hits.slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * 本地回复的可见标记（2026-12-02 主人要求"一眼分清本地/云端"）。
  * 配置 localMark 可改/置空；默认在句尾缀一个 🖥️。
  */
@@ -511,8 +541,10 @@ export async function onInbound(ctx, next) {
   }
 
   const root = String(cfg?.dataRoot || dataRootOf(cfg));
-  // 后台预热模型（只做一次，失败也无所谓）
-  if (cfg.enabled !== false) warmInBackground(cfg);
+  // 阶段 0：谁答=off 时连"后台预热"也不做 —— 用户发一条消息不应该让 20G 引擎开始加载。
+  // （warmup 内部也已被改成不自动拉起，这里显式短路，省掉一次必然失败的网络请求）
+  const _who = String(cfg?.whoAnswers || 'simple').toLowerCase();
+  if (cfg.enabled !== false && _who !== 'off') warmInBackground(cfg);
   // 作用域：必须带群号/对方 id（`ctx.scope` 只给 'group'/'c2c'，用它会让所有群共用一个锁）
   const scope = scopeOf(ctx);
   // 图片消息：00-vision.mjs 已把图描述写进 state.visionText，正文为空时用它当"人话"
@@ -643,9 +675,15 @@ export async function onInbound(ctx, next) {
     // 记忆/设定也要喂给本地小模型（它答得快，但不能答得"失忆"）
     const recallCtx = recallBlocksOf(ctx?.text);
     const sysBase = String(cfg.systemPrompt || DEFAULT_SYSTEM);
-    const sys = recallCtx
-      ? sysBase + '\n\n# 你记得的事（当成你自己的记忆说出来，别像念资料）\n' + recallCtx
-      : sysBase;
+    // 梗库候选：模型自己判断这条场景该不该接梗（不再死梗直答）
+    const memes = memeCandidates(root, raw);
+    const parts = [sysBase];
+    if (recallCtx) parts.push('# 你记得的事（当成你自己的记忆说出来，别像念资料）\n' + recallCtx);
+    if (memes.length) {
+      parts.push('# 这条消息可能用得上的梗（用不用、怎么用你自己看场景判断；不贴题就别硬塞，宁可不接）\n'
+        + memes.map((m) => '· ' + m).join('\n'));
+    }
+    const sys = parts.join('\n\n');
     // 2026-12-04：训练样本平均带 3.9 轮上文，线上却只发一条 → 分布对不上，
     // 模型当然"答非所问"。这里按同一口径补最近几轮（user 侧带说话人前缀，
     // 和 build-sft-v4.py 生成的训练数据一致）。historyTurns=0 可一键关掉。
