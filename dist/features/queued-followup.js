@@ -272,10 +272,10 @@ export function flushQueuedFollowup(key) {
   return drain(k);
 }
 
-/** 当前排队条数（0=没有待发） */
+/** 当前排队条数（0=没有待发；drain 正在发送时也算 1，避免发送中的微任务间隙被当成空闲） */
 export function pendingQueueSize(key) {
   const q = queues.get(String(key ?? ''));
-  return q ? q.items.length : 0;
+  return q ? q.items.length + (q.sending ? 1 : 0) : 0;
 }
 
 /**
