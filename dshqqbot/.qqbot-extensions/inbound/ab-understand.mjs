@@ -23,9 +23,15 @@ const MOCK_RE = /(吐槽|无语|吐了|什么鬼|服了|逆天|抽象|下头|气
 const SELF_DEP_RE = /(我(?:太|好|真|又|怎么这么|是不是)?(?:菜|蠢|笨|废|不行|弱|废物|垃圾)|我是(?:不是)?傻子|我服了我自己)/;
 const COMFORT_RE = /(求安慰|抱抱|陪我|安慰我|哄我|开导|鼓励|撑不住|emoji|emo|难受|烦死|好烦|累死|好累|太累|累了|崩溃|委屈|难过|焦虑|生气|想哭|不想活|心累|失眠|压力大)/;
 const ASK_EVAL_RE = /(你觉得|你看呢|怎么样|好看吗|好听吗|厉害吗|牛不牛|靠谱吗|要不要|该不该|行不行|给我(?:点|个)?(?:建议|评价)|我这样)/;
+// 2026-12-13 木囿：QQ 小程序/B 站分享卡片（ark/json）是「聚众玩梗」场景，光按分享类处理还不够——
+//   卡片摘要里混着 source_logo / preview 长 URL，模型容易复述摘要或念链接。
+//   这里单列一类，并顺手把这两行噪音从上下文里摘掉（正文里的标题/摘要保留）。
+const CARD_MSG_RE = /\[卡片消息\]|source_logo:\s|preview:\s|qq\.ugcimg\.cn/i;
+const CARD_SHARE_RE = /(小程序|哔哩哔哩|bilibili|b23\.tv|分享|视频)/i;
 
 const HINTS = {
   share: '他在分享，先共鸣；别反讽、别抬杠。',
+  cardShare: '他分享了视频/小程序卡片，接着内容聊或玩梗；别念链接、别复述摘要。',
   mock: '他在吐槽，顺着骂两句；别教育他。',
   selfDep: '他在自嘲，别接成评价你；别补刀。',
   comfort: '他在难受，先陪着；别建议、别发图。',
@@ -58,6 +64,7 @@ export function intentOf(ctx) {
   if (COMFORT_RE.test(text)) return { kind: 'comfort', hint: HINTS.comfort };
   if (ASK_EVAL_RE.test(text)) return { kind: 'askEval', hint: HINTS.askEval };
   if (MOCK_RE.test(text)) return { kind: 'mock', hint: HINTS.mock };
+  if (CARD_MSG_RE.test(text) && CARD_SHARE_RE.test(text)) return { kind: 'cardShare', hint: HINTS.cardShare };
   if (SHARE_RE.test(text)) return { kind: 'share', hint: HINTS.share };
   let quoted = '';
   try {
@@ -75,6 +82,14 @@ function scopeOf(ctx) {
   return m.groupOpenid ? 'group:' + m.groupOpenid : (m.senderId ? 'c2c:' + m.senderId : 'default');
 }
 
+/** 卡片摘要里的 source_logo / preview 长 URL 是噪音，摘掉（保留 摘要/source/title） */
+export function stripCardNoise(text) {
+  return String(text || '')
+    .split('\n')
+    .filter((line) => !/^\s*(?:source_logo|preview):/i.test(line))
+    .join('\n');
+}
+
 export async function onInbound(ctx, next) {
   try {
     const hit = intentOf(ctx);
@@ -84,7 +99,8 @@ export async function onInbound(ctx, next) {
       const now = Date.now();
       if (!(prev && prev.kind === hit.kind && now - prev.ts < 3 * 60 * 1000)) {
         _lastHint.set(scope, { kind: hit.kind, ts: now });
-        const base = String(ctx?.text == null ? '' : ctx.text);
+        const rawBase = String(ctx?.text == null ? '' : ctx.text);
+        const base = CARD_MSG_RE.test(rawBase) ? stripCardNoise(rawBase) : rawBase;
         ctx.rewrite({ text: `${base}\n[听懂]${hit.hint}[/听懂]` });
       }
     }
