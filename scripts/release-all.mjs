@@ -49,6 +49,7 @@ const c = { ok: '\x1b[32m✓\x1b[0m', bad: '\x1b[31m✗\x1b[0m', dim: '\x1b[90m'
 const step = (t) => console.log(`\n\x1b[1m── ${t}\x1b[0m`)
 const ok = (t) => console.log(`  ${c.ok} ${t}`)
 const warn = (t) => console.log(`  \x1b[33m!\x1b[0m ${t}`)
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const die = (t, detail) => {
   console.error(`  ${c.bad} ${t}${detail ? '\n' + String(detail).trim().split('\n').slice(0, 12).map((l) => '    ' + l).join('\n') : ''}`)
   console.error('\n本地检查没过，什么都没推。修完重新跑同一条命令即可。')
@@ -230,6 +231,55 @@ async function api(path, init = {}) {
   let j = null
   try { j = t ? JSON.parse(t) : null } catch { j = t }
   return { ok: r.ok, status: r.status, j }
+}
+
+/**
+ * 把市场 PR 分支重建成「upstream main + 一条条目提交」。
+ *
+ * 旧流程只 PUT 文件、分支历史一直攒着；上游 main 一动，长命分支就变成 dirty，
+ * 但发布验收只看「PR 是 open」——于是出现「脚本说全过、市场 PR 其实合不进去」。
+ * 这里每次都以 upstream main 为父提交重建分支（force），PR 永远只有 1 个 commit。
+ */
+async function rebuildMarketBranch(ymlText) {
+  const baseRef = await api(`/repos/${UPSTREAM}/git/ref/heads/main`)
+  if (!baseRef.ok) throw new Error(`读不到 upstream main（HTTP ${baseRef.status}）`)
+  const baseSha = baseRef.j.object.sha
+  const baseCommit = await api(`/repos/${UPSTREAM}/git/commits/${baseSha}`)
+  if (!baseCommit.ok) throw new Error(`读不到 upstream main commit（HTTP ${baseCommit.status}）`)
+  const blob = await api(`/repos/${FORK}/git/blobs`, {
+    method: 'POST',
+    body: JSON.stringify({ content: Buffer.from(ymlText, 'utf8').toString('base64'), encoding: 'base64' }),
+  })
+  if (!blob.ok) throw new Error(`建 blob 失败（HTTP ${blob.status}）`)
+  const tree = await api(`/repos/${FORK}/git/trees`, {
+    method: 'POST',
+    body: JSON.stringify({
+      base_tree: baseCommit.j.tree.sha,
+      tree: [{ path: MARKET_FILE, mode: '100644', type: 'blob', sha: blob.j.sha }],
+    }),
+  })
+  if (!tree.ok) throw new Error(`建 tree 失败（HTTP ${tree.status}）`)
+  const commit = await api(`/repos/${FORK}/git/commits`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message: `chore(submission): dsh-qqbot-muu ${TAG}`,
+      tree: tree.j.sha,
+      parents: [baseSha],
+    }),
+  })
+  if (!commit.ok) throw new Error(`建 commit 失败（HTTP ${commit.status}）`)
+  const ref = await api(`/repos/${FORK}/git/refs/heads/${MARKET_BRANCH}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ sha: commit.j.sha, force: true }),
+  })
+  if (!ref.ok) {
+    const created = await api(`/repos/${FORK}/git/refs`, {
+      method: 'POST',
+      body: JSON.stringify({ ref: `refs/heads/${MARKET_BRANCH}`, sha: commit.j.sha }),
+    })
+    if (!created.ok) throw new Error(`更新市场分支失败（HTTP ${ref.status}/${created.status}）`)
+  }
+  return commit.j.sha
 }
 
 // ── git 推送辅助：令牌只经 GIT_ASKPASS 传递，绝不出现在命令行 / URL / 日志里 ──
@@ -526,20 +576,21 @@ try {
 const localYml = readFileSync(LOCAL_MARKET, 'utf8')
 const ymlVersion = (/releases\/download\/v([0-9.]+)\//.exec(localYml) || [])[1] || ''
 if (ymlVersion && ymlVersion !== VERSION) die(`市场条目 tarball 指向 v${ymlVersion}，与 ${VERSION} 不一致`, '先改 submission/ 下的条目再发布')
-const prHead = await api(`/repos/${FORK}/contents/${MARKET_FILE}?ref=${MARKET_BRANCH}`)
 if (DRY) ok('（dry-run）将同步市场条目')
 else {
-  const put = await api(`/repos/${FORK}/contents/${MARKET_FILE}`, {
-    method: 'PUT',
-    body: JSON.stringify({
-      message: `chore(submission): dsh-qqbot-muu ${TAG}`,
-      content: Buffer.from(localYml, 'utf8').toString('base64'),
-      branch: MARKET_BRANCH,
-      ...(prHead.ok && prHead.j?.sha ? { sha: prHead.j.sha } : {})
-    })
-  })
-  if (!put.ok) die('同步市场条目失败', JSON.stringify(put.j).slice(0, 300))
-  ok(`市场条目已更新到 ${TAG}`)
+  try {
+    const branchSha = await rebuildMarketBranch(localYml)
+    ok(`市场条目已重建到 upstream main：${branchSha.slice(0, 8)}`)
+  } catch (e) {
+    die('同步市场条目失败', e instanceof Error ? e.message : String(e))
+  }
+  const prBody = `市场条目更新到 ${TAG}。
+
+- 条目路径：\`${MARKET_FILE}\`
+- tarball：\`${TAG}\` 的 GitHub Release 资产
+- npm：https://www.npmjs.com/package/dsh-qqbot-muu/v/${VERSION}
+- Release：https://github.com/${REPO}/releases/tag/${TAG}
+- 变更：详见仓库 [CHANGELOG.md](https://github.com/${REPO}/blob/${TAG}/CHANGELOG.md)`
   // 复用还是新开：旧 PR 已合并/关闭时必须新开，否则 PATCH 会 422
   let reuse = 0
   if (MARKET_PR) {
@@ -549,7 +600,7 @@ else {
   if (reuse) {
     await api(`/repos/${UPSTREAM}/pulls/${reuse}`, {
       method: 'PATCH',
-      body: JSON.stringify({ title: `dsh-qqbot-muu: ${TAG}`, body: `市场条目更新到 ${TAG}（详见仓库 CHANGELOG.md）。` })
+      body: JSON.stringify({ title: `dsh-qqbot-muu: ${TAG}`, body: prBody })
     })
     MARKET_PR_USED = reuse
     ok(`PR #${reuse} 标题/正文已更新`)
@@ -560,11 +611,7 @@ else {
         title: `dsh-qqbot-muu: ${TAG}`,
         head: `${FORK.split('/')[0]}:${MARKET_BRANCH}`,
         base: 'main',
-        body: `市场条目更新到 ${TAG}。
-
-- 条目路径：\`${MARKET_FILE}\`
-- tarball：\`${TAG}\` 的 GitHub Release 资产
-- 变更详见仓库 CHANGELOG.md`
+        body: prBody
       })
     })
     if (!pr.ok) {
@@ -576,7 +623,7 @@ else {
         if (found && found.number) {
           await api('/repos/' + UPSTREAM + '/pulls/' + found.number, {
             method: 'PATCH',
-            body: JSON.stringify({ title: 'dsh-qqbot-muu: ' + TAG, body: '市场条目更新到 ' + TAG + '（详见仓库 CHANGELOG.md）。' })
+            body: JSON.stringify({ title: 'dsh-qqbot-muu: ' + TAG, body: prBody })
           })
           ok('沿用已开的 PR #' + found.number + '，标题/正文已更新到 ' + TAG)
           MARKET_PR_USED = found.number
@@ -644,14 +691,34 @@ if (DRY) {
   }
 
   const prNum = MARKET_PR_USED || MARKET_PR
-  const pr = prNum ? await api(`/repos/${UPSTREAM}/pulls/${prNum}`) : { ok: false, status: 0, j: null }
+  let pr = prNum ? await api(`/repos/${UPSTREAM}/pulls/${prNum}`) : { ok: false, status: 0, j: null }
+  // GitHub 的 mergeable 是异步算的：刚建/刚 force 完可能先给 null，等两轮再判
+  for (let i = 0; i < 4 && pr.ok && pr.j.mergeable === null; i += 1) {
+    await sleep(2000)
+    pr = await api(`/repos/${UPSTREAM}/pulls/${prNum}`)
+  }
+  // 内容冲突（dirty）是硬问题：现场再重建一次分支，别把“合不进去”报成全过
+  if (pr.ok && (pr.j.mergeable === false || String(pr.j.mergeable_state || '') === 'dirty')) {
+    try {
+      await rebuildMarketBranch(localYml)
+      await sleep(4000)
+      pr = await api(`/repos/${UPSTREAM}/pulls/${prNum}`)
+      ok(`市场 PR #${prNum} 冲突，已自动重建分支并重查`)
+    } catch (e) {
+      problems.push(`市场 PR #${prNum} 冲突且自动重建失败：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
   if (!prNum) problems.push('这次没拿到市场 PR 编号（上一步没开/没复用成功）')
   else if (!pr.ok) problems.push(`市场 PR #${prNum} 查不到（HTTP ${pr.status}）`)
   else {
     const t = String(pr.j.title || '')
+    const mState = String(pr.j.mergeable_state || 'unknown')
     if (pr.j.state !== 'open') problems.push(`市场 PR #${prNum} 状态是 ${pr.j.state}（应为 open）`)
     else if (!t.includes(VERSION)) problems.push(`市场 PR #${prNum} 标题还是「${t}」，没带上 ${VERSION}`)
-    else lines.push(`市场 PR          #${prNum} open · ${t}`)
+    else if (pr.j.mergeable === false || mState === 'dirty') problems.push(`市场 PR #${prNum} 仍合不进去（mergeable=${pr.j.mergeable} state=${mState}）`)
+    else if (mState === 'unstable') lines.push(`市场 PR          #${prNum} open · ${t}（mergeable，检查待完成）`)
+    else if (mState === 'blocked') lines.push(`市场 PR          #${prNum} open · ${t}（待上游审批/检查）`)
+    else lines.push(`市场 PR          #${prNum} open · ${t}（mergeable=${pr.j.mergeable ?? '计算中'} state=${mState}）`)
   }
 
   console.log('')
