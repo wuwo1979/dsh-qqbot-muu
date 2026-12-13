@@ -31,6 +31,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { ModelResolver } from '../model/model-resolver.js';
 import { IdleEvictor } from './idle-evictor.js';
 import { markTurnAborted } from '../gateway/debounce.js';
+import { queueFollowup } from '../features/queued-followup.js';
 import { apply as mountChannelTools, readContextPending, clearContextPending, ensureContextToolsGlobal, restrictContextTools, ensureExtToolsGlobal } from '../channel-tools.js';
 import { createGroupAdmin } from '../api/group-admin.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -1654,13 +1655,23 @@ export class SessionManager {
         if (!record)
             return false;
         try {
-            const message = createUserMessage({
-                content: [{ type: 'text', text }],
-                source: (sourceKind && sourceKind !== 'user' ? { kind: sourceKind } : { kind: 'user' }),
+            // ★ 2026-12-13：定时/主动注入统一走合并队列 —— 原来一条 followup 一个宿主队列位，
+            //   连着触发几次就会在回合结束后逐条开回合（用户看到的「排队消息堆积 + 回多次」）。
+            const r = queueFollowup({
+                agent: record.agent,
+                record,
+                key: record.sessionId || key,
+                text,
+                sourceKind,
+                makeMessage: createUserMessage,
+                logger: this.logger,
+                // 跨会话/定时消息去重窗口稍长：同一句提醒 2 分钟内不重复触发
+                dedupeMs: 120_000,
             });
-            record.agent.followup(message);
+            if (r === 'no-followup')
+                return false;
             record.lastActivity = Date.now();
-            this.logger.info(`injectToPeer: ${key} ok`);
+            this.logger.info(`injectToPeer: ${key} ${r === 'dup' ? '重复已忽略' : '已入合并队列'}`);
             return true;
         }
         catch (err) {

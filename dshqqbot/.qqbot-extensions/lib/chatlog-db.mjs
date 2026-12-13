@@ -25,11 +25,12 @@
  */
 
 import {
-  existsSync, readdirSync, openSync, closeSync, readSync, fstatSync, statSync, appendFileSync, mkdirSync,
+  existsSync, readdirSync, openSync, closeSync, readSync, fstatSync, statSync, appendFileSync, mkdirSync, readFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { getHandle, dbFile, maintainDb } from './memory-db.mjs';
+import { nameForScope } from './person-link.mjs';
 
 export const DEFAULTS = {
   enabled: true,
@@ -64,7 +65,44 @@ CREATE TABLE IF NOT EXISTS chat_meta (
   k TEXT PRIMARY KEY,
   v TEXT
 );
+
+-- 2026-12-12：把「同一个人在 QQ 和微信各有一份 scope」合并成一个人。
+-- QQ 的 c2c:<openid> 和微信的 wechat:<wxid> 原本是两套孤立台账，
+-- 检索时只能各查各的；有了这张映射就能按「人」统一取回。
+CREATE TABLE IF NOT EXISTS chat_person (
+  scope    TEXT PRIMARY KEY,
+  person   TEXT NOT NULL,
+  platform TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_chat_person_name ON chat_person(person);
 `;
+
+/**
+ * 人工覆盖层：`{dataRoot}/.qqbot/person-links.json`。
+ *
+ * ⚠️ 2026-12-13：原来这里硬编码了家里几个人的真实 openid / wxid —— 既会随 npm 包发出去，
+ * 也让「换个人用」变成改源码。现在一律从本机数据文件读（不进包、不进 git）：
+ *   { "links": [{ "person": "昵称", "platform": "qq", "scope": "c2c:<openid>" }, ...] }
+ * 没配也能用：未列出的 scope 先按会话里出现最多的昵称兜底，再查 person-link 的跨渠道登记表。
+ */
+function readPersonLinksLocal(root) {
+  try {
+    const p = join(String(root || '.'), '.qqbot', 'person-links.json');
+    if (!existsSync(p)) return [];
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    const list = Array.isArray(j) ? j : (Array.isArray(j?.links) ? j.links : []);
+    return list
+      .map((x) => ({
+        person: String(x?.person ?? '').trim(),
+        platform: String(x?.platform ?? '').trim(),
+        scope: String(x?.scope ?? '').trim(),
+      }))
+      .filter((x) => x.person && x.scope);
+  } catch {
+    return [];
+  }
+}
+
 
 function ensureChat(h) {
   try {
@@ -72,6 +110,8 @@ function ensureChat(h) {
     const ok = h.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat'").get();
     if (!ok) h.db.exec(CHAT_SCHEMA);
     backfillCleanText(h);
+    backfillCleanText3(h);
+    backfillChatPerson(h);
     // v1：早期把 c2c 的 sender_id 当昵称存了，清成可读称呼（只跑一次）
     const done = h.db.prepare("SELECT 1 FROM chat_meta WHERE k='mig:sender_name_v1'").get();
     if (!done) {
@@ -107,6 +147,31 @@ function backfillCleanText(h) {
   } catch { /* 清洗失败不影响主流程 */ }
 }
 
+/** 2026-12-12：清掉更早那批注入块（信条/成长/手边/情绪回响/性格观），只跑一次 */
+function backfillCleanText3(h) {
+  const done = h.db.prepare("SELECT 1 FROM chat_meta WHERE k='mig:clean_v3'").get();
+  if (done) return;
+  try {
+    const rows = h.db
+      .prepare(
+        "SELECT fp, text FROM chat WHERE text LIKE '%[信条]%' OR text LIKE '%[成长]%' OR text LIKE '%[手边]%'" +
+        " OR text LIKE '%[情绪回响]%' OR text LIKE '%[性格观%' OR text LIKE '%[/成长]%' OR text LIKE '%[/信条]%'",
+      )
+      .all();
+    if (rows.length) {
+      const upd = h.db.prepare('UPDATE chat SET text=? WHERE fp=?');
+      h.db.exec('BEGIN');
+      try {
+        for (const r of rows) upd.run(cleanChatText(r.text), r.fp);
+        h.db.exec('COMMIT');
+      } catch {
+        h.db.exec('ROLLBACK');
+      }
+    }
+    h.db.prepare("INSERT OR IGNORE INTO chat_meta(k, v) VALUES ('mig:clean_v3', '1')").run();
+  } catch { /* 清洗失败不影响主流程 */ }
+}
+
 /** 用群聊里同一 openid 的昵称，回填私聊/缺名的 sender（只跑一次） */
 function backfillSenderNames(h) {
   const done = h.db.prepare("SELECT 1 FROM chat_meta WHERE k='mig:sender_name_v2'").get();
@@ -137,6 +202,131 @@ function backfillSenderNames(h) {
     }
     h.db.prepare("INSERT OR IGNORE INTO chat_meta(k, v) VALUES ('mig:sender_name_v2', '1')").run();
   } catch { /* 回填失败不影响主流程 */ }
+}
+
+/**
+ * 2026-12-12：建立 scope → 人 的映射。
+ * 为什么需要：同一个人在 QQ 和微信各有一份 scope，两套台账各自孤立，检索时只能二选一，
+ * 回忆是割裂的。有了映射才能"按人统一取回"。
+ * 只补缺不覆盖：人工改过的映射优先。
+ */
+function backfillChatPerson(h) {
+  try {
+    const has = h.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_person'").get();
+    if (!has) h.db.exec(CHAT_SCHEMA);
+    const ins = h.db.prepare('INSERT OR IGNORE INTO chat_person(scope, person, platform) VALUES (?,?,?)');
+    // 人工覆盖层优先：文件里写了就以文件为准（原来 INSERT OR IGNORE 改不动已有映射，写注释说"优先"却不生效）
+    const upsert = h.db.prepare(`
+      INSERT INTO chat_person(scope, person, platform) VALUES (?,?,?)
+      ON CONFLICT(scope) DO UPDATE SET person = excluded.person, platform = excluded.platform
+      WHERE chat_person.person != excluded.person OR chat_person.platform != excluded.platform`);
+    for (const p of readPersonLinksLocal(h.root)) upsert.run(p.scope, p.person, p.platform);
+
+    // 群聊不能挂在某个人名下——否则「在群里说过的话」会被当成和他的私聊回忆。
+    // 每次进来都顺手纠一次（chat_person 只有十几行，很便宜）。
+    h.db.exec(`
+      UPDATE chat_person SET person = 'QQ群·' || substr(scope, 7, 6), platform = 'qq-group'
+       WHERE scope LIKE 'group:%' AND person NOT LIKE 'QQ群%';
+      UPDATE chat_person SET person = '微信群·' || substr(scope, 8, 11), platform = 'wechat-group'
+       WHERE scope LIKE '%@chatroom' AND person NOT LIKE '微信群%';
+    `);
+
+    // 还有没归类的 scope 才去扫（376k 行的相关子查询不便宜，不能每次都跑）
+    const distinct = Number(h.db.prepare('SELECT COUNT(DISTINCT scope) AS n FROM chat').get()?.n) || 0;
+    const mapped = Number(h.db.prepare('SELECT COUNT(*) AS n FROM chat_person').get()?.n) || 0;
+    if (mapped >= distinct) return;
+
+    const rows = h.db.prepare(`
+      SELECT c.scope AS scope,
+             (SELECT c2.sender FROM chat c2
+               WHERE c2.scope = c.scope AND c2.dir = 'in'
+                 AND c2.sender NOT IN ('对方', '群友', '小蓝')
+               GROUP BY c2.sender ORDER BY COUNT(*) DESC LIMIT 1) AS nick
+        FROM chat c
+       WHERE NOT EXISTS (SELECT 1 FROM chat_person p WHERE p.scope = c.scope)
+       GROUP BY c.scope
+    `).all();
+    for (const r of rows) {
+      const s = String(r.scope || '');
+      let nick = String(r.nick || '').trim();
+      // 昵称缺失（老数据把 c2c 发送者洗成了「对方」）时，查 person-link 的跨渠道登记表：
+      // QQ / 微信 / 小天才的别名 → 名字，比自己猜准，也省掉了硬编码 id。
+      if (!nick || looksLikeOpenid(nick)) {
+        try {
+          const alt = String(nameForScope(h.root, s) || '').trim();
+          if (alt) nick = alt;
+        } catch { /* 查不到就用空昵称跳过 */ }
+      }
+      if (!nick || looksLikeOpenid(nick)) continue;
+      const platform = s.startsWith('wechat:') ? 'wechat'
+        : s.startsWith('douyin:') ? 'douyin'
+          : s.startsWith('group:') ? 'qq-group' : 'qq';
+      ins.run(s, nick, platform);
+    }
+  } catch { /* 归类失败不影响主流程 */ }
+}
+
+/** 查一个 scope 属于谁（没有映射就返回空串） */
+function personOfScope(h, scope) {
+  try {
+    return String(h.db.prepare('SELECT person FROM chat_person WHERE scope = ?').get(String(scope || ''))?.person || '');
+  } catch { return ''; }
+}
+
+/** 列出所有「人」及其在各平台的 scope 和条数 */
+export function listPersons(dataRoot) {
+  try {
+    const h = handleOf(dataRoot);
+    return h.db.prepare(`
+      SELECT p.person AS person, p.platform AS platform, p.scope AS scope,
+             (SELECT COUNT(*) FROM chat c WHERE c.scope = p.scope) AS total
+        FROM chat_person p
+       ORDER BY p.person, p.platform
+    `).all().map((r) => ({
+      person: String(r.person || ''),
+      platform: String(r.platform || ''),
+      scope: String(r.scope || ''),
+      total: Number(r.total) || 0,
+    }));
+  } catch { return []; }
+}
+
+/**
+ * 统一回忆检索：按「人」跨 QQ / 微信 / 抖音 一起取，而不是只查某一个 scope。
+ * 这是"把两套台账统一起来"的入口——问「我和启星聊过什么」时不该分平台。
+ */
+export function recallUnified(dataRoot, {
+  person = '', query = '', limit = 30, afterTs = 0, beforeTs = 0, scopes = null,
+} = {}) {
+  try {
+    const h = handleOf(dataRoot);
+    const lim = Math.max(1, Math.min(200, Number(limit) || 30));
+    let sc = Array.isArray(scopes) && scopes.length ? scopes.map(String) : null;
+    if (!sc && person) {
+      sc = h.db.prepare('SELECT scope FROM chat_person WHERE person = ?').all(String(person)).map((r) => String(r.scope));
+    }
+    const where = [];
+    const args = [];
+    if (sc) {
+      if (!sc.length) return [];
+      where.push(`scope IN (${sc.map(() => '?').join(',')})`);
+      args.push(...sc);
+    }
+    if (Number(afterTs) > 0) { where.push('ts >= ?'); args.push(Number(afterTs)); }
+    if (Number(beforeTs) > 0) { where.push('ts <= ?'); args.push(Number(beforeTs)); }
+    const qRaw = Array.isArray(query) ? query : (String(query || '').trim() ? [String(query).trim()] : []);
+    const qs = qRaw.map((x) => String(x).trim()).filter(Boolean).slice(0, 6);
+    if (qs.length) {
+      where.push('(' + qs.map(() => 'text LIKE ?').join(' OR ') + ')');
+      for (const one of qs) args.push('%' + one.replace(/[%_]/g, ' ') + '%');
+    }
+    const sql = `SELECT * FROM chat ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ts DESC LIMIT ?`;
+    return h.db.prepare(sql).all(...args, lim).map((r) => {
+      const row = rowToChat(r);
+      row.person = personOfScope(h, r.scope);
+      return row;
+    }).reverse();
+  } catch { return []; }
 }
 
 /** 平台昵称缺失时，别把 32 位 openid 当人名用 */
@@ -234,7 +424,19 @@ export function cleanChatText(text) {
   t = stripTagBlock(t, 'B站', true);
   t = stripTagBlock(t, '别重复', true);
   t = stripTagBlock(t, '听懂', true);
+  // 2026-12-12：线上台账里还有一批更早的注入块（信条/成长/手边/情绪回响/性格观）。
+  // 它们从不来自用户输入，且常被 500 字截断成"只有开头没有结尾"，
+  // 所以一律 cutUnclosed=true：块在后面就把尾巴砍掉，宁可少留也不能把设定当聊天记下来。
+  t = stripTagBlock(t, '信条', true);
+  t = stripTagBlock(t, '成长', true);
+  t = stripTagBlock(t, '手边', true);
+  t = stripTagBlock(t, '情绪回响', true);
+  t = stripTagBlock(t, '性格观', true);
   return t
+    // 兜底：上面按块剥完后，可能还剩孤立/截断的标签（如 `[/成长]`、`[性格观察]`）
+    .replace(/\[\/?(?:信条|成长|手边|情绪回响|性格观[^\]]*|记忆|设定|印象|状态|别重复|听懂|B站)\]/g, ' ')
+    // 兜底：正文被 500 字截断后留下的半个标签（`... [/信条] [` → 尾巴那个孤零零的 `[`）
+    .replace(/\[\/?[^\[\]]*$/, ' ')
     .replace(/\[MEDIA:[^\]]*\]/gi, '')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
     .replace(/[\r\n\t]+/g, ' ')
@@ -679,5 +881,6 @@ export function dropChatScope(dataRoot, scope) {
 
 export default {
   ingestChatHistory, appendChat, archiveMessages, queryChat, searchChat, chatStats, pruneChat,
+  recallUnified, listPersons,
   dropChatScope, cleanChatText, getChatState, setChatState, DEFAULTS,
 };

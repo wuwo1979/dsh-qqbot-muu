@@ -68,13 +68,14 @@ MODELS = {
                 "steps": 20, "cfg": 2.5, "shift": 3.1, "w": 1024, "h": 1024},
     # SD 系（2026-12-06）：动漫底模 + 线稿 LoRA 的路线，与 FLUX 做同提示词 A/B。
     # 本机现成只有 Counterfeit SD1.5；要跑 SDXL 把 ckpt 换成 SDXL 底模名即可（同一张节点图）。
-    "sd15":    {"arch": "sd", "ckpt": "Counterfeit-V3.0_fix_fp16.safetensors",
-                "steps": 28, "cfg": 7.0, "w": 832, "h": 480},
-    # SDXL 动漫（2026-12 下载）：官方底模 + 社区调优版，分辨率按 SDXL bucket 走 1344×768
-    "illustrious": {"arch": "sd", "ckpt": "Illustrious-XL-v2.0.safetensors",
-                    "steps": 30, "cfg": 5.5, "w": 1344, "h": 768},
-    "animagine":   {"arch": "sd", "ckpt": "animagine-xl-4.0-opt.safetensors",
-                    "steps": 28, "cfg": 5.0, "w": 1344, "h": 768},
+    "krea2":   {"arch": "krea2", "unet": "krea2_turbo_fp8.safetensors",
+                "te": "qwen3vl_4b_fp8_scaled.safetensors",
+                "vae": "qwen_image_vae.safetensors",
+                "steps": 8, "cfg": 1.0, "w": 1024, "h": 1024},
+    # 无审查档：Chroma1-HD（8.9B，FLUX-schnell 血统，T5 + flux ae VAE）
+    "chroma":  {"arch": "chroma", "unet": "Chroma1-HD-fp8mixed.safetensors",
+                "te": T5_Q8, "vae": VAE,
+                "steps": 26, "cfg": 4.0, "w": 1024, "h": 1024},
     # kontext（2026-12-06 新增）：**唯一能锁角色的档位**。纯文生图每镜都会重新"发明"一个
     # 角色（服装/发饰/尾巴位置每张不同），kontext 走参考图编辑，角色从设定图继承。
     # 参数照官方 templates/flux_kontext_dev_basic.json：20 步 / cfg 1 / euler+simple / guidance 2.5。
@@ -213,6 +214,61 @@ def free_ollama():
                 pass
     except Exception:
         pass
+
+
+def build_chroma_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae, shift=1.0):
+    """Chroma1-HD（无审查档）：UNETLoader + CLIPLoaderGGUF(t5, type=chroma) + flux VAE。
+
+    Chroma 是 FLUX-schnell 血统的 8.9B 模型，吃 T5 文本塔与 flux ae；官方工作流在 UNET 后接
+    ModelSamplingAuraFlow(shift=1.0)，去掉会糊；cfg 4 左右、euler / normal 采样。
+    """
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoaderGGUF",
+              "inputs": {"clip_name": te, "type": "chroma"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}},
+        "6": {"class_type": "EmptySD3LatentImage",
+              "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "10": {"class_type": "ModelSamplingAuraFlow",
+               "inputs": {"model": ["1", 0], "shift": shift}},
+        "7": {"class_type": "KSampler",
+              "inputs": {"model": ["10", 0], "positive": ["4", 0], "negative": ["5", 0],
+                         "latent_image": ["6", 0], "seed": seed, "steps": steps,
+                         "cfg": cfg, "sampler_name": "euler", "scheduler": "normal",
+                         "denoise": 1.0}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage",
+              "inputs": {"images": ["8", 0], "filename_prefix": "qqbot/chroma"}},
+    }
+
+
+def build_krea2_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae):
+    """Krea 2 Turbo（FP8，ComfyUI v0.47 原生）：UNETLoader + CLIPLoader(type=krea2) + qwen_image VAE。
+
+    Krea 2 的 latent 是 16 通道（Wan2.1 latent format），所以用 EmptySD3LatentImage；
+    文本编码器是 Qwen3-VL 4B（type 必须写 krea2，否则 tokenizer/encoder 对不上）。
+    Turbo：8 步、cfg 1.0、负向空；精确指令遵循弱，构图靠 prompt 描述与参考图。
+    """
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": te, "type": "krea2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}},
+        "6": {"class_type": "EmptySD3LatentImage",
+              "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "7": {"class_type": "KSampler",
+              "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0],
+                         "latent_image": ["6", 0], "seed": seed, "steps": steps,
+                         "cfg": cfg, "sampler_name": "euler", "scheduler": "simple",
+                         "denoise": 1.0}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage",
+              "inputs": {"images": ["8", 0], "filename_prefix": "qqbot/krea2"}},
+    }
 
 
 def build_sd_workflow(prompt, neg, w, h, steps, seed, cfg, ckpt):
@@ -465,7 +521,10 @@ def main():
     is_qwen = prof.get("arch") == "qwen"
     is_kontext = prof.get("arch") == "kontext"
     is_sd = prof.get("arch") == "sd"
-    is_dev = a.model != "schnell" and not is_qwen and not is_kontext and not is_sd
+    is_krea2 = prof.get("arch") == "krea2"
+    is_chroma = prof.get("arch") == "chroma"
+    is_dev = (a.model != "schnell" and not is_qwen and not is_kontext and not is_sd
+              and not is_krea2 and not is_chroma)
     if a.steps <= 0:
         a.steps = prof["steps"]
     if a.cfg <= 0:
@@ -543,6 +602,12 @@ def main():
     elif is_sd:
         wf = build_sd_workflow(a.prompt, a.negative, a.w, a.h, a.steps, seed, a.cfg,
                                prof["ckpt"])
+    elif is_krea2:
+        wf = build_krea2_workflow(a.prompt, a.negative or "", a.w, a.h, a.steps, seed, a.cfg,
+                                  unet, prof["te"], prof["vae"])
+    elif is_chroma:
+        wf = build_chroma_workflow(a.prompt, a.negative or "", a.w, a.h, a.steps, seed, a.cfg,
+                                   unet, prof["te"], prof["vae"])
     else:
         wf = build_workflow(a.prompt, a.negative, a.w, a.h, a.steps, seed, a.cfg, unet,
                             a.guidance, t5)

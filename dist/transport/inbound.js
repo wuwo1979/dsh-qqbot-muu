@@ -28,6 +28,52 @@ import { AGG_SCORE_MODE, weightedAggregate } from '../features/agg-score.js';
 import { recallLines, setPendingMemo, countWroteToday } from '../features/people-memo.js';
 import { detectSelfDisclosure, selfDisclosureHint, bumpHint } from '../features/self-disclosure.js';
 import { createLocalEmbedder } from '../features/local-embed.js';
+import { queueFollowup } from '../features/queued-followup.js';
+/**
+ * 派发幂等闸（2026-12-13）：同一条入站消息**只允许叫醒一次回合**。
+ *
+ * 上游有 inbound-dedupe（按 messageId + 内容指纹）和 debounce 窗口去重，正常路径走不到这里；
+ * 但还有几条旁路会直接调 `handleInbound`（工具注入 / 跨会话 / 补回），一旦同一帧从两条路
+ * 进来，就会各 followup 一次 → 同一句话回两遍。这里按「会话 + 消息」做最后一道防线。
+ * TTL 10 分钟、条数封顶 5000，纯内存（重启清零，重启后 dedupe 落盘仍会兜第一层）。
+ */
+const DISPATCH_GUARD_TTL_MS = 10 * 60 * 1000;
+const dispatchedKeys = new Map();
+function dispatchKeyOf(scope, peerId, msg) {
+    const id = String(msg?.messageId ?? '').trim();
+    if (id)
+        return `${scope}:${peerId}:id:${id}`;
+    // 合成消息（无 messageId）：正文 + 服务器时间戳 / 到达时刻，避免同一条注入被回两次
+    const content = String(msg?.content ?? '').trim();
+    if (!content)
+        return '';
+    const tsRaw = msg?.timestamp;
+    const ts = typeof tsRaw === 'number' ? tsRaw : Date.parse(String(tsRaw ?? ''));
+    const stamp = Number.isFinite(ts) ? ts : Math.floor(Date.now() / 5000);
+    return `${scope}:${peerId}:c:${createHash('sha1').update(`${stamp}|${content.slice(0, 300)}`).digest('hex').slice(0, 16)}`;
+}
+/** true = 这条已经在别的路径派发过，本次应跳过 */
+function alreadyDispatched(key) {
+    if (!key)
+        return false;
+    const now = Date.now();
+    const prev = dispatchedKeys.get(key);
+    if (typeof prev === 'number' && now - prev < DISPATCH_GUARD_TTL_MS) {
+        dispatchedKeys.set(key, now);
+        return true;
+    }
+    dispatchedKeys.set(key, now);
+    // 顺带清过期项（表大时一次清一批，避免每次都全量遍历）
+    if (dispatchedKeys.size > 5000) {
+        for (const [k, ts] of dispatchedKeys) {
+            if (now - ts >= DISPATCH_GUARD_TTL_MS)
+                dispatchedKeys.delete(k);
+            if (dispatchedKeys.size <= 4000)
+                break;
+        }
+    }
+    return false;
+}
 /** 小传注入节流(同一人 24h 内不重复): uid → 上次注入时间 */
 const memoInjectAt = new Map();
 /** 每会话"上次注入的群时间头"（同分钟不重复注入，省 token） */
@@ -937,13 +983,69 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             logger.warn(`[nothink] 会话无 append 能力, 退回正常 followup: key=${scope}:${peerId}`);
         }
         // 无 append 能力 → 兜底照常 followup(保证消息不丢, 但会唤醒; 罕见路径)
+        {
+            const _dk0 = dispatchKeyOf(scope, peerId, msg);
+            if (alreadyDispatched(_dk0)) {
+                logger.warn(`[dispatch-guard] 同一消息已派发过，跳过重复回合(nothink 兜底): key=${scope}:${peerId}`);
+                return;
+            }
+        }
         record.lastInboundAt = Date.now();
         record.turnActive = true;
         record.agent.followup(message);
         logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
         return;
     }
+    // 最后一道路径幂等闸：同一条消息（同 messageId，或同会话同内容同时间戳）只叫醒一次。
+    const _dispatchKey = dispatchKeyOf(scope, peerId, msg);
+    if (alreadyDispatched(_dispatchKey)) {
+        logger.warn(`[dispatch-guard] 同一消息已派发过，跳过重复回合 key=${scope}:${peerId} id=${String(msg.messageId ?? '').slice(0, 14) || '(无)'}`);
+        return;
+    }
     record.lastInboundAt = Date.now();
+    // ★ 2026-12-13：回合正忙时不再直接 followup（宿主会把它排成下一个回合，同一件事回两次）。
+    //   走合并队列：等本回合结束，与这段时间里其它待发消息合成一条。覆盖 scheduler / 工具注入 /
+    //   跨会话这类**绕过 debounce** 的入口（debounce 自己的忙等待仍然保留，这里是最后一道）。
+    //
+    //   先纠一次「turnActive 卡死」：turn/end 丢失时标记会一直 true，但 agent 其实空闲；
+    //   这时若直接入队，会白等 90 秒。用 whenIdle 探 300ms，真的空闲就照常派发。
+    if (record.turnActive === true && typeof record.agent?.whenIdle === 'function') {
+        let _idleTimer;
+        try {
+            const idle = await Promise.race([
+                Promise.resolve().then(() => record.agent.whenIdle()).then(() => true).catch(() => true),
+                new Promise((resolve) => {
+                    _idleTimer = setTimeout(() => resolve(false), 300);
+                    _idleTimer.unref?.();
+                }),
+            ]);
+            if (idle === true)
+                record.turnActive = false;
+        }
+        catch { /* 探测失败按忙处理 */ }
+        finally {
+            if (_idleTimer)
+                clearTimeout(_idleTimer);
+        }
+    }
+    if (record.turnActive === true) {
+        queueFollowup({
+            agent: record.agent,
+            record,
+            key: record.sessionId || `${scope}:${peerId}`,
+            text: agentBody,
+            dedupeMs: 0,
+            windowMs: 500,
+            makeMessage: createUserMessage,
+            logger,
+        });
+        record.turnActive = true;
+        if (scope === 'group') {
+            clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+        }
+        logger.debug(`→ queued(回合忙, 合并等待): key=${scope}:${peerId}`);
+        return;
+    }
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
     record.turnActive = true;
     record.agent.followup(message);
@@ -965,6 +1067,10 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
     //   正文里 @ 别人的 `<@openid>` 查**群成员台账**换成 `@昵称`（查不到退化成 @短id）；
     //   顺手省 token —— `<@07B470BDA5052489D2D0532C2CC2A2EB>`(35 字符) → `@难崩`(3 字符)。
     let userContent = resolveMentionNames(userContentRaw, stickerDir, scope === 'group' ? msg.groupOpenid : undefined);
+    // 批量情绪/梗提示（debounce 聚合层算好的）：只在当前消息末尾追加一句，历史里不重复。
+    // 内容是配对标签 [接梗]…[/接梗]，记忆沉淀/日志清洗会把它剥掉。
+    if (state?.qqMoodHint)
+        userContent = `${userContent}\n\n${String(state.qqMoodHint)}`;
     // ★ P0-2 修复：原来这里 return null → 上游静默 return，而 debounce 早已把这条从
     //   窗口删掉、也打过群冷却 ⇒ 只要有人"只 @ 她、不打字"，同批里排在前面的真实消息会
     //   **一起被吞掉**，且全链路零日志。改为给一句占位正文继续走，消息不再丢。

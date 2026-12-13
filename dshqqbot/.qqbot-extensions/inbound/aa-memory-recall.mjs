@@ -105,6 +105,47 @@ function scopeKind(scope) {
   return '私聊';
 }
 
+/**
+ * 2026-12-12：从 chat 原始台账兜底捞几条回忆。
+ * 为什么需要：mem 表存的是「提炼过的记忆」，而刚导入的 37 万条微信对话只进了台账（chat 表），
+ * 从没被提炼过 → 召回永远看不到它们，等于"回忆在库里但想不起来"。
+ * 这里按当前这个人（跨 QQ/微信，同一个人的两套 scope 一起查）取原话片段补上。
+ * 中文没有分词，所以把这句话切成若干 2~4 字片段做 OR LIKE，命中率比整句高得多。
+ */
+function chatProbes(text) {
+  const s = normText(text);
+  const out = [];
+  for (const n of [4, 3, 2]) {
+    for (let i = 0; i + n <= s.length && out.length < 6; i += n) {
+      const seg = s.slice(i, i + n);
+      if (!/[\u4e00-\u9fa5]/.test(seg)) continue;
+      if (!out.includes(seg)) out.push(seg);
+    }
+    if (out.length >= 4) break;
+  }
+  return out.slice(0, 6);
+}
+
+async function chatFallback(dataRoot, scopes, queryText, limit) {
+  try {
+    const { recallUnified } = await import('../lib/chatlog-db.mjs');
+    const probes = chatProbes(queryText);
+    if (!probes.length) return [];
+    // 限定最近两年：台账有 37 万行，不加时间窗的话每条消息召回都要全表扫好几遍
+    const afterTs = Date.now() - 730 * 86400e3;
+    const rows = recallUnified(dataRoot, { scopes, query: probes, limit, afterTs }) || [];
+    return rows.map((r) => ({
+      id: 'chat:' + (r.id || r.ts + ':' + String(r.text || '').slice(0, 12)),
+      text: String(r.text || ''),
+      cos: 0.5,
+      ts: Number(r.ts) || 0,
+      _scope: r.scope,
+      _from: 'chat',
+      person: r.person,
+    })).filter((x) => x.text);
+  } catch { return []; }
+}
+
 async function recallUnion(dataRoot, scope, queryText, cfg) {
   // 群：只查本群（不跨群、不并入私聊），但每条会带上"群 + 时间"的来源标签
   let scopes = [scope];
@@ -118,7 +159,9 @@ async function recallUnion(dataRoot, scope, queryText, cfg) {
   const uniq = [...new Set(scopes)].filter(Boolean).slice(0, 6);
   if (uniq.length <= 1) {
     const one = await recall(dataRoot, scope, queryText, cfg);
-    return (Array.isArray(one) ? one : []).map((it) => ({ ...it, _scope: it?._scope || scope }));
+    const base = (Array.isArray(one) ? one : []).map((it) => ({ ...it, _scope: it?._scope || scope }));
+    const extra = await chatFallback(dataRoot, uniq, queryText, 3);
+    return [...base, ...extra];
   }
   const out = [];
   for (const sc of uniq) {
@@ -140,7 +183,9 @@ async function recallUnion(dataRoot, scope, queryText, cfg) {
     merged.sort((a, b) => Number(b?.score || 0) - Number(a?.score || 0));
   }
   const cap = Math.max(4, Math.min(16, Number(cfg?.recallTopK) || 8));
-  return merged.slice(0, cap);
+  // 台账兜底额外占 3 条额度，不挤掉 mem 里的提炼记忆
+  const extra = await chatFallback(dataRoot, uniq, queryText, 3);
+  return [...merged.slice(0, cap), ...extra];
 }
 
 // ── 2026-11-30 注入总控（memory-config.json → inject）──────────────────────────

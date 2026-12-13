@@ -21,7 +21,7 @@ export const EMBED_DEFAULTS = {
   embeddingModel: 'local',
   stickerEmbeddingModel: '',
   ollamaBase: 'http://127.0.0.1:11434',
-  timeoutMs: 20000,
+  timeoutMs: 90000,
   batch: 16,
 };
 
@@ -100,9 +100,11 @@ async function ollamaEmbed(base, model, input, timeoutMs) {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      // ★ 2026-10-26：语义模型（nomic-embed-text ~274MB，主人说的"330MB 那个"）也按需唤醒，
-      //   每次用完立刻 keep_alive:0 卸掉，不在显存里常驻。
-      body: JSON.stringify({ model, input, keep_alive: 0 }),
+      // ★ 2026-12-12：不再用 keep_alive:0 立刻卸载。
+      //   模型是 274MB，冷启动要 20s 以上，正好卡在超时边界上 →
+      //   第一次召回被 abort、回退成词频，语义召回等于失效。
+      //   改成 30 分钟保活：不常驻显存一整天，但一次对话里连续召回是热的。
+      body: JSON.stringify({ model, input, keep_alive: '30m' }),
       signal: ctrl.signal,
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);

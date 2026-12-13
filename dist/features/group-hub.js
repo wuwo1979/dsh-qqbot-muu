@@ -23,6 +23,7 @@ import { join } from 'node:path';
 import { dataRootOf } from '../gateway/data-root.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import { appendGroupMember, appendLedger } from './chat-ledger.js';
+import { queueFollowup } from './queued-followup.js';
 /** 等待回合空闲的最长时间(宿主 whenIdle 正常秒回; 超时按 busy 放弃, 防止事件处理挂起) */
 const IDLE_WAIT_MS = 8_000;
 function tail(id, n = 6) {
@@ -186,37 +187,30 @@ export async function wakeSessionAgent(manager, sessionId, logger, text) {
     if (!sessionId)
         return 'no-session';
     try {
-        let msg;
-        try {
-            msg = createUserMessage({
-                content: [{ type: 'text', text }],
-                source: { kind: 'user' },
-            });
-        }
-        catch {
+        if (!String(text ?? '').trim())
             return 'no-followup';
-        }
         // ① 本插件会话表(QQ 会话): 走完整语义(lastInboundAt/turnActive + followup)
         const rec = manager.findBySessionId(sessionId);
         if (rec) {
             const a = rec.agent;
             if (typeof a.followup !== 'function')
                 return 'no-followup';
-            // 与 QQ 入站唤醒同语义(inbound.ts L203-206): 置回合活跃(消息聚合见忙攒消息) + followup 唤醒
+            // 与 QQ 入站唤醒同语义(inbound.ts L203-206): 置回合活跃(消息聚合见忙攒消息)
+            // ★ 2026-12-13：不再直接 followup —— 多个群事件/轮询同时来会各占一个宿主队列位，
+            //   回合结束后逐条开回合。统一走合并队列：窗口内合成一条，回合忙就等，绝不堆积。
             rec.lastInboundAt = Date.now();
-            rec.turnActive = true;
-            a.followup(msg);
-            logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…) ok`);
+            queueFollowup({ agent: a, record: rec, key: sessionId, text, logger, makeMessage: createUserMessage });
+            logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…) 已入合并队列`);
             return 'ok';
         }
-        // ② 宿主全局 registry(web/hub 等非 QQ 会话): 进程内活 agent → 直接 followup
+        // ② 宿主全局 registry(web/hub 等非 QQ 会话): 进程内活 agent → 合并队列
         const host = manager.findHostAgent(sessionId);
         if (host) {
             const a = host.agent;
             if (typeof a.followup !== 'function')
                 return 'no-followup';
-            a.followup(msg);
-            logger.info(`[group-hub] 唤醒宿主 agent(${sessionId.slice(0, 8)}…) ok`);
+            queueFollowup({ agent: a, key: sessionId, text, logger, makeMessage: createUserMessage });
+            logger.info(`[group-hub] 唤醒宿主 agent(${sessionId.slice(0, 8)}…) 已入合并队列`);
             return 'ok';
         }
         // ③ 宿主持久化恢复(重启后唤起): 会话持久化在宿主, resume 拉回内存再 followup
@@ -226,8 +220,8 @@ export async function wakeSessionAgent(manager, sessionId, logger, text) {
             const a = resumed.agent;
             if (typeof a.followup !== 'function')
                 return 'no-followup';
-            a.followup(msg);
-            logger.info(`[group-hub] resume+唤醒 agent(${sessionId.slice(0, 8)}…) ok`);
+            queueFollowup({ agent: a, key: sessionId, text, logger, makeMessage: createUserMessage });
+            logger.info(`[group-hub] resume+唤醒 agent(${sessionId.slice(0, 8)}…) 已入合并队列`);
             return 'ok';
         }
         logger.warn?.(`[group-hub] 会话未找到且无法恢复(唤醒): ${sessionId.slice(0, 8)}…`);

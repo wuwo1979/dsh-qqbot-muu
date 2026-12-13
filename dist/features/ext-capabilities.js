@@ -43,6 +43,7 @@ import { registerExtToolCard } from './ext-tool-cards.js';
 import { dirname, join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
+import { queueFollowup } from './queued-followup.js';
 import { selfRestart } from '../commands/exit.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
@@ -296,7 +297,17 @@ export function makeExtCaps(deps) {
             // 走正常回合：dsh 会先补人设 → 天然安全，不需要表面守卫
             if (agent && typeof agent.followup === 'function') {
                 try {
-                    agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+                    // ★ 2026-12-13：扩展的 appendWake 也走合并队列 —— 否则多个扩展同时唤醒
+                    //   会在宿主排成多个回合（同一件事被回好几遍）。
+                    const r = queueFollowup({
+                        agent,
+                        key: String(deps.peerSessionId || agent?.session?.id || deps.scope + ':' + deps.peerId),
+                        text: t,
+                        makeMessage: createUserMessage,
+                        logger,
+                    });
+                    if (r === 'no-followup')
+                        return false;
                     return true;
                 }
                 catch (err) {

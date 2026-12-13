@@ -26,3 +26,7 @@ jobs:
       # 最重要的门：包里绝不能混进运行时数据、聊天台账、真实 openid
       - name: npm 包隐私自检
         run: node scripts/check-pack-privacy.mjs
+
+      # 2026-12-13：排队合并 / 入站去重 / 梗信号的纯逻辑自测（不会连 QQ、不碰真实数据根）
+      - name: 自测（队列 / 去重 / 梗）
+        run: node scripts/selftest-queue-meme.mjs

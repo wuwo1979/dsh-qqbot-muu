@@ -21,7 +21,14 @@ import { createHash } from 'node:crypto'
 import { execSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { existsSync, rmSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+
+// 2026-12-12 修：compareRegistryTarball() 里用了 TMP，但脚本从头到尾没定义过它 ——
+//   于是每次「已发布过同一版本」的路径都会在 try/catch 里抛 ReferenceError，
+//   被吞成「比对异常：TMP is not defined」，把一次正常发布误报成「注册表里可能是旧构建」。
+//   这里补上系统临时目录（优先 TMP/TEMP，Windows 上一定有；再回退 os.tmpdir()）。
+const TMP = process.env.TMP || process.env.TEMP || tmpdir()
 
 const REPO = 'wuwo1979/dsh-qqbot-muu'
 const FORK = 'wuwo1979/awesome-dsh-plugin'
@@ -430,7 +437,7 @@ else {
     if (want && got && want === got) {
       ok('已发布 dsh-qqbot-muu@' + VERSION + '（注册表已核到，tarball 完全一致）')
     } else {
-      const same = compareRegistryTarball()
+      const same = compareRegistryTarball(AUTH_FLAG)
       if (same === true) ok('已发布 dsh-qqbot-muu@' + VERSION + '（sha1 不同但文件清单一致，属 npm 重打包）')
       else {
         NPM_PENDING = 'npm 上 ' + VERSION + ' 的产物与本地产物不一致（' + (same || '无法核对') + '）：注册表里可能是旧构建，请升一个版本重发。'
@@ -451,7 +458,10 @@ else {
 
 // 比对「本地 TGZ」与「npm 上该版本真实 tarball」的文件清单（名称 + 字节数）。
 // 返回 true=内容一致；false=不一致；字符串=无法核对的原因。
-function compareRegistryTarball() {
+// authFlag：第 6 步的 AUTH_FLAG 只在那个 else 块里，函数里拿不到（原来直接引用 =
+//   ReferenceError「AUTH_FLAG is not defined」，又被 catch 吞成"比对异常"）。改成参数传入；
+//   验收阶段（第 8 步）传空也能跑 —— 公开包 npm pack 不需要令牌。
+function compareRegistryTarball(authFlag = '') {
   try {
     const dir = join(TMP, 'verify-npm')
     try { mkdirSync(dir, { recursive: true }) } catch { /* noop */ }
@@ -460,7 +470,9 @@ function compareRegistryTarball() {
         try { rmSync(join(dir, f), { force: true }) } catch { /* noop */ }
       }
     } catch { /* noop */ }
-    const r = spawnSync('npm', ['pack', 'dsh-qqbot-muu@' + VERSION, '--pack-destination', dir, AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN })
+    const packArgs = ['pack', 'dsh-qqbot-muu@' + VERSION, '--pack-destination', dir]
+    if (authFlag) packArgs.push(authFlag)
+    const r = spawnSync('npm', packArgs, { encoding: 'utf8', shell: IS_WIN })
     if (r.status !== 0) return '拉取注册表 tarball 失败'
     const files = readdirSync(dir).filter((f) => f.endsWith('.tgz'))
     if (!files.length) return '注册表 tarball 没下载到'

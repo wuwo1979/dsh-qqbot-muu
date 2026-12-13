@@ -1,0 +1,7 @@
+{
+  "note": "把这份拷到 <数据根>/.qqbot/person-links.json 再改成你自己的。scope 写法：私聊 c2c:<openid>、微信 wechat:<wxid>、群聊 group:<group_openid>（群不要挂到人身上）。不配也能用：插件会先按会话里出现最多的昵称兜底，再查 .qqbot-extensions 的跨渠道登记表。",
+  "links": [
+    { "person": "示例昵称", "platform": "qq", "scope": "c2c:0123456789ABCDEF0123456789ABCDEF" },
+    { "person": "示例昵称", "platform": "wechat", "scope": "wechat:wxid_example000000" }
+  ]
+}

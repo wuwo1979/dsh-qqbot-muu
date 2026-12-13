@@ -1,6 +1,7 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import { readGroupMembers } from './chat-ledger.js';
+import { queueFollowup } from './queued-followup.js';
 const BTN_PREFIX = 'q:';
 /** 抢答按钮前缀（claim）：点击后把回答权转移给点击者，全员可点 */
 const CLAIM_PREFIX = 'qc:';
@@ -721,11 +722,19 @@ export class QqUserQuestionsController {
                 return;
             }
             if (typeof agent.followup === 'function') {
-                // 唤醒路径: 与真人入站同款(置 turnActive + 刷 lastInboundAt), outbound 的 turn/end 会复位
+                // 唤醒路径: 刷 lastInboundAt + 交给合并队列；真正 followup 时队列会置 turnActive，
+                // outbound 的 turn/end 再复位（不在这里提前置位，否则队列自己会误判“回合已在跑”）。
                 rec.lastInboundAt = Date.now();
-                rec.turnActive = true;
-                agent.followup(msg);
-                this.logger.info('[qq-questions] 答案已投递(她空闲 → 唤醒处理)');
+                // ★ 2026-12-13：回执也走合并队列（同一窗口的答案回执合成一条，不排多个回合）
+                queueFollowup({
+                    agent,
+                    record: rec,
+                    key: rec.sessionId || rec.sessionKey || String(rec.replyTarget?.targetId ?? ''),
+                    text,
+                    makeMessage: createUserMessage,
+                    logger: this.logger,
+                });
+                this.logger.info('[qq-questions] 答案已投递(她空闲 → 入合并队列唤醒处理)');
                 return;
             }
             if (typeof agent.inject === 'function') {

@@ -25,7 +25,7 @@ import { resolveProfileName } from '../shared/utils.js';
 
 /** 补丁清单：点分路径 → 默认值。只写「用户配置里根本没有这个叶子」的那些。 */
 export const FIRST_RUN_DEFAULTS = Object.freeze({
-    'runtime.inboundDedupeTtlSec': 120,
+    'runtime.inboundDedupeTtlSec': 600,
     'runtime.outboundDedupeWindowMs': 3000,
     'runtime.extHookTimeoutMs': 4000,
     'runtime.disableStreamingWithExt': true,

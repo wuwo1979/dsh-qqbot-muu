@@ -141,12 +141,12 @@ pluginCtx) {
     bot.use(messageFilter({ skipSelfEcho: false }));
     // 2.5 持久化入站去重（0.1.6）：SDK 的 messageFilter 只有内存 5 秒窗口，
     //     断线重连/重启后积压帧会重放 ⇒ 同一句话回两遍（用户说的"重复发送会话"）。
-    //     这里按 messageId 落盘去重，窗口默认 120 秒，`runtime.inboundDedupeTtlSec=0` 可关。
+    //     这里按 messageId + 内容指纹落盘去重，窗口默认 600 秒，`runtime.inboundDedupeTtlSec=0` 可关。
     //     ⚠️ 必须在 accessPolicy 之前：被去重丢掉的重复帧不该再走一遍访问控制/历史缓冲。
     try {
         bot.use(createInboundDedupeMiddleware({
             dataRoot: dataRootOf(config),
-            ttlSec: Number(config.runtime?.inboundDedupeTtlSec ?? 120),
+            ttlSec: Number(config.runtime?.inboundDedupeTtlSec ?? 600),
             logger,
         }));
     }
