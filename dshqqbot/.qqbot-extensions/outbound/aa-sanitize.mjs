@@ -12,6 +12,7 @@
  */
 import { createHash } from 'node:crypto';
 import { getChatState, setChatState } from '../lib/chatlog-db.mjs';
+import { scopeOfTarget } from '../lib/scope-util.mjs';
 
 export const name = 'sanitize-out';
 
@@ -112,6 +113,22 @@ function dupKeyOf(ctx) {
 function rootOf(ctx) {
   try { return String(ctx?.dataRoot || process.env.QQBOT_MEMORY_DATA_ROOT || ''); } catch { return ''; }
 }
+
+// ── 2026-12-13 木囿：犯错后要记得道歉和弥补 ───────────────────────────────
+// 出站被清洗/拦截时给模型留一张回执：下一轮入站由 aa-memory-recall 读出并注入
+// [提醒]，让她知道"刚才那条没发干净"。标在 chat_meta，按 scope 存（与入站 scope 同格式）。
+function markFlub(ctx, reason, orig) {
+  try {
+    const root = rootOf(ctx);
+    const scope = scopeOfTarget(ctx?.target);
+    if (!root || !scope) return;
+    setChatState(root, 'flub:' + scope, {
+      at: Date.now(),
+      reason: String(reason || '').slice(0, 40),
+      orig: String(orig || '').replace(/\s+/g, ' ').slice(0, 60),
+    });
+  } catch { /* 标记失败不影响发送 */ }
+}
 // 读「上次发过什么」：内存优先，未命中再读 chat_meta（重启后继续生效）
 function readLast(ctx, key) {
   const mem = _lastSent.get(key);
@@ -154,6 +171,7 @@ export async function onOutbound(ctx, next) {
       if (same && now - last.at < 120_000) {
         try { ctx.logger?.warn?.(`[sanitize] 同文重复发送已拦截（${Math.round((now - last.at) / 1000)}s 前发过同一句）`); } catch {}
         try { ctx.note && ctx.note('sanitize: 拦截同文重复'); } catch {}
+        markFlub(ctx, '同文重复被拦下', before);
         ctx.annihilate?.('重复发送拦截');
         return; // 已被消灭，链不必再走
       }
@@ -165,6 +183,7 @@ export async function onOutbound(ctx, next) {
       ctx.note && ctx.note('sanitize: 剥掉了内部标记');
     } catch {}
     try {
+      markFlub(ctx, '出站清洗剥掉了内容', before);
       ctx.rewrite(after);
     } catch {}
   }

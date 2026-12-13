@@ -740,6 +740,19 @@ export async function onInbound(ctx, next) {
     try { promiseB = blockIfChanged(scope, 'promise', promiseBlockFor(dataRoot, scope)); } catch { /* 约定块失败不影响对话 */ } // slow-block
   }
 
+  // ── ①d6 犯错回执：出站被清洗/拦截过 → 下一轮先提醒她"该道歉就道歉" ──
+  //   木囿 2026-12-13：模型犯错后要记得道歉和弥补，不能装没事。回执与 aa-sanitize 的
+  //   markFlub 对应（chat_meta 键 flub:<scope>），读取后清掉，免得每轮都提。
+  let flubBlock = '';
+  try {
+    const fl = getChatState(dataRoot, 'flub:' + scope) || {};
+    const at = Number(fl.at) || 0;
+    if (at && Date.now() - at < 10 * 60 * 1000) {
+      flubBlock = '\n[提醒]上一条消息出过问题（' + String(fl.reason || '被拦下') + '）：如果群友问起或你意识到说错了，先道歉，说清怎么补，别装作没事。[/提醒]';
+      setChatState(dataRoot, 'flub:' + scope, { at: 0, reason: '', orig: '' });
+    }
+  } catch { /* 回执读失败不影响对话 */ }
+
   // 所有块合并成一次 rewrite（改两次会让中间态被别的扩展看见）
   // [信条]（2026-10-26）：底层刻写常驻块，全静态、跨群不变（prompt 缓存友好）；
   // 放最前——它是主人手笔，LLM 只读不可改，优先级高于一切注入。
@@ -752,7 +765,7 @@ export async function onInbound(ctx, next) {
   const INJECT_BUDGET = Math.max(400, Number(cfg.injectBudgetChars) || 1200);
   // tag → 中文名（dropped 里是中文名，要能反查回慢块 tag 好撤销"已发过"记账）
   const parts = [
-    ['bedrock', '信条', bedrock], ['mem', '记忆', memBlock], ['profile', '印象', profileBlock], ['promise', '约定', promiseB],
+    ['bedrock', '信条', bedrock], ['flub', '提醒', flubBlock], ['mem', '记忆', memBlock], ['profile', '印象', profileBlock], ['promise', '约定', promiseB],
     ['mood', '状态', moodBlock], ['lore', '世界书', loreBlock], ['past', '旧识', pastBlock],
     ['echo', '反重复', echoBlock], ['style', '说话习惯', styleBlock], ['sticker', '表情包', stickerBlock], ['moodEcho', '情绪回响', moodEchoBlock],
   ];
