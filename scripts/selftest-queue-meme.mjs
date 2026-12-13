@@ -21,10 +21,11 @@ import { dirname } from 'node:path';
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 const { InboundDedupe } = await import('../dist/features/inbound-dedupe.js');
 const {
-  queueFollowup, flushQueuedFollowup, pendingQueueSize, resetQueuedFollowups,
+  queueFollowup, flushQueuedFollowup, pendingQueueSize, resetQueuedFollowups, shouldQueueInbound,
 } = await import('../dist/features/queued-followup.js');
 const { analyzeBatch, buildBatchHint, isEchoOnly } = await import('../dist/features/meme-signals.js');
-const { worldbookMemesOf, loadStyleTables, findMemes, buildStylePrompt } = await import('../dist/features/style-layer.js');
+const { worldbookMemesOf, loadStyleTables, findMemes, buildStylePrompt, softenText } = await import('../dist/features/style-layer.js');
+const { OutboundBuffer } = await import('../dist/transport/outbound-buffer.js');
 const { intentOf, stripCardNoise } = await import('../dshqqbot/.qqbot-extensions/inbound/ab-understand.mjs');
 
 let failed = 0;
@@ -87,6 +88,28 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   eq('去重：30s 内重复被丢弃', queueFollowup({ agent: agent2, key: 'k2', text: '同一句提醒', dedupeMs: 60_000, windowMs: 5, makeMessage }), 'dup');
   await flushQueuedFollowup('k2');
   eq('去重：只发一条', sent2.length, 1);
+  resetQueuedFollowups();
+  const sent2b = [];
+  const agent2b = { followup: (m) => sent2b.push(m) };
+  eq('去重：队列内首条', queueFollowup({ agent: agent2b, key: 'k2b', text: '队列里的同一句', dedupeMs: 0, windowMs: 60_000, makeMessage }), 'queued');
+  eq('去重：还没发出去的同文不重复入队', queueFollowup({ agent: agent2b, key: 'k2b', text: '队列里的同一句', dedupeMs: 0, windowMs: 60_000, makeMessage }), 'dup');
+  eq('去重：队列里仍只有一条', pendingQueueSize('k2b'), 1);
+  await flushQueuedFollowup('k2b');
+  eq('去重：队列内同文只发一条', sent2b.length, 1);
+
+  // turnActive 刚复位、队列还在等 drain 的间隙：待发队列也必须算“忙”（否则新消息会拆成第二个回合）
+  resetQueuedFollowups();
+  const sent3 = [];
+  const agent3 = { followup: (m) => sent3.push(m) };
+  const rec3 = { sessionKey: 'k3q', turnActive: false };
+  queueFollowup({ agent: agent3, record: rec3, key: 'k3q', text: '队列里的旧消息', windowMs: 60_000, makeMessage });
+  truthy('合并：待发队列未 drain 时也算忙', shouldQueueInbound(rec3, 'k3q'));
+  rec3.turnActive = false;
+  queueFollowup({ agent: agent3, record: rec3, key: 'k3q', text: '间隙里进来的新消息', windowMs: 60_000, makeMessage });
+  eq('合并：新旧消息同一队列', pendingQueueSize('k3q'), 2);
+  await flushQueuedFollowup('k3q');
+  eq('合并：drain 时合成一条', sent3.length, 1);
+  truthy('合并：正文两条都在', sent3[0].content[0].text.includes('旧消息') && sent3[0].content[0].text.includes('新消息'));
 
   // 不可用 agent 不抛
   eq('排队：无 followup 返回 no-followup', queueFollowup({ key: 'k3', text: 'x' }), 'no-followup');
@@ -175,6 +198,23 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
     truthy('梗库：命中「破防」', picks.some((m) => m.meme === '破防'));
     const prompt = buildStylePrompt({ dataRoot: dir, config: {}, context: '[图片] 哈哈哈哈 笑死 草' });
     truthy('风格层：分享/聚众提示已加入', /分享|集体笑|玩梗/.test(prompt));
+    // 违禁词硬约束：短句削完只剩一两个字时，绝不能把违禁词原样放回去
+    eq('违禁词：短句命中 → 整条省略号（不回退原文）', softenText('这是人工智能', tables).text, '……');
+    eq('违禁词：纯违禁词 → 省略号', softenText('人工智能', tables).text, '……');
+    eq('违禁词：长句只削词', softenText('我觉得人工智能不错', tables).text, '我觉得不错');
+    eq('风格：普通短句原样保留', softenText('短句', tables).text, '短句');
+    // 正文主链路（OutboundBuffer.flush）必须真的走到风格层，而不是只有 send() 那条路
+    {
+      const sent = [];
+      const bot = { sendMarkdown: async (_t, text) => { sent.push(text); } };
+      const logger = { info() { }, debug() { }, warn() { }, error() { } };
+      const rec = { sessionKey: 'style-buf', replyTarget: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } };
+      const cfg = { dataRoot: dir, cwd: dir, styleLayerOn: true, stylePostProcessOn: true };
+      const buf = new OutboundBuffer(rec, bot, 500, logger, false, dir, undefined, undefined, undefined, undefined, cfg);
+      buf.append('这是人工智能');
+      await buf.flush();
+      eq('出站：正文主链路也拦违禁词', sent, ['……']);
+    }
   }
   finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }

@@ -4,6 +4,8 @@ import { containsRecall, collectRecallIndices, extractRefTag, parseOutbound, str
 import { stickerPerTurnCtx } from '../features/sticker-gate.js';
 import { rememberBotReply } from '../features/bot-reply-memo.js';
 import { extHookTimeoutMs, shouldSkipOutboundText } from '../features/runtime-tuning.js';
+import { softenOutbound } from '../features/style-layer.js';
+import { dataRootOf } from '../gateway/data-root.js';
 /** 流式输出节流间隔(ms)：连续 chunk 累积后停顿该间隔才推送 */
 const STREAM_THROTTLE_MS = 200;
 /**
@@ -205,7 +207,9 @@ export class OutboundBuffer {
     /** 每成功发出一个正文块后回调(见 sendRichOutbound 同名参数) */
     onBlockSent, 
     /** 引用短号查表(见 sendRichOutbound 同名参数; 2026-09-13 主人定) */
-    refLookup) {
+    refLookup, 
+    /** 插件配置：风格层/违禁词后处理必须拿到 dataRoot 与开关（2026-12-13 修） */
+    config = undefined) {
         this.record = record;
         this.bot = bot;
         this.limit = limit;
@@ -215,6 +219,7 @@ export class OutboundBuffer {
         this.chunkTarget = chunkTarget;
         this.onBlockSent = onBlockSent;
         this.refLookup = refLookup;
+        this.config = config;
         this.writer = streamingEnabled
             ? new StreamingWriter({ bot, target: record.replyTarget, logger, throttleMs: STREAM_THROTTLE_MS })
             : null;
@@ -244,7 +249,23 @@ export class OutboundBuffer {
             // 0.1.6：把 target / sender / phase 传给扩展链。
             //   0.1.5 这里只传到第 10 个参数(refLookup) ⇒ 链本身照跑(缺省也跑)，但 `ctx.target`/`ctx.sender`
             //   都是 null：分句/TTS/卡片的"补发"会落到 null sender 上，配图也没目标 ⇒ 表现成"扩展像没生效"。
-            await sendRichOutbound(this.bot, this.record.replyTarget, this.buffer, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, { target: this.record.replyTarget, sender: this.bot, logger: this.logger, turnId: this.record.sessionKey, phase: 'send' });
+            // ★ 2026-12-13：流式/普通正文原来绕过了 `send()` 里的风格层（违禁词/八股），
+            //   于是「禁止词又失效」—— 短句里的违禁词被上面那条“保留原文”兜底放回去，
+            //   长句里则压根没走后处理。这里在**所有正文**进入扩展链/分块前统一削一遍。
+            let body = this.buffer;
+            if (this.config?.styleLayerOn !== false && this.config?.stylePostProcessOn !== false) {
+                try {
+                    body = softenOutbound(body, {
+                        dataRoot: dataRootOf(this.config),
+                        config: this.config,
+                        logger: this.logger,
+                    }).text;
+                }
+                catch (err) {
+                    this.logger.debug?.('im-qqbot: style 后处理失败(用原文): ' + (err instanceof Error ? err.message : String(err)));
+                }
+            }
+            await sendRichOutbound(this.bot, this.record.replyTarget, body, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, { target: this.record.replyTarget, sender: this.bot, logger: this.logger, turnId: this.record.sessionKey, phase: 'send' });
         }
         catch (err) {
             this.logger.error(`im-qqbot: flush failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -439,11 +439,18 @@ export function softenText(text, tables, opts = {}) {
     out = tidy(out);
     out = restore(out, saved);
     // 削完之后读不成句（只剩一两个字 / 掉了七成以上）就保留原文：宁可带腔，也不能把消息吞了。
+    // 但**违禁词是硬约束**：短句（如「这是人工智能」）削完只剩两个字时，绝不能把违禁词原样放回去 ——
+    // 那正是「禁止词又失效」的根因。违禁词命中后宁可整条换成省略号，也不回退原文。
     // 只看中日韩/字母数字，标点表情不算「留住了内容」。
     const solid = (s) => s.replace(/[\s\p{P}\p{S}]/gu, '').length;
     const kept = solid(out);
     const orig = solid(src);
-    if (kept === 0 || (orig >= 6 && kept <= 2) || (orig >= 12 && kept <= Math.floor(orig * 0.25)))
+    const hasHardBanned = hits.some((h) => h.kind === 'banned');
+    if (hasHardBanned) {
+        if (kept === 0 || kept <= 2)
+            out = '……';
+    }
+    else if (kept === 0 || (orig >= 6 && kept <= 2) || (orig >= 12 && kept <= Math.floor(orig * 0.25)))
         out = src;
     return { text: out, hits };
 }

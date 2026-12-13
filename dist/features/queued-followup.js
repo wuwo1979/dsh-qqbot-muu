@@ -243,7 +243,14 @@ export function queueFollowup(opts = {}) {
   }
   if (dedupeMs > 0)
     q.seen.set(text, now);
-  q.items.push(text.length > MAX_ITEM_CHARS ? text.slice(0, MAX_ITEM_CHARS) + '\n…（后略）' : text);
+  const itemText = text.length > MAX_ITEM_CHARS ? text.slice(0, MAX_ITEM_CHARS) + '\n…（后略）' : text;
+  // 已在队列里的一模一样正文不再塞第二份：dedupeMs 只拦“发出去之后”的重复，
+  // 这条拦“还没发出去就被重复入队”（多入口/重试帧进来时常见）。
+  if (q.items.includes(itemText)) {
+    q.opts?.logger?.debug?.(`[queued-followup] 队列内同文去重 key=${key}: ${text.slice(0, 30)}`);
+    return 'dup';
+  }
+  q.items.push(itemText);
   if (!q.firstAt)
     q.firstAt = now;
   // ★ 不直接置 turnActive：那会让 drain 自己以为回合已经开始，永远等不到 turn/end。
@@ -269,6 +276,20 @@ export function flushQueuedFollowup(key) {
 export function pendingQueueSize(key) {
   const q = queues.get(String(key ?? ''));
   return q ? q.items.length : 0;
+}
+
+/**
+ * 入站侧判定：这条新消息该不该并进排队队列（而不是直接开新回合）。
+ *
+ * 不能只看 `turnActive`：turn/end 刚把它打回 false、队列还没 drain 的几百毫秒里，
+ * 新消息如果直接 followup，会和队列里的旧消息拆成两个回合（2026-12-13 真机踩到）。
+ * @param {any} record 会话 record
+ * @param {string} key  与 queueFollowup 相同的会话键
+ */
+export function shouldQueueInbound(record, key) {
+  if (record?.turnActive === true)
+    return true;
+  return pendingQueueSize(key) > 0;
 }
 
 /** 清空内存状态（测试隔离用） */

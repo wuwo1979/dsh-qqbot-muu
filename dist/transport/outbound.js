@@ -424,7 +424,7 @@ class OutboundRouter {
     onChunk(sessionId, record, event) {
         let buffer = this.buffers.get(sessionId);
         if (buffer === undefined) {
-            buffer = new OutboundBuffer(record, this.bot, this.config.textChunkLimit, this.logger, this.shouldStream(record), this.config.cwd, () => this.resolveTarget(record), this.chunkTargetFn(record), undefined, this.refLookupFor(record));
+            buffer = new OutboundBuffer(record, this.bot, this.config.textChunkLimit, this.logger, this.shouldStream(record), this.config.cwd, () => this.resolveTarget(record), this.chunkTargetFn(record), undefined, this.refLookupFor(record), this.config);
             this.buffers.set(sessionId, buffer);
         }
         buffer.append(event.text);
