@@ -500,7 +500,10 @@ export class SessionManager {
             }
         }
         const childId = SessionId(randomUUID());
-        const composed = await this.composePreset(this.effectivePreset(key));
+        // 2026-12-13 星星复核：网页热切过人格、但 override 没落盘时，effectivePreset 只认
+        //   override || config.preset → 会跳回默认人格（"切了新会话性格变了"）。
+        //   会话当前挂着的 record.agentPreset 才是它真正在用的，优先取它。
+        const composed = await this.composePreset(record?.agentPreset || this.effectivePreset(key));
         const created = await this.agents.create({
             sessionId: childId,
             ...(seed ? { seed } : {}),
@@ -796,8 +799,9 @@ export class SessionManager {
             }
         }
         else {
-            // preset 只解析一次：resume/create 共用同一组合(会话覆盖 > config), 避免重复 resolve/mount 目录
-            const composed = await this.composePreset(this.effectivePreset(key));
+            // preset 只解析一次：resume/create 共用同一组合(会话当前挂着 > 会话覆盖 > config), 避免重复 resolve/mount 目录
+            // 2026-12-13 星星复核：effectivePreset 不读会话实际挂着的 agentPreset，网页热切过人格会跳回默认
+            const composed = await this.composePreset(this.sessions.get(key)?.agentPreset || this.effectivePreset(key));
             agentPreset = composed.agentPreset;
             try {
                 const resumeRoute = this.modelResolver.getResumeRoute(key, sessionId);
