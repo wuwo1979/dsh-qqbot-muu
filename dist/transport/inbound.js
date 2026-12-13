@@ -28,7 +28,7 @@ import { AGG_SCORE_MODE, weightedAggregate } from '../features/agg-score.js';
 import { recallLines, setPendingMemo, countWroteToday } from '../features/people-memo.js';
 import { detectSelfDisclosure, selfDisclosureHint, bumpHint } from '../features/self-disclosure.js';
 import { createLocalEmbedder } from '../features/local-embed.js';
-import { queueFollowup } from '../features/queued-followup.js';
+import { queueFollowup, shouldQueueInbound } from '../features/queued-followup.js';
 /**
  * 派发幂等闸（2026-12-13）：同一条入站消息**只允许叫醒一次回合**。
  *
@@ -1028,23 +1028,31 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 clearTimeout(_idleTimer);
         }
     }
-    if (record.turnActive === true) {
-        queueFollowup({
+    // ★ 2026-12-13 修：排队队列里还有待发消息时，也必须按“忙”处理。
+    //   否则 turn/end 刚把 turnActive 打回 false、队列还没 drain 的 500ms 间隙里进来的新消息
+    //   会直接 followup 开新回合，和队列里的旧消息拆成两轮 —— 用户看到的就是“同一波消息回两次”。
+    const _queueKey = record.sessionId || `${scope}:${peerId}`;
+    if (shouldQueueInbound(record, _queueKey)) {
+        const _qres = queueFollowup({
             agent: record.agent,
             record,
-            key: record.sessionId || `${scope}:${peerId}`,
+            key: _queueKey,
             text: agentBody,
             dedupeMs: 0,
             windowMs: 500,
             makeMessage: createUserMessage,
             logger,
         });
-        record.turnActive = true;
-        if (scope === 'group') {
-            clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+        if (_qres === 'queued' || _qres === 'dup') {
+            if (scope === 'group') {
+                clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+            }
+            // ★ 不要把 turnActive 强行置 true：如果只是“队列还有待发、当前回合已经结束”，
+            //   drain 会以为回合还在跑 → 白等 90 秒才发。真正的 turnActive 由 drain 在 followup 后置位。
+            logger.debug(`→ queued(回合忙/待发合并): key=${scope}:${peerId} res=${_qres} turnActive=${record.turnActive === true}`);
+            return;
         }
-        logger.debug(`→ queued(回合忙, 合并等待): key=${scope}:${peerId}`);
-        return;
+        logger.warn(`[queued-followup] 入队失败(${_qres})，回落直接 followup: key=${scope}:${peerId}`);
     }
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
     record.turnActive = true;
@@ -1139,11 +1147,14 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
     // 2026-12-13 主人要（开新会话别丢短期上下文）：新会话/冷启动时内存缓冲是空的，
     //   光靠 state.history 会像失忆。这里从台账补最近几条，保证换了会话也接得上上一段话，
     //   但只补**最近 8 条**（不是把旧对话全搬回来，错误积累还是清的）。
-    if (history.length === 0 && isGroup && peerId) {
+    // 2026-12-13 二修：私聊也会开新会话 → 群聊/私聊都补；缓冲很薄(<3)时也补齐，
+    //   按 messageId 去重后再并进历史，避免同一句在上下文里出现两遍。
+    if (peerId && history.length < LEDGER_FILL_MIN) {
         try {
-            const recent = readMsgHistory(scope, String(peerId), { limit: 8 });
+            const recent = readMsgHistory(scope, String(peerId), { limit: LEDGER_FILL_MAX });
+            const seen = new Set(history.map((h) => String(h.messageId ?? '')));
             const filled = recent
-                .filter((r) => r && r.id && r.id !== msg.messageId && String(r.x ?? '').trim())
+                .filter((r) => r && r.id && r.id !== msg.messageId && !seen.has(String(r.id)) && String(r.x ?? '').trim())
                 .reverse() // 台账返回新→旧，历史行要旧→新
                 .map((r) => ({
                     messageId: String(r.id),
@@ -1153,7 +1164,7 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
                     mentioned: false,
                 }));
             if (filled.length > 0)
-                history = filled;
+                history = [...filled, ...history].slice(-LEDGER_FILL_MAX);
         }
         catch { /* 台账补不上就不补，不影响主流程 */ }
     }
@@ -1706,6 +1717,10 @@ function formatFileSize(bytes) {
 }
 /** 发送者短标识长度（openid 前 N 位，无昵称时兜底） */
 const SENDER_SHORT_ID_LEN = 8;
+/** 开新会话/冷启动时从台账补历史的条数上限（只补最近的，错误积累照样清） */
+const LEDGER_FILL_MAX = 8;
+/** 内存缓冲少于这个条数就从台账补齐（0=新会话，1~2=重启后只接到半句） */
+const LEDGER_FILL_MIN = 3;
 /** 无昵称时用 openid 前 N 位作为匿名标识 */
 function shortSenderId(senderId) {
     return senderId.slice(0, SENDER_SHORT_ID_LEN);
