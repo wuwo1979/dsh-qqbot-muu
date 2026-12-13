@@ -44,7 +44,7 @@ async function captureOne(url, contentType, ctx, config, logger) {
     const msgText = (msg.content ?? '').trim().slice(0, 120) || undefined;
     let resolved;
     try {
-        resolved = await store.capture(url, { sourceGroup, senderId, senderName, msgText, sourceUrl: url }, contentType);
+        resolved = await store.capture(url, { sourceGroup, senderId, senderName, msgText, sourceUrl: url, strict: true }, contentType);
     }
     catch (err) {
         inflight -= 1;

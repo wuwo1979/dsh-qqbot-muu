@@ -42,6 +42,75 @@ export function extractQqFileId(input) {
  *    改为 `.raw()` 直接拿 RGB 原始像素, **自己按亮度公式算灰度**(Y=0.299R+0.587G+0.114B),
  *    既绕开那次色彩空间赋值, 也少一步内部转换。同时设 VIPS_WARNING=0 兜底抑制 libvips 的非致命告警。
  */
+/**
+ * 图片宽高（纯 JS 读头部，不引依赖、不解码像素）：
+ *   PNG / JPEG / GIF / WebP。认不出返回 null（调用方按"不知道"处理，不拿不准的数据去拒图）。
+ */
+export function imageDims(buf) {
+    if (!buf || buf.length < 16)
+        return null;
+    // PNG: 8 字节魔数 + IHDR(宽在 16, 高在 20)
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47)
+        return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
+    // GIF: 宽高各 2 字节(LE)
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46)
+        return { w: buf.readUInt16LE(6), h: buf.readUInt16LE(8) };
+    // WebP: RIFF....WEBP + VP8X / VP8 / VP8L
+    if (buf.length > 30 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+        const fmt = buf.toString('ascii', 12, 16);
+        if (fmt === 'VP8X')
+            return { w: 1 + buf.readUIntLE(24, 3), h: 1 + buf.readUIntLE(27, 3) };
+        if (fmt === 'VP8 ') {
+            for (let i = 20; i + 10 < buf.length; i += 1) {
+                if (buf[i] === 0x9d && buf[i + 1] === 0x01 && buf[i + 2] === 0x2a)
+                    return { w: buf.readUInt16LE(i + 3) & 0x3fff, h: buf.readUInt16LE(i + 5) & 0x3fff };
+            }
+        }
+        if (fmt === 'VP8L' && buf.length > 25) {
+            const b = buf.subarray(21, 25);
+            return { w: 1 + (((b[1] & 0x3f) << 8) | b[0]), h: 1 + (((b[3] & 0x0f) << 10) | (b[2] << 2) | ((b[1] & 0xc0) >> 6)) };
+        }
+        return null;
+    }
+    // JPEG: 扫段找 SOF0~SOF15(排除 C4/C8/CC)
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+        let i = 2;
+        while (i + 9 < buf.length) {
+            if (buf[i] !== 0xff) { i += 1; continue; }
+            const m = buf[i + 1];
+            if (m === 0xd8 || m === 0xd9 || (m >= 0xd0 && m <= 0xd7) || m === 0x01) { i += 2; continue; }
+            const len = buf.readUInt16BE(i + 2);
+            if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc)
+                return { w: buf.readUInt16BE(i + 7), h: buf.readUInt16BE(i + 5) };
+            if (len < 2) break;
+            i += 2 + len;
+        }
+    }
+    return null;
+}
+/**
+ * 自动收藏前的"像不像表情包"粗筛（2026-12-13 主人报：很多不是表情包的图被当表情包管）。
+ * 只挡**确定的**非表情图，拿不到尺寸/不确定的一律放行，避免漏收真表情：
+ *   · 体积 > 1.5MB：表情包极少这么大，多是照片/长截图
+ *   · 最长边 > 1600：高清大图
+ *   · 宽高比 > 2.4 或 < 0.42：长截图、聊天记录拼接、横幅
+ *   · 最短边 < 40：图标/缩略图
+ */
+export function looksLikeSticker(buf) {
+    if (!buf || !buf.length)
+        return false;
+    if (buf.length > 1.5 * 1024 * 1024)
+        return false;
+    const d = imageDims(buf);
+    if (!d || !d.w || !d.h)
+        return true;
+    const long = Math.max(d.w, d.h);
+    const short = Math.min(d.w, d.h);
+    if (long > 1600 || short < 40)
+        return false;
+    const aspect = long / short;
+    return aspect <= 2.4;
+}
 export async function computeDHash(buf) {
     // 应急开关(2026-09-13 主人踩过 sharp 拖挂宿主): 设 DSH_QQBOT_NODHASH=1 即可彻底停用 dHash 计算,
     // 去重自动退化为逐字节 sha1(库里已有 dhash 的老记录不受影响)。启动前设一次即可, 不改任何配置。
@@ -275,6 +344,11 @@ export class StickerStore {
         // 魔数校验：非图片(误收的语音/视频/未知)直接拒，不入库
         if (!isImageBuffer(buf)) {
             return { status: 'error', error: 'not an image (magic bytes mismatch)' };
+        }
+        // 自动收藏（strict）先过一遍"像不像表情包"：长截图/高清大图/横幅不进候选区。
+        // 手动收藏（工具/浮窗）不传 strict，保持什么图都能存的能力。
+        if (input?.strict && !looksLikeSticker(buf)) {
+            return { status: 'skip', error: 'not sticker-like (size/aspect), skipped' };
         }
         const hash = createHash('sha1').update(buf).digest('hex');
         const id = hash.slice(0, 12);
