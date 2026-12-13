@@ -21,6 +21,13 @@
 
 ---
 
+## ⚡ 30 秒速览
+
+- **要什么**：DSH 桌面端 + Node ≥ 22.5 + QQ 机器人凭据（[q.qq.com](https://q.qq.com) 扫码绑定或拿 AppID/Secret）
+- **一条命令**：`dsh plugin add github:wuwo1979/dsh-qqbot-muu#main`，然后重启 DSH 桌面端
+- **怎么算装好**：设置页绑上账号 → 群里 @ 它一句 → 有回复
+- **卡住了**：先看 [新手常见问题](#-新手常见问题)；没有你的情况，把面板里的启动日志贴到 issue
+
 ## 这是什么
 
 一个**跑在你自己电脑上**的 QQ 助手插件。它不训练模型、不上传你的数据，
@@ -146,16 +153,24 @@ dsh-qqbot-muu-install --data-root "D:\你的bot数据目录"
 
 ### 2. 首次配置（装完自检会指出缺什么）
 
+> 方式二/三需要跑下面这条；方式一如果装完没看到新页签，也用它补一次（把路径换成你的数据根）。
+
 ```powershell
 # 把能力文件铺进 bot 数据根（配置里指向作者机器的绝对路径会自动改写到你的数据根）
-node install.mjs --data-root "D:\你的bot数据目录"
+dsh-qqbot-muu-install --data-root "D:\你的bot数据目录"
 
 # 可选：本地模型（表情打标 / 向量检索）
 ollama pull qwen2.5vl:3b
 ollama pull nomic-embed-text    # 缺了自动退回关键词检索
 ```
 
-装完自检：本机没有出图环境就自动关掉出图并写明原因——**别人下载后不会因为路径指向别人的电脑而静默失败**。
+装完这些会自动生成在 `<数据根>/.qqbot-extensions/`，**不用自己找文件**：
+
+- `memory-config.json` —— `dataRoot` 已经填成你的数据根，别乱改
+- `local-llm-config.json` —— 没装 Ollama 就保持 `enabled: false`，聊天全走你的云端 Key
+- `bili-ops-config.json` —— `ownerOpenids` 为空 = 一切 B 站写操作默认拒绝，要发东西再填
+
+本机没有出图环境会自动关掉出图并写明原因，不会带病静默失败。
 
 ### 3. 验证装好了
 

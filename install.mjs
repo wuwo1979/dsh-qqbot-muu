@@ -66,6 +66,10 @@ if (!existsSync(SRC)) {
 }
 
 const SKIP_DIRS = new Set(['data', '.state', 'node_modules']);
+// 这两份是「跑起来之后会被用户改动」的配置：仓库里那份属于作者本机，
+// 不能直接拷给别人。统一只从 *.example.json 模板生成（见下面的 seed 块）。
+// bili-ops-config.json 里存着作者的 ownerOpenid，更不能随包发出去（模板见同目录 .example.json）。
+const SKIP_FILES = new Set(['memory-config.json', 'local-llm-config.json', 'bili-ops-config.json']);
 let copied = 0;
 let skipped = 0;
 
@@ -80,6 +84,7 @@ function walk(dir, rel) {
       continue;
     }
     if (/\.bak($|-)/.test(name)) continue;
+    if (SKIP_FILES.has(name)) continue;
     const dst = join(TARGET, '.qqbot-extensions', relPath);
     if (existsSync(dst) && !FORCE) { skipped += 1; continue; }
     mkdirSync(dirname(dst), { recursive: true });
@@ -205,11 +210,29 @@ walk(SRC, '');
   }
 }
 
+// memory-config / local-llm-config：旧版提示让人「去检查这两个文件」，
+// 但包里根本没有它们 —— 新手照着找，第一步就懵。
+// 现在随包带脱敏模板，目标没有就铺一份，dataRoot 直接填成 TARGET。
+{
+  for (const name of ['memory-config.json', 'local-llm-config.json']) {
+    const dst = join(TARGET, '.qqbot-extensions', name);
+    if (existsSync(dst)) continue;
+    const src = join(SRC, name.replace(/\.json$/, '.example.json'));
+    if (!existsSync(src)) continue;
+    mkdirSync(dirname(dst), { recursive: true });
+    const txt = readFileSync(src, 'utf8').replaceAll('__DATA_ROOT__', TARGET);
+    writeFileSync(dst, txt, 'utf8');
+    console.log(`已铺出默认 ${name}（dataRoot 已填好，照注释改就行）`);
+  }
+}
+
 sanitizeConfigs();
 
 console.log('✅ 扩展已安装到 ' + join(TARGET, '.qqbot-extensions'));
 console.log('   新增/更新 ' + copied + ' 个文件，跳过 ' + skipped + ' 个已存在文件' + (FORCE ? '' : '（用 --force 覆盖）'));
-console.log('下一步：');
-console.log('  1) 检查 .qqbot-extensions/memory-config.json 与 local-llm-config.json 里的 dataRoot');
-console.log('  2) ollama pull qwen2.5vl:3b（表情打标/识图）');
-console.log('  3) 在 QQ 里发 /bot-restart，或重启 DSH 桌面端');
+console.log('下一步（照着做，三步到能说话）：');
+console.log('  1) 填凭据：DSH 桌面端 → 设置 → QQ Bot 账号页，扫码绑定或填 AppID/AppSecret');
+console.log('     装完就能看到 memory-config.json / local-llm-config.json 两份配置，dataRoot 已经替你填好，不用找。');
+console.log('  2) 发 /bot-restart（或重启 DSH 桌面端），然后在群里 @ 它一句');
+console.log('  3) 有回复就算跑通。没反应就看面板的启动日志，缺什么它会直接说');
+console.log('  （可选）ollama pull qwen2.5vl:3b：本地表情打标/识图；不装也有云端兜底');

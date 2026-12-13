@@ -183,6 +183,10 @@ export function markSession(scope, peerId) {
     refreshIndex();
 }
 /** 记一条（写入当天文件） */
+/** 台账文本清理：剥掉工具调用语法（DSML 标签），这类东西进台账后被召回，模型会跟着复读 */
+function stripToolMarkup(v) {
+    return String(v ?? '').replace(/<\/?[^<>]{0,48}?DSML[^<>]{0,48}?>/gu, ' ');
+}
 export function appendMsgHistory(scope, peerId, rec) {
     if (!historyRoot || !peerId || !rec?.id)
         return;
@@ -194,7 +198,7 @@ export function appendMsgHistory(scope, peerId, rec) {
         n: String(rec.n ?? ''),
         t: Number(rec.t ?? now),
         k: (rec.k ?? 'text'),
-        x: (function (v) { var t = String(v ?? ''); t = t.replace(/\[记忆\][\s\S]*?\[\/记忆\]/gu, ' ').replace(/\[设定\][\s\S]*?\[\/设定\]/gu, ' ').replace(/\[印象\][\s\S]*?\[\/印象\]/gu, ' ').replace(/\[关系\][\s\S]*?\[\/关系\]/gu, ' ').replace(/\[状态\][\s\S]*?\[\/状态\]/gu, ' ').replace(/\[B站\][\s\S]*?\[\/B站\]/gu, ' ').replace(/\n?\[别重复\][^\n]*/gu, ' '); return t.replace(/\s+/gu, ' ').trim().slice(0, TEXT_MAX); })(rec.x), // qqs-clean-injected
+        x: (function (v) { var t = stripToolMarkup(v); t = t.replace(/\[记忆\][\s\S]*?\[\/记忆\]/gu, ' ').replace(/\[设定\][\s\S]*?\[\/设定\]/gu, ' ').replace(/\[印象\][\s\S]*?\[\/印象\]/gu, ' ').replace(/\[关系\][\s\S]*?\[\/关系\]/gu, ' ').replace(/\[状态\][\s\S]*?\[\/状态\]/gu, ' ').replace(/\[B站\][\s\S]*?\[\/B站\]/gu, ' ').replace(/\n?\[别重复\][^\n]*/gu, ' '); return t.replace(/\s+/gu, ' ').trim().slice(0, TEXT_MAX); })(rec.x), // qqs-clean-injected
         ...(rec.me ? { me: true } : {}),
     };
     try {
@@ -265,7 +269,11 @@ export function readMsgHistory(scope, peerId, q = {}) {
                 continue;
             if (kw && !String(r.x ?? '').toLowerCase().includes(kw))
                 continue;
-            out.push(r);
+            // 召回前再剥一道：台账里已经存在的脏串（历史遗留）不进上下文
+            const cleanX = stripToolMarkup(r.x).replace(/\s+/gu, ' ').trim();
+            if (!cleanX)
+                continue;
+            out.push({ ...r, x: cleanX });
         }
     }
     return out;
