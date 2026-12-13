@@ -91,7 +91,9 @@ export function imageDims(buf) {
 /**
  * 自动收藏前的"像不像表情包"粗筛（2026-12-13 主人报：很多不是表情包的图被当表情包管）。
  * 只挡**确定的**非表情图，拿不到尺寸/不确定的一律放行，避免漏收真表情：
- *   · 体积 > 1.5MB：表情包极少这么大，多是照片/长截图
+ *   · 静态图体积 > 1.5MB：表情包极少这么大，多是照片/长截图
+ *   · **动图（GIF）不按 1.5MB 卡**（2026-12-13 星星复核）：640x640、3MB 的 gif 是正常表情包，
+ *     按静态阈值一刀切会把真动图一起误伤；gif 只挡到 8MB 以上
  *   · 最长边 > 1600：高清大图
  *   · 宽高比 > 2.4 或 < 0.42：长截图、聊天记录拼接、横幅
  *   · 最短边 < 40：图标/缩略图
@@ -99,8 +101,14 @@ export function imageDims(buf) {
 export function looksLikeSticker(buf) {
     if (!buf || !buf.length)
         return false;
-    if (buf.length > 1.5 * 1024 * 1024)
+    const isGif = buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46; // "GIF"
+    if (isGif) {
+        if (buf.length > 8 * 1024 * 1024)
+            return false;
+    }
+    else if (buf.length > 1.5 * 1024 * 1024) {
         return false;
+    }
     const d = imageDims(buf);
     if (!d || !d.w || !d.h)
         return true;
