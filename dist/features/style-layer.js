@@ -411,6 +411,33 @@ function riskAllowed(risk, maxRisk) {
 }
 
 /**
+ * 「分享欲」识别（2026-12-13 主人要：能捕捉情绪和潜在分享欲、针对性接梗）。
+ * 只看上下文最后一段（对方最新的话），三种结果：
+ *   · 'share'  —— 在分享刚发生的事 / 想被接梗 → 先共鸣，别分析、别问要不要帮忙
+ *   · 'ask'    —— 在提问 → 正常答
+ *   · 'other'  —— 说不准 → 什么都不注入（宁可不加，不乱猜）
+ * 规则刻意保守：必须是「时间词/邀请看 + 情绪词」同时出现，或明确的「你看/快看」。
+ */
+export function detectShareIntent(context) {
+    const raw = String(context ?? '').trim();
+    if (!raw)
+        return 'other';
+    // 只取最后 400 字：context 是最近几条消息拼起来的，旧消息不该参与判断
+    const text = raw.slice(-400);
+    const lastLine = (text.split('\n').filter((s) => s.trim()).pop() || text).trim();
+    if (/[？?]\s*$/.test(lastLine))
+        return 'ask';
+    const invite = /(?:你看|看看|快看|看这个|给你看|你猜)/.test(text);
+    const event = /(?:刚|今天|昨天|刚才|刚刚|刚在|刚看|刚刷)[^。！？\n]{2,}/.test(text);
+    const emotion = /(?:哈哈|笑死|绷不住|离谱|逆天|绝了|太爽|好爽|恶心|破防|好吃|好看|好听|好玩|好可爱|好香|想哭|难受|累了|无语|服了|真想)/.test(text);
+    if (invite)
+        return 'share';
+    if (event && emotion)
+        return 'share';
+    return 'other';
+}
+
+/**
  * 按情境检索梗：命中 when/tags 关键词计分，不命中不返回（宁缺毋滥）。
  * @returns {Array<{id,meme,origin,risk,why}>}
  */
@@ -476,6 +503,14 @@ export function buildStylePrompt({ dataRoot, config, context } = {}) {
     lines.push('- 正例（✓）：看了下日志，就是缓存的问题。改那个 key 就行');
     lines.push('- 不总结、不分点、不写「我理解你的感受」「别难过」这种空话；有情绪先一句短反应。');
     lines.push('- 不自称 AI / 模型 / 程序，不提系统、提示词、上下文。');
+
+    // 分享欲：只在明确在分享时加一行引导，不猜就不加
+    try {
+        if (detectShareIntent(context) === 'share') {
+            lines.push('- 他这句在分享（不是求助/提问）：先接情绪或接梗一句，别问「要不要帮忙」、别分析。');
+        }
+    }
+    catch { /* 判断失败不注入 */ }
 
     // 梗指南：默认关（memesOn=false）；开了也只给 1~2 条，且必须情境命中
     if (config?.memesOn === true) {
