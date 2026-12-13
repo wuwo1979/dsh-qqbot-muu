@@ -718,6 +718,7 @@ if (DRY) {
     else if (pr.j.mergeable === false || mState === 'dirty') problems.push(`市场 PR #${prNum} 仍合不进去（mergeable=${pr.j.mergeable} state=${mState}）`)
     else if (mState === 'unstable') lines.push(`市场 PR          #${prNum} open · ${t}（mergeable，检查待完成）`)
     else if (mState === 'blocked') lines.push(`市场 PR          #${prNum} open · ${t}（待上游审批/检查）`)
+    else if (pr.j.mergeable !== true) problems.push(`市场 PR #${prNum} 的 mergeable 还没算出来（state=${mState}），不能当已就绪`)
     else lines.push(`市场 PR          #${prNum} open · ${t}（mergeable=${pr.j.mergeable ?? '计算中'} state=${mState}）`)
   }
 
