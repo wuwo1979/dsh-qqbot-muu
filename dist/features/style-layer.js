@@ -15,8 +15,9 @@
  *   · 没命中词表时原样返回（不产生空改动，免得日志噪音）。
  *   · 全部离线、纯 node、无外部依赖 —— 可以直接在自测脚本里 import。
  */
-import { mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { analyzeContext, sharePromptLines } from './meme-signals.js';
 
 /** 风格数据目录（相对数据根） */
 export const STYLE_SUBDIR = join('.qqbot', 'style');
@@ -214,9 +215,64 @@ function normalizeTables(fillerRaw, bannedRaw, memesRaw) {
     return { softeners, banned, memes };
 }
 
+/**
+ * 把群梗库（`{dataRoot}/.qqbot-extensions/worldbook.json` 里的 `kb:memes:*`）并进梗候选。
+ *
+ * 为什么（2026-12-13）：梗指南原来只看 `memes.json` 的 6 条内置条目，
+ * 而用户真正在用的梗都在 worldbook 里（破防 / yyds / 摆烂 / 吃瓜 …）。
+ * 不合并的话，「捕捉分享欲、针对性玩梗」只能玩到那 6 条，等于没接上自己的词库。
+ *
+ * 只收 `kb:memes:*`：`joke` / `meme` / `gag*` 是**行为规则**（讲冷笑话、爆笑时接梗），
+ * 不是「某个梗怎么用」，混进来会让提示词变成说明书。
+ */
+export function worldbookMemesOf(dataRoot) {
+    const out = [];
+    try {
+        const p = join(String(dataRoot ?? '.'), '.qqbot-extensions', 'worldbook.json');
+        if (!existsSync(p))
+            return out;
+        const j = JSON.parse(readFileSync(p, 'utf8'));
+        const list = Array.isArray(j?.entries) ? j.entries : [];
+        for (const e of list) {
+            const id = String(e?.id ?? '');
+            if (!/^kb:memes/.test(id))
+                continue;
+            const text = String(e?.text ?? '').trim();
+            const keys = Array.isArray(e?.keys) ? e.keys.map((k) => String(k).trim()).filter(Boolean) : [];
+            if (!text || keys.length === 0)
+                continue;
+            let meme = '';
+            let origin = '';
+            const m = text.match(/^(.{1,24}?)[=＝:：]\s*([\s\S]+)$/);
+            if (m) {
+                meme = m[1].trim();
+                origin = m[2].trim();
+            }
+            else {
+                const seg = (text.split(/[。；;]/)[0] || text).trim();
+                meme = seg.slice(0, 16).trim();
+                origin = text.slice(seg.length).replace(/^[。；;\s]+/, '').trim();
+            }
+            meme = meme.replace(/^[「『"']+|[」』"']+$/g, '').trim();
+            if (!meme)
+                continue;
+            out.push({
+                id: 'wb:' + id,
+                meme,
+                origin: origin.slice(0, 120),
+                when: keys,
+                risk: 'low',
+                tags: ['群梗库'],
+            });
+        }
+    }
+    catch { /* 词库坏了不影响内置梗 */ }
+    return out;
+}
+
 /** 热加载缓存：按三个文件的 mtime 判失效 */
 const _cache = new Map(); // dir -> {stamp, tables}
-function stampOf(dir) {
+function stampOf(dir, dataRoot) {
     const out = [];
     for (const f of STYLE_FILES) {
         try {
@@ -227,6 +283,15 @@ function stampOf(dir) {
             out.push(f + ':-');
         }
     }
+    // 群梗库也参与失效判定：改了 worldbook 里的梗，下一轮就生效（不用重启）
+    try {
+        const wb = join(String(dataRoot ?? '.'), '.qqbot-extensions', 'worldbook.json');
+        const st = statSync(wb);
+        out.push('worldbook:' + st.mtimeMs + ':' + st.size);
+    }
+    catch {
+        out.push('worldbook:-');
+    }
     return out.join('|');
 }
 
@@ -236,7 +301,7 @@ function stampOf(dir) {
  */
 export function loadStyleTables(dataRoot) {
     const dir = styleDirOf(dataRoot);
-    const stamp = stampOf(dir);
+    const stamp = stampOf(dir, dataRoot);
     const hit = _cache.get(dir);
     if (hit && hit.stamp === stamp)
         return { ...hit.tables, dir, reloaded: false, created: [] };
@@ -245,10 +310,14 @@ export function loadStyleTables(dataRoot) {
     const bannedRaw = readJson(join(dir, 'banned.json'), { banned: DEFAULT_BANNED });
     const memesRaw = readJson(join(dir, 'memes.json'), { memes: DEFAULT_MEMES });
     const t = normalizeTables(fillerRaw, bannedRaw, memesRaw);
+    // 内置/用户 memes.json + 群梗库（按梗名去重，用户写的优先）
+    const wb = worldbookMemesOf(dataRoot);
+    const seenMeme = new Set(t.memes.map((m) => m.meme));
+    const memesMerged = t.memes.concat(wb.filter((m) => !seenMeme.has(m.meme)));
     const tables = {
         softeners: t.softeners.length > 0 ? t.softeners : DEFAULT_FILLERS.map((x) => ({ p: x.p, to: x.to })),
         banned: t.banned.length > 0 ? t.banned : DEFAULT_BANNED.map((x) => ({ w: x.w, to: x.to, mode: x.mode })),
-        memes: t.memes.length > 0 ? t.memes : DEFAULT_MEMES,
+        memes: memesMerged.length > 0 ? memesMerged : DEFAULT_MEMES,
     };
     // 用户在内联配置里补的词表（bannedWordsExtra）也并进来（不落盘，热生效）
     _cache.set(dir, { stamp, tables });
@@ -411,6 +480,33 @@ function riskAllowed(risk, maxRisk) {
 }
 
 /**
+ * 「分享欲」识别（2026-12-13 主人要：能捕捉情绪和潜在分享欲、针对性接梗）。
+ * 只看上下文最后一段（对方最新的话），三种结果：
+ *   · 'share'  —— 在分享刚发生的事 / 想被接梗 → 先共鸣，别分析、别问要不要帮忙
+ *   · 'ask'    —— 在提问 → 正常答
+ *   · 'other'  —— 说不准 → 什么都不注入（宁可不加，不乱猜）
+ * 规则刻意保守：必须是「时间词/邀请看 + 情绪词」同时出现，或明确的「你看/快看」。
+ */
+export function detectShareIntent(context) {
+    const raw = String(context ?? '').trim();
+    if (!raw)
+        return 'other';
+    // 只取最后 400 字：context 是最近几条消息拼起来的，旧消息不该参与判断
+    const text = raw.slice(-400);
+    const lastLine = (text.split('\n').filter((s) => s.trim()).pop() || text).trim();
+    if (/[？?]\s*$/.test(lastLine))
+        return 'ask';
+    const invite = /(?:你看|看看|快看|看这个|给你看|你猜)/.test(text);
+    const event = /(?:刚|今天|昨天|刚才|刚刚|刚在|刚看|刚刷)[^。！？\n]{2,}/.test(text);
+    const emotion = /(?:哈哈|笑死|绷不住|离谱|逆天|绝了|太爽|好爽|恶心|破防|好吃|好看|好听|好玩|好可爱|好香|想哭|难受|累了|无语|服了|真想)/.test(text);
+    if (invite)
+        return 'share';
+    if (event && emotion)
+        return 'share';
+    return 'other';
+}
+
+/**
  * 按情境检索梗：命中 when/tags 关键词计分，不命中不返回（宁缺毋滥）。
  * @returns {Array<{id,meme,origin,risk,why}>}
  */
@@ -476,6 +572,26 @@ export function buildStylePrompt({ dataRoot, config, context } = {}) {
     lines.push('- 正例（✓）：看了下日志，就是缓存的问题。改那个 key 就行');
     lines.push('- 不总结、不分点、不写「我理解你的感受」「别难过」这种空话；有情绪先一句短反应。');
     lines.push('- 不自称 AI / 模型 / 程序，不提系统、提示词、上下文。');
+
+    // 分享欲 / 聚众玩梗：只在明确在分享或群里一起笑时加引导，不猜就不加
+    try {
+        const shareLines = sharePromptLines(context);
+        if (shareLines.length > 0)
+            lines.push(...shareLines);
+        else if (detectShareIntent(context) === 'share')
+            lines.push('- 他这句在分享（不是求助/提问）：先接情绪或接梗一句，别问「要不要帮忙」、别分析。');
+        // 聚众笑场时给几个「反应词」候选（来自梗表 tags=反应），别让模型自己编一个解释
+        const sig = analyzeContext(String(context ?? '').slice(-500));
+        if (sig.laughs >= 2) {
+            const reactions = tables.memes
+                .filter((m) => Array.isArray(m.tags) && m.tags.includes('反应'))
+                .slice(0, 3)
+                .map((m) => `「${m.meme}」`);
+            if (reactions.length > 0)
+                lines.push('- 接笑点可以用：' + reactions.join(' / ') + '，一句就够，别解释梗。');
+        }
+    }
+    catch { /* 判断失败不注入 */ }
 
     // 梗指南：默认关（memesOn=false）；开了也只给 1~2 条，且必须情境命中
     if (config?.memesOn === true) {

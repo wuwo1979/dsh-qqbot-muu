@@ -3,6 +3,8 @@ import { dataRootOf } from './data-root.js';
 import { handleInbound } from '../transport/inbound.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
+import { analyzeBatch, buildBatchHint } from '../features/meme-signals.js';
+import { pendingQueueSize } from '../features/queued-followup.js';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 const DEFAULTS = {
@@ -29,6 +31,70 @@ const BUSY_MAX_WAIT_MS = (() => {
         return Math.floor(raw);
     return 45_000;
 })();
+/**
+ * 探测 agent 是否真的空闲：true=空闲 / false=还在跑 / null=没有 whenIdle 能力（无法判断）。
+ * 用于「turnActive 卡住」的自愈，避免把消息硬塞进一个其实已结束的回合（→ 双回复）。
+ */
+function probeAgentIdle(agent, waitMs) {
+    if (typeof agent?.whenIdle !== 'function')
+        return Promise.resolve(null);
+    let timer;
+    const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(1, waitMs));
+        timer.unref?.();
+    });
+    const idle = Promise.resolve()
+        .then(() => agent.whenIdle())
+        .then(() => true)
+        .catch(() => true);
+    return Promise.race([idle, timeout]).finally(() => {
+        if (timer)
+            clearTimeout(timer);
+    });
+}
+/**
+ * 批次派发台账（2026-12-13）：窗口里的 messageId 派发过就记住，TTL 10 分钟。
+ *
+ * 解决的是「同一条消息从别的路径又进了一次窗口」：inbound-dedupe 只在链最早处按 id/指纹拦，
+ * 但重启后落盘窗口过期、或扩展改写过的帧，仍可能再进来一次。这里按 id 在**派发前**认领，
+ * 重复 id 直接从窗口剔掉；一个窗口里全是旧消息时就不会再开一个回合。
+ */
+const DISPATCHED_ID_TTL_MS = 10 * 60 * 1000;
+const dispatchedIds = new Map();
+function isDispatchedId(id) {
+    const key = String(id || '');
+    if (!key)
+        return false;
+    const ts = dispatchedIds.get(key);
+    if (typeof ts !== 'number')
+        return false;
+    if (Date.now() - ts >= DISPATCHED_ID_TTL_MS) {
+        dispatchedIds.delete(key);
+        return false;
+    }
+    return true;
+}
+function claimDispatchedIds(ids) {
+    const now = Date.now();
+    for (const id of ids) {
+        if (id)
+            dispatchedIds.set(String(id), now);
+    }
+    if (dispatchedIds.size > 5000) {
+        for (const [k, ts] of dispatchedIds) {
+            if (now - ts >= DISPATCHED_ID_TTL_MS)
+                dispatchedIds.delete(k);
+            if (dispatchedIds.size <= 4000)
+                break;
+        }
+    }
+}
+function releaseDispatchedIds(ids) {
+    for (const id of ids) {
+        if (id)
+            dispatchedIds.delete(String(id));
+    }
+}
 /** 解析消息服务器时间戳(ISO 字符串或 ms 数字; 解析失败回落"到达时刻"兜底) */
 function msgTs(msg) {
     const raw = msg.timestamp;
@@ -300,20 +366,42 @@ function clearTimer(w) {
             w.timer = null;
         }
     }
+    /**
+     * 单飞闸：同一窗口永远只允许一个 flush 在跑。
+     *
+     * 真 bug（2026-12-13）：flush 由**两个来源**触发 —— 静默计时器到期、以及 `entries.length >= maxMsgs`
+     * 时的 `void flush()`。两边可能在同一个 tick 里都进来（timer 刚到期 + 新消息刚好攒满），
+     * 而 flush 在 `windows.delete(key)` 之前没有任何 await ⇒ 两次都读到非空 entries，
+     * 各自 `handleInbound` 一次 → **同一批消息回两遍**。
+     * 用入口同步置位的 inflight 旗子拦住第二个；defer 路径（回合忙/群冷却）退出时 finally 会复位。
+     */
+    async function flush(key, w) {
+        if (w.inflight)
+            return;
+        w.inflight = true;
+        try {
+            await flushInner(key, w);
+        }
+        finally {
+            w.inflight = false;
+        }
+    }
     /** 尝试派发一批(窗口内全部消息 → AI 一次综合回复)。
      *  群普通(无@)受 60s 冷却约束: 未过冷却 → 窗口保留、重排计时器, 冷却结束再整批按时间序派发。
      *  @ 消息(窗口含@)/私聊: 随时派发。 */
-    async function flush(key, w) {
+    async function flushInner(key, w) {
         const pre = w.entries;
         if (pre.length === 0) {
             clearTimer(w);
-            windows.delete(key);
+            if (windows.get(key) === w)
+                windows.delete(key);
             return;
         }
         const f0 = pre[0];
         if (!f0) {
             clearTimer(w);
-            windows.delete(key);
+            if (windows.get(key) === w)
+                windows.delete(key);
             return;
         }
         const fKind = String(f0.msg.kind ?? '');
@@ -331,7 +419,14 @@ function clearTimer(w) {
                 : String(f0.msg.senderId ?? '');
             if (recPeer) {
                 const busyRec = manager.findByPeer(fKind === 'group' ? 'group' : 'c2c', recPeer);
-                if (busyRec?.turnActive) {
+                // queuedFollowupPending = 定时/群管/扩展的合并队列里还有待发消息：
+                // 也算“忙”，先别开新回合（否则会和队列那条挤成两个回合）。
+                const queuePending = busyRec?.queuedFollowupPending === true
+                    && (busyRec.queuedFollowupKey
+                        ? pendingQueueSize(busyRec.queuedFollowupKey) > 0
+                        // 老标记没有 key（插件热重载前的状态）：按忙处理一轮，队列自己会把它清掉
+                        : true);
+                if (busyRec?.turnActive || queuePending) {
                     // ★★ 插话模式(2026-10-07 主人定, 设置项 behavior.debounce.busySendMode) ——
                     //   排队(默认/现状) vs 插话。插话 = 消息**照样先聚合**(静默秒数/条数上限都不变),
                     //   但不等这轮回合结束 —— 聚合好就经 agent.inject 塞进当前回合的**下一个轮次边界**
@@ -343,7 +438,8 @@ function clearTimer(w) {
                     if (busySendModeOf(config) === 'interject') {
                         if (interjectBatch(busyRec, pre, logger)) {
                             clearTimer(w);
-                            windows.delete(key);
+                            if (windows.get(key) === w)
+                                windows.delete(key);
                             // 与正常派发同款: 清群历史缓存 —— 免得这批消息这轮插过、下轮又被当 [历史] 打包一遍
                             if (fKind === 'group') {
                                 try {
@@ -370,9 +466,20 @@ function clearTimer(w) {
                         dbg(`flush 回合忙 defer(等 turn/end, 已等 ${Math.round(waitedMs / 1000)}s) key=${key} n=${pre.length}`);
                         return; // 窗口保留, 不派发
                     }
-                    logger.warn(`[debounce] 回合忙等超时(${Math.round(waitedMs / 1000)}s ≥ ${BUSY_MAX_WAIT_MS / 1000}s) → 强制放行 ` +
-                        `key=${key} n=${pre.length}（该会话的回合疑似卡死，消息不能一直堵着）`);
-                    w.busySince = undefined; // 放行后复位，下一轮重新计时
+                    // ★ 2026-12-13：超时先别急着强塞 —— 问一次 agent 是否真的还在跑。
+                    //   turn/end 丢失时 turnActive 会一直 true，但 agent 其实早空闲了；
+                    //   这时强塞进去只会被宿主再排一个回合 → 同一批消息被回第二遍。
+                    const idleNow = await probeAgentIdle(busyRec.agent, 300);
+                    if (idleNow === true) {
+                        busyRec.turnActive = false;
+                        w.busySince = undefined;
+                        logger.info(`[debounce] turnActive 卡住但 agent 已空闲（${Math.round(waitedMs / 1000)}s）→ 纠正标记并正常派发 key=${key} n=${pre.length}`);
+                    }
+                    else {
+                        logger.warn(`[debounce] 回合忙等超时(${Math.round(waitedMs / 1000)}s ≥ ${BUSY_MAX_WAIT_MS / 1000}s) → 合并强制放行 ` +
+                            `key=${key} n=${pre.length}（该会话的回合疑似卡死，消息不能一直堵着；宿主只会排一条）`);
+                        w.busySince = undefined; // 放行后复位，下一轮重新计时
+                    }
                     // 不 return —— 落到下面照常走冷却/派发链
                 }
                 else {
@@ -400,8 +507,13 @@ function clearTimer(w) {
             }
         }
         clearTimer(w);
-        windows.delete(key);
-        const entries = w.entries;
+        if (windows.get(key) === w)
+            windows.delete(key);
+        // 剔掉本进程里已经派发过的 messageId（跨窗口/重启后不同路径重放的同一条消息）
+        const entries = w.entries.filter((e) => {
+            const id = String(e?.msg?.messageId ?? '');
+            return !id || !isDispatchedId(id);
+        });
         if (entries.length === 0)
             return;
         // QQ 官方推送可能乱序: 派发前统一按服务器时间戳升序排(旧→新)
@@ -411,7 +523,17 @@ function clearTimer(w) {
         if (!trigger)
             return;
         const kind = String(trigger.msg.kind ?? '');
+        // 批量情绪/梗信号（2026-12-13）：一窗消息里多人在笑/连着甩图时，给下游一句很短的接梗提示。
+        // 有人难受时 buildBatchHint 会返回空串（绝不在别人难过时玩梗）。
+        let moodHint = '';
+        try {
+            moodHint = buildBatchHint(analyzeBatch(entries));
+        }
+        catch { /* 信号判断失败不影响派发 */ }
         dbg(`flush key=${key} n=${entries.length} sorted-order=[${entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 24))).join(',')}] hasMention=${hasMention}`);
+        // 派发前认领（同步）：让并发的另一条 flush / 另一条路径看到「这批已经在处理」。
+        const batchIds = [...new Set(entries.map((e) => String(e?.msg?.messageId ?? '')).filter(Boolean))];
+        claimDispatchedIds(batchIds);
         try {
             if (kind === 'group') {
                 const gid = String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '');
@@ -476,6 +598,8 @@ function clearTimer(w) {
                 };
                 // 系统时间提示只在「LLM 回合中 defer 攒批」时带; 普通连发聚合(等用户停口)不带
                 const state = { history: hist, aggregated: w.turnDeferred === true };
+                if (moodHint)
+                    state.qqMoodHint = moodHint;
                 // ⚠️ 2026-10-01 修：原来这里新建 state 只带 history/aggregated → 上游解析好的
                 //   `ctx.state.quote` 被丢掉，**当前消息的引用块因此永远是空的**（历史行反而有，
                 //   因为那是 media-history 在中间件链里记的）。踩了很久，勿删。
@@ -538,12 +662,14 @@ function clearTimer(w) {
                 await handleInbound(merged, manager, config, logger, {
                     aggregated: w.turnDeferred === true,
                     ...(w.quote ? { quote: w.quote } : {}),
+                    ...(moodHint ? { qqMoodHint: moodHint } : {}),
                     // ★ 2026-10-12：私聊同样把 forceWake 带下去（私聊本来就每条都进站，这里只是不丢标记）
                     ...(hasForceWake ? { qqInboundForceWake: true } : {}),
                 });
             }
         }
         catch (err) {
+            releaseDispatchedIds(batchIds);
             logger.error(`[debounce] flush 失败: ${err instanceof Error ? err.message : String(err)}`);
         }
     }
@@ -657,6 +783,13 @@ function clearTimer(w) {
                 maxTs = e.ts;
         }
         const isNewer = ts >= maxTs;
+        // 窗口内同一条消息的重复帧（messageId 相同）：不再入窗，也不重置计时器。
+        // 这是 inbound-dedupe 之外的第二道网 —— 同一帧若因重启/重连晚到，dedupe 窗口可能刚好过期。
+        const _mid = String(msg.messageId ?? '');
+        if (_mid && w.entries.some((e) => String(e.msg?.messageId ?? '') === _mid)) {
+            dbg(`dup-in-window key=${key} id=${_mid.slice(0, 14)}（忽略重复帧）`);
+            return;
+        }
         w.entries.push({
             msg: { ...msg }, wasMentioned, ts,
             // 2026-10-07: 插话只有文本通道 → 把中间件处理结果(语音转写)一起存着, 拼插话文本时用

@@ -39,6 +39,47 @@ UNET = "wan2.2_ti2v_5B_fp16.safetensors"
 TEXT_ENCODER = "umt5_xxl_fp16.safetensors"
 VAE = "wan2.2_vae.safetensors"
 
+# Wan 2.2 14B（A14B 双专家）：高噪专家管结构、低噪专家管细节，两段采样
+UNET_14B_HIGH = "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors"
+UNET_14B_LOW = "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors"
+TEXT_ENCODER_14B = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
+
+
+def workflow_14b(prompt, neg, w, h, frames, steps, seed, cfg, fps):
+    split = max(1, int(steps) // 2)
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET_14B_HIGH,
+                                                      "weight_dtype": "default"}},
+        "2": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET_14B_LOW,
+                                                      "weight_dtype": "default"}},
+        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER_14B,
+                                                      "type": "wan"}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
+        "5": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 8.0}},
+        "6": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["2", 0], "shift": 8.0}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": prompt}},
+        "8": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": neg}},
+        "9": {"class_type": "EmptyHunyuanLatentVideo",
+              "inputs": {"width": w, "height": h, "length": frames, "batch_size": 1}},
+        "10": {"class_type": "KSamplerAdvanced",
+               "inputs": {"model": ["5", 0], "add_noise": "enable", "noise_seed": seed,
+                          "steps": steps, "cfg": cfg, "sampler_name": "uni_pc",
+                          "scheduler": "simple", "positive": ["7", 0], "negative": ["8", 0],
+                          "latent_image": ["9", 0], "start_at_step": 0,
+                          "end_at_step": split, "return_with_leftover_noise": "enable"}},
+        "11": {"class_type": "KSamplerAdvanced",
+               "inputs": {"model": ["6", 0], "add_noise": "disable", "noise_seed": seed,
+                          "steps": steps, "cfg": cfg, "sampler_name": "uni_pc",
+                          "scheduler": "simple", "positive": ["7", 0], "negative": ["8", 0],
+                          "latent_image": ["10", 0], "start_at_step": split,
+                          "end_at_step": 10000, "return_with_leftover_noise": "disable"}},
+        "12": {"class_type": "VAEDecode", "inputs": {"samples": ["11", 0], "vae": ["4", 0]}},
+        "13": {"class_type": "CreateVideo", "inputs": {"images": ["12", 0], "fps": fps}},
+        "14": {"class_type": "SaveVideo",
+               "inputs": {"video": ["13", 0], "filename_prefix": "qqbot/vid14",
+                          "format": "mp4", "codec": "h264"}},
+    }
+
 
 def http(path, data=None, timeout=60):
     req = urllib.request.Request(HOST + path, data=None if data is None else json.dumps(data).encode("utf-8"),
@@ -80,7 +121,7 @@ def free_vram():
         pass
 
 
-def workflow(prompt, neg, w, h, frames, steps, seed, cfg, fps):
+def workflow(prompt, neg, w, h, frames, steps, seed, cfg, fps, start_image=""):
     return {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": TEXT_ENCODER, "type": "wan"}},
@@ -99,6 +140,10 @@ def workflow(prompt, neg, w, h, frames, steps, seed, cfg, fps):
         "11": {"class_type": "SaveVideo",
                "inputs": {"video": ["10", 0], "filename_prefix": "qqbot/vid", "format": "mp4", "codec": "h264"}},
     }
+    if start_image:
+        wf["12"] = {"class_type": "LoadImage", "inputs": {"image": start_image}}
+        wf["7"]["inputs"]["start_image"] = ["12", 0]
+    return wf
 
 
 def main():
@@ -116,6 +161,9 @@ def main():
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--json", action="store_true", help="结束时打一行 JSON（给 ai-toolkit / agent 解析）")
     ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--image", default="", help="首帧图（i2v）；给了就从这张图往下生成")
+    ap.add_argument("--model", default="5b", choices=["5b", "14b"],
+                    help="5b=TI2V-5B（快）；14b=A14B 双专家（720p 质量档）")
     a = ap.parse_args()
 
     if a.status:
@@ -130,7 +178,23 @@ def main():
 
     free_vram()
     seed = a.seed if a.seed >= 0 else random.randint(1, 2 ** 31 - 1)
-    wf = workflow(a.prompt, a.negative, a.w, a.h, a.frames, a.steps, seed, a.cfg, a.fps)
+    start_image = ""
+    if a.image:
+        src = os.path.abspath(a.image)
+        if not os.path.exists(src):
+            print("[gen-video] 首帧图不存在: %s" % src)
+            return 6
+        in_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              "services", "comfyui", "ComfyUI", "input")
+        os.makedirs(in_dir, exist_ok=True)
+        start_image = "qqbot-i2v-%s" % os.path.basename(src).replace(" ", "_")
+        import shutil
+        shutil.copyfile(src, os.path.join(in_dir, start_image))
+    if a.model == "14b":
+        wf = workflow_14b(a.prompt, a.negative, a.w, a.h, a.frames, a.steps, seed, a.cfg, a.fps)
+    else:
+        wf = workflow(a.prompt, a.negative, a.w, a.h, a.frames, a.steps, seed, a.cfg, a.fps,
+                      start_image=start_image)
     cid = "vid-%d-%d" % (int(time.time()), random.randint(1000, 9999))
     resp = json.loads(http("/prompt", {"prompt": wf, "client_id": cid}).decode("utf-8"))
     pid = resp.get("prompt_id")

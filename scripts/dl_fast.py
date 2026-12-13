@@ -27,23 +27,31 @@ def head_size(url):
 
 
 def fetch(url, start, end, path, total):
-    have = os.path.getsize(path) if os.path.exists(path) else 0
+    """一个分段。hf-mirror 会偶发 read 超时，单次失败不能直接放弃（否则分段
+    变成短文件，拼出来就是坏文件还没人发现），所以按已下载字节数续传重试。"""
     span = end - start + 1
-    if have >= span:
-        with LOCK:
-            DONE["bytes"] += span
-        return
-    headers = dict(UA)
-    headers["Range"] = "bytes=%d-%d" % (start + have, end)
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=120) as r, open(path, "ab") as f:
-        while True:
-            buf = r.read(4 * 1024 * 1024)
-            if not buf:
-                break
-            f.write(buf)
-            with LOCK:
-                DONE["bytes"] += len(buf)
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    with LOCK:
+        DONE["bytes"] += min(have, span)
+    for _ in range(50):
+        have = os.path.getsize(path) if os.path.exists(path) else 0
+        if have >= span:
+            return
+        headers = dict(UA)
+        headers["Range"] = "bytes=%d-%d" % (start + have, end)
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as r, open(path, "ab") as f:
+                while True:
+                    buf = r.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    f.write(buf)
+                    with LOCK:
+                        DONE["bytes"] += len(buf)
+        except Exception as e:  # noqa: BLE001 - 网络层什么都可能抛，统一续传
+            print("[dl] 分段重试 %s: %s" % (os.path.basename(path), e), flush=True)
+            time.sleep(2)
 
 
 def main():
@@ -94,6 +102,17 @@ def main():
                   % (100.0 * got / total, got / 1e9, total / 1e9, speed), flush=True)
     for t in ths:
         t.join()
+
+    # 拼接前先逐段校验长度：缺一段就停下并保留 part 文件，下次运行能直接续传，
+    # 而不是拼出个坏文件把 part 删掉、再从 0 开始。
+    bad = [(p, os.path.getsize(p) if os.path.exists(p) else -1, e - s + 1)
+           for s, e, p in parts
+           if (os.path.getsize(p) if os.path.exists(p) else 0) != e - s + 1]
+    if bad:
+        for p, have, want in bad:
+            print("[dl] 分段不完整 %s: %d / %d" % (os.path.basename(p), have, want), flush=True)
+        print("[dl] 已保留 part 文件，重跑本命令即可续传", flush=True)
+        return 2
 
     with open(out, "wb") as fo:
         for _, _, path in parts:

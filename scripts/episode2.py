@@ -105,7 +105,8 @@ def release_backends(names, reason="episode-done"):
     for n in names:
         try:
             r = subprocess.run([PY, COMPUTE_MGR, "release", n],
-                               capture_output=True, text=True, timeout=240,
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=240,
                                creationflags=CREATE_NO_WINDOW)
             ok = r.returncode == 0
             log("释放显存 %s -> %s（%s）" % (n, "ok" if ok else "fail", reason))
@@ -119,7 +120,8 @@ def log(msg):
 
 def run(args, timeout=1800, cwd=None):
     t0 = time.time()
-    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+    p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout,
                        creationflags=CREATE_NO_WINDOW, cwd=cwd)
     return {"argv": [str(x) for x in args], "rc": p.returncode,
             "seconds": round(time.time() - t0, 1),

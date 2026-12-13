@@ -177,8 +177,8 @@ const debounceSchema = Schema.object({
  *   ③ 必须同时出现在 ConfigSchemaRaw 与 EditableConfigSchema，否则 settings 校验会把没声明的键丢掉。
  */
 const runtimeSchema = Schema.object({
-    inboundDedupeTtlSec: Schema.number().min(0).max(86400).default(120)
-        .description('入站消息去重窗口(秒) 默认120: 同一个 messageId 在窗口内只处理一次(落盘, 重启/重连都有效); 0=关闭'),
+    inboundDedupeTtlSec: Schema.number().min(0).max(86400).default(600)
+        .description('入站消息去重窗口(秒) 默认600: 同一个 messageId/内容指纹在窗口内只处理一次(落盘, 重启/重连都有效); 0=关闭'),
     outboundDedupeWindowMs: Schema.number().min(0).max(60000).default(3000)
         .description('出站重复正文抑制(毫秒) 默认3000: 同一会话同一段正文在此窗口内只发一次(防扩展超时后"改写+原文"发两遍); 0=关闭'),
     extHookTimeoutMs: Schema.number().min(500).max(15000).default(4000)
