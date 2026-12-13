@@ -16,9 +16,22 @@ const MAX_CANDIDATES = 500;
  */
 const MAX_TRASH = 800;
 const MAX_PER_MSG = 3;
-/** 图片 URL 是否可收藏（仅 https + 看似 QQ 图片下载链接） */
-function isCollectableImage(url) {
-    return !!url && /^https:\/\//i.test(url) && /multimedia|qq\.com|download/i.test(url);
+/**
+ * 图片 URL 是否可收藏（仅 https + 看似 QQ 图片下载链接）。
+ * 2026-12-13 木囿反馈「很多图被错误地当表情包管理」：入口原来不看内容，
+ * 群友发的照片/截图全进候选区。smart 口径只收"像表情包"的图（动图/小图）；
+ * all 保留旧行为。
+ */
+export function isCollectableImage(att, mode) {
+    const url = String(att?.url ?? '');
+    if (!url || !/^https:\/\//i.test(url) || !/multimedia|qq\.com|download/i.test(url))
+        return false;
+    if (mode === 'all')
+        return true;
+    const hay = `${att?.filename ?? ''} ${url}`;
+    if (/\.(?:gif|webp)(?:[?#\s]|$)/i.test(hay))
+        return true;
+    return typeof att?.width === 'number' && typeof att?.height === 'number' && att.width <= 512 && att.height <= 512;
 }
 /**
  * 类型粗筛：SDK 的 content_type 是 MIME(如 image/jpeg —— 已实测不是 'image')。
@@ -108,8 +121,9 @@ export function stickerCapture(config, logger) {
             try {
                 const msg = ctx.message;
                 // content_type 是 MIME(image/jpeg 等)，不能 == 'image'（踩坑修正）
+                const mode = config.sticker.collectMode === 'all' ? 'all' : 'smart';
                 const images = (msg.attachments ?? [])
-                    .filter(a => isCollectableImage(a.url) && !isNonImageContentType(a.content_type))
+                    .filter(a => isCollectableImage(a, mode) && !isNonImageContentType(a.content_type))
                     .slice(0, MAX_PER_MSG);
                 for (const img of images) {
                     void captureOne(img.url, img.content_type, ctx, config, logger).catch(() => undefined);

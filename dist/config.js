@@ -531,12 +531,14 @@ const ConfigSchemaRaw = Schema.object({
     behavior: behaviorSchema,
     sticker: Schema.object({
         collectEnabled: Schema.boolean().default(true).description('自动下载群图到候选区(只存本地; ⚠️ 这是"采集"不等于"收藏" —— 收藏指打标/挑进正式库)'),
+        collectMode: Schema.string().default('smart').description('采集口径: smart=只收像表情包的图(gif/动图/小图), all=所有群图(旧行为)'),
         dataDir: Schema.string().default('').description('图库数据根目录(默认 {agent cwd}/表情包)'),
         gates: stickerGatesSchema,
         autoTagEnabled: Schema.boolean().default(false).description('新图后台自动识图打标(耗视觉额度,默认关;开需可用视觉CLI)'),
         visionCli: Schema.string().default('').description('视觉CLI命令模板(含{img}占位), 空=自动探测本机视觉CLI'),
     }).default({
         collectEnabled: true,
+        collectMode: 'smart',
         dataDir: '',
         gates: {
             enabled: false,
