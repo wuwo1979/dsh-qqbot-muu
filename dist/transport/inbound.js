@@ -1070,6 +1070,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
  * 组装 agentBody — AI 实际看到的完整上下文
  */
 function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msgRef, dataRoot, stickerDir) {
+    // 2026-12-13 修：补历史那段用了 peerId，但本函数签名里没有它 —— 新会话/冷启动
+    //   （history < 3）一进来就 ReferenceError: peerId is not defined，消息在进回合前就断了。
+    const peerId = String(scope === 'group' ? (msg.groupOpenid ?? msg.senderId ?? '') : (msg.senderId ?? ''));
     const userContentRaw = buildUserContent(msg, state, logger);
     // 2026-10-01 主人实测「别人 @ 别人怎么没转换成昵称，依然是 id」：
     //   正文里 @ 别人的 `<@openid>` 查**群成员台账**换成 `@昵称`（查不到退化成 @短id）；
