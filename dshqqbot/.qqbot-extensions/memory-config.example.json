@@ -1,0 +1,12 @@
+{
+  "_说明": "小蓝记忆库配置模板。装好先保持原样就能跑；只改你确实想改的几项，其余删掉即走内置默认值。",
+  "_dataRoot说明": "记忆库放在哪。装脚本会把它填成你的 bot 数据根（就是含 .qqbot/ 的目录）；填错会认不出已在跑的 bot。",
+  "dataRoot": "__DATA_ROOT__",
+  "enabled": true,
+  "capture": true,
+  "_recall说明": "每轮最多捞回几条旧事、单条最长多少字；太吵就把 recallTopK 调到 2。",
+  "recallTopK": 4,
+  "recallMaxChars": 300,
+  "_injectBudget说明": "一条消息里所有注入块（记忆/印象/世界书）的合计字数上限。调小更省 token。",
+  "injectBudgetChars": 1200
+}

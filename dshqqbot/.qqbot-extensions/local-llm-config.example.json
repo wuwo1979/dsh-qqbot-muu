@@ -1,0 +1,14 @@
+{
+  "_说明": "本地小模型（Ollama）配置模板。没装 Ollama 就保持 enabled=false，插件会全部走你自己的云端 Key，不影响聊天。",
+  "_provider说明": "provider=ollama 走 /api/chat；provider=openai 可接任意 OpenAI 兼容端点（baseUrl 要以 /v1 结尾）。",
+  "enabled": false,
+  "provider": "ollama",
+  "apiKey": "",
+  "baseUrl": "http://127.0.0.1:11434",
+  "_model说明": "必须是 ollama list 里有的名字。表情打标/识图需要带视觉的模型，例如先跑：ollama pull qwen2.5vl:3b",
+  "model": "qwen2.5vl:3b",
+  "timeoutMs": 120000,
+  "maxTokens": 96,
+  "_whoAnswers说明": "off=全走云端（默认，最省事）；simple=只有简单消息本地答；chat=简单+闲聊本地答；all=尽量本地。",
+  "whoAnswers": "off"
+}
