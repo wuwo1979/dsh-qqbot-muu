@@ -17,7 +17,7 @@ import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 import { extractFaceImageUrls, slimQuoteText } from './quote-text.js';
 import { lookupMsgContent, rememberMsgContent } from './msg-content-cache.js';
-import { appendMsgHistory } from '../features/msg-history.js';
+import { appendMsgHistory, readMsgHistory } from '../features/msg-history.js';
 import { recordImageUrl, lookupStickerIdByUrl } from '../features/image-url-ledger.js';
 import { pushQuote } from '../features/quote-cache.js';
 import { computeRelevance, touchAffinity, classifyEmo, getAffinityEntry, memoryStrength } from '../features/local-signals.js';
@@ -1132,10 +1132,31 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
     //   mediaHistoryBuffer 记进历史、又作为当前消息出现** → 同一条消息(含媒体 URL)在上下文里出现
     //   两遍: 历史里是 `[昵称] [图片: url]`(foldMedia 折叠版), 当前是 Layer4 的 `- Image: 名 → url`。
     //   按 messageId 剔掉历史中与当前消息重复的那条。
-    const history = (state.history ?? [])
+    let history = (state.history ?? [])
         .filter(h => !h.messageId || h.messageId !== msg.messageId)
         // 省 token: 历史里的 `[图片: <250 字符长链接>]` → 本地路径 / 干脆 `[图片]`
         .map(h => ({ ...h, content: localizeHistoryImages(String(h.content ?? ''), stickerDir) }));
+    // 2026-12-13 主人要（开新会话别丢短期上下文）：新会话/冷启动时内存缓冲是空的，
+    //   光靠 state.history 会像失忆。这里从台账补最近几条，保证换了会话也接得上上一段话，
+    //   但只补**最近 8 条**（不是把旧对话全搬回来，错误积累还是清的）。
+    if (history.length === 0 && isGroup && peerId) {
+        try {
+            const recent = readMsgHistory(scope, String(peerId), { limit: 8 });
+            const filled = recent
+                .filter((r) => r && r.id && r.id !== msg.messageId && String(r.x ?? '').trim())
+                .reverse() // 台账返回新→旧，历史行要旧→新
+                .map((r) => ({
+                    messageId: String(r.id),
+                    senderId: String(r.s ?? ''),
+                    senderName: String(r.n ?? r.s ?? ''),
+                    content: String(r.x ?? ''),
+                    mentioned: false,
+                }));
+            if (filled.length > 0)
+                history = filled;
+        }
+        catch { /* 台账补不上就不补，不影响主流程 */ }
+    }
     const agentBody = buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch, aggregated, scope);
     return agentBody;
 }
