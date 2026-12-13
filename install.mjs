@@ -183,7 +183,12 @@ function sanitizeConfigs() {
 }
 
 if (!existsSync(join(TARGET, '.qqbot'))) {
-  console.log('提示：' + TARGET + ' 里还没有 .qqbot/，请确认这就是你的 bot 数据根。');
+  if (!FORCE) {
+    console.error('✗ ' + TARGET + ' 里没有 .qqbot/，这不像是 bot 数据根，已停止（什么都没写）。');
+    console.error('  请填 DSH 的 bot 数据根；确实要装到这里就加 --force。');
+    process.exit(1);
+  }
+  console.warn('⚠️ ' + TARGET + ' 里没有 .qqbot/，--force 下继续，但插件大概率挂不上。');
 }
 mkdirSync(join(TARGET, '.qqbot-extensions'), { recursive: true });
 walk(SRC, '');
@@ -236,3 +241,25 @@ console.log('     装完就能看到 memory-config.json / local-llm-config.json 
 console.log('  2) 发 /bot-restart（或重启 DSH 桌面端），然后在群里 @ 它一句');
 console.log('  3) 有回复就算跑通。没反应就看面板的启动日志，缺什么它会直接说');
 console.log('  （可选）ollama pull qwen2.5vl:3b：本地表情打标/识图；不装也有云端兜底');
+
+// ── 自检：一句话说清「现在能不能说话」 ──
+{
+  const checks = [];
+  const nodeVer = process.versions.node;
+  checks.push(['Node', nodeVer, parseFloat(nodeVer) >= 22.5]);
+  let sqliteOk = false;
+  try { await import('node:sqlite'); sqliteOk = true; } catch {}
+  checks.push(['node:sqlite', sqliteOk ? '可用' : '不可用（需要 Node ≥ 22.5）', sqliteOk]);
+  const hasRoot = existsSync(join(TARGET, '.qqbot'));
+  checks.push(['数据根', hasRoot ? '有 .qqbot/' : '缺 .qqbot/', hasRoot]);
+  const cred = Boolean(process.env.QQBOT_APPID || process.env.QQBOT_SECRET);
+  checks.push(['凭据', cred ? '环境变量已给' : '环境变量没给（设置页可填，不阻断安装）', true]);
+  let extCount = 0;
+  try { extCount = readdirSync(join(TARGET, '.qqbot-extensions')).length; } catch {}
+  checks.push(['扩展文件', String(extCount), extCount > 0]);
+  console.log('');
+  console.log('自检：');
+  for (const [name, value, ok] of checks) console.log('  ' + (ok ? '✓' : '✗') + ' ' + name + '：' + value);
+  const bad = checks.filter((c) => !c[2]).map((c) => c[0]);
+  console.log(bad.length ? '结论：还差 ' + bad.join('、') + '，现在还不能说话。' : '结论：基础检查都过了，重启 DSH 后应该能说话。');
+}
