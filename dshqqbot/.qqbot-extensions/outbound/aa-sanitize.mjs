@@ -43,9 +43,41 @@ const PATTERNS = [
   [new RegExp(`\\[(?:${PAIRED.join('|')})\\][\\s\\S]*$`), ''],
 ];
 
+// ── 乱码兜底（2026-12-13 主人报「发送消息有错误乱码」）────────────────────
+// 三个来源：① 流式切分/上游截断把 emoji 的代理对切成半个（lone surrogate）
+//   ② 模型从某些来源抄来的 UTF-8 被按 Latin-1 解过的残串（ä¸­æ–‡ 这种）
+//   ③ 中间环节已经替换成 U+FFFD（�）。
+// 只做**能确定的修**：替换字符删掉；代理对补齐；mojibake 只有在"还原后中文明显变多、
+// 且没引入新的替换字符"时才采用（宁可不修，绝不把正常文本改坏）。
+const MOJIBAKE_HINT = /[ÃÂÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßâ€ä¸æ–é€çšä½ï¿½]/;
+
+export function repairMojibake(s) {
+  let t = String(s == null ? '' : s);
+  // ① 半截代理对：先补成合法串（Node 的 toWellFormed 不可用时手动扫）
+  try {
+    if (typeof t.toWellFormed === 'function') t = t.toWellFormed();
+    else t = t.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g, '');
+  } catch { /* ignore */ }
+  // ② UTF-8 被当 Latin-1 解出来的残串：还原后中文更多才采纳
+  if (MOJIBAKE_HINT.test(t)) {
+    try {
+      const fixed = Buffer.from(t, 'latin1').toString('utf8');
+      const cnBefore = (t.match(/[\u4e00-\u9fa5]/g) || []).length;
+      const cnAfter = (fixed.match(/[\u4e00-\u9fa5]/g) || []).length;
+      const badBefore = (t.match(/\uFFFD/g) || []).length;
+      const badAfter = (fixed.match(/\uFFFD/g) || []).length;
+      if (cnAfter > cnBefore && badAfter <= badBefore) t = fixed;
+    } catch { /* ignore */ }
+  }
+  // ③ 确定修不好的替换字符直接去掉（留着只会让群友看见 �）
+  t = t.replace(/\uFFFD/g, '');
+  return t;
+}
+
 export function sanitize(text) {
   let t = String(text == null ? '' : text);
   for (const [re, to] of PATTERNS) t = t.replace(re, to);
+  t = repairMojibake(t);
   t = t.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   return t;
 }
