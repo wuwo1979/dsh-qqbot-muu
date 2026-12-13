@@ -30,3 +30,7 @@ jobs:
       # 2026-12-13：排队合并 / 入站去重 / 梗信号的纯逻辑自测（不会连 QQ、不碰真实数据根）
       - name: 自测（队列 / 去重 / 梗）
         run: node scripts/selftest-queue-meme.mjs
+
+      # 2026-12-13：伤人话兜底 / 注入块清洗 / 心疼意图（纯逻辑，不连 QQ）
+      - name: 自测（伤人话 / 上下文块）
+        run: node scripts/selftest-safety.mjs

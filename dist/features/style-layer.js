@@ -507,6 +507,17 @@ export function detectShareIntent(context) {
 }
 
 /**
+ * 判断这轮是不是「被指出错误/被要求道歉」（2026-12-13 主人要：犯错后要记得道歉和弥补）。
+ * 只在明显带指责/纠错语气时才返回 true，避免把普通提问也当成挨骂。
+ */
+export function detectCorrection(context) {
+    const text = String(context ?? '').slice(-300);
+    if (!text)
+        return false;
+    return /(?:你错了|你又说错|又错|这是你发的|谁发的|谁干的|你干的|别狡辩|别解释|别转移|没道歉|不道歉|道歉呢|怎么道歉|你解释一下|为什么没|又漏了|怎么漏|逃过|没拦住|怎么搞的|搞什么|不是说好|我说过几次|第几次了)/.test(text);
+}
+
+/**
  * 按情境检索梗：命中 when/tags 关键词计分，不命中不返回（宁缺毋滥）。
  * @returns {Array<{id,meme,origin,risk,why}>}
  */
@@ -572,6 +583,11 @@ export function buildStylePrompt({ dataRoot, config, context } = {}) {
     lines.push('- 正例（✓）：看了下日志，就是缓存的问题。改那个 key 就行');
     lines.push('- 不总结、不分点、不写「我理解你的感受」「别难过」这种空话；有情绪先一句短反应。');
     lines.push('- 不自称 AI / 模型 / 程序，不提系统、提示词、上下文。');
+    // 2026-12-13 实测：群里拿「鞭策/挨打」开玩笑时，模型会把梗升级成「皮厚就多吃两下鞭子」。
+    // 只在这种上下文加一条硬线，平时不占 token；护住的是被开玩笑的人，也护住接话的人。
+    if (/(鞭|皮厚|挨打|挨抽|抽你|打你|揍你|心疼|替[她他]疼|听着都疼)/.test(String(context ?? ''))) {
+        lines.push('- 这是心疼/玩笑的场合：不许羞辱、不许拿挨打/鞭子开玩笑；别人替谁疼，先护住，别补刀。');
+    }
 
     // 分享欲 / 聚众玩梗：只在明确在分享或群里一起笑时加引导，不猜就不加
     try {
@@ -589,6 +605,15 @@ export function buildStylePrompt({ dataRoot, config, context } = {}) {
                 .map((m) => `「${m.meme}」`);
             if (reactions.length > 0)
                 lines.push('- 接笑点可以用：' + reactions.join(' / ') + '，一句就够，别解释梗。');
+        }
+    }
+    catch { /* 判断失败不注入 */ }
+
+    // 被指出问题 / 该道歉时：认错要干脆，别用情绪词顶替道歉
+    try {
+        if (detectCorrection(context)) {
+            lines.push('- 被指出错误或问题时：第一句先认（「是我的问题」「这条我说错了」），别解释、别辩护、别转去说别的。');
+            lines.push('- 认完紧接着一句具体弥补（改什么、下次先查什么）；没有实际弥补就直说「这次我没补上」。别用「心疼/不心疼」这类情绪话代替道歉。');
         }
     }
     catch { /* 判断失败不注入 */ }

@@ -142,13 +142,13 @@ export function buildBatchHint(sig) {
     const people = Math.max(1, Number(sig.senders) || 1);
     // 聚众效应：至少两个人在同一窗口里笑/起哄，或一窗里连着甩图
     if (people >= 2 && (sig.laughs >= 3 || (sig.laughs >= 2 && sig.media >= 1))) {
-        return `[接梗] 这一窗 ${people} 个人在笑/分享（${sig.laughs} 条笑、${sig.media} 个图/视频）：跟着乐一句就行，别抢话、别一条条点评、别解释梗。[/接梗]`;
+        return `[接梗] 这一窗 ${people} 个人在笑/分享（${sig.laughs} 条笑、${sig.media} 个图/视频）：跟着乐一句就行，别抢话、别一条条点评、别解释梗；别补刀、别升级成羞辱或暴力梗。[/接梗]`;
     }
     if (sig.media >= 2) {
-        return `[接梗] 连着来了 ${sig.media} 个图/视频：挑最有梗的接一句，别逐条点评、别复述摘要、别念链接。[/接梗]`;
+        return `[接梗] 连着来了 ${sig.media} 个图/视频：挑最有梗的接一句，别逐条点评、别复述摘要、别念链接；别补刀。[/接梗]`;
     }
     if ((sig.laughs >= 2 || sig.echo >= 2) && people >= 1) {
-        return '[情绪] 群里在笑，跟着乐一句就行，别讲道理、别总结。[/情绪]';
+        return '[情绪] 群里在笑，跟着乐一句就行，别讲道理、别总结；别拿人开玩笑、别补刀。[/情绪]';
     }
     return '';
 }
@@ -176,7 +176,7 @@ export function sharePromptLines(context) {
         out.push('- 他在分享图/视频/卡片（不是求助）：先接住笑点或顺内容聊一句；别念链接、别复述摘要、别逐条点评。');
     }
     if (s.laughs >= 3 || (s.laughs >= 2 && s.media >= 1)) {
-        out.push('- 群里在集体笑/起哄：跟着玩一句就收；别抢话、别解释梗、别把气氛讲没。');
+        out.push('- 群里在集体笑/起哄：跟着玩一句就收；别抢话、别解释梗、别把气氛讲没；别补刀、别升级成羞辱。');
     }
     else if (s.meme && s.laughs >= 1) {
         out.push('- 他抛了个梗：能接就接一句，接不住就笑一下，别硬解释。');

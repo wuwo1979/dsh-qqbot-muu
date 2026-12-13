@@ -187,6 +187,19 @@ export function markSession(scope, peerId) {
 function stripToolMarkup(v) {
     return String(v ?? '').replace(/<\/?[^<>]{0,48}?DSML[^<>]{0,48}?>/gu, ' ');
 }
+// 注入块（[设定]/[信条]/[听懂]/[接梗]…）不许进台账：它们进过一次，下一轮召回就会
+// 被当成“用户说过的话”再喂回模型，越滚越脏（2026-12-13 群里查到的上下文污染）。
+const INJECTED_BLOCKS = ['记忆', '信条', '设定', '印象', '旧识', '性格观察', '成长', '关系', '状态', 'B站', '学', '情绪回响', '约定', '听懂', '接梗', '看见'];
+function stripInjectedBlocks(v) {
+    let t = String(v ?? '');
+    const pair = new RegExp(`\\[(?:${INJECTED_BLOCKS.join('|')})\\][\\s\\S]*?\\[\\/(?:${INJECTED_BLOCKS.join('|')})\\]`, 'gu');
+    t = t.replace(pair, ' ');
+    t = t.replace(/\n?\[(?:别重复|手边)\][^\n]*/gu, ' ');
+    t = t.replace(/\[消息号[^\]]*\]/gu, ' ');
+    // 截断回显：只剩开块没有闭块
+    t = t.replace(new RegExp(`\\[(?:${INJECTED_BLOCKS.join('|')})\\][\\s\\S]*$`, 'gu'), ' ');
+    return t;
+}
 export function appendMsgHistory(scope, peerId, rec) {
     if (!historyRoot || !peerId || !rec?.id)
         return;
@@ -198,7 +211,7 @@ export function appendMsgHistory(scope, peerId, rec) {
         n: String(rec.n ?? ''),
         t: Number(rec.t ?? now),
         k: (rec.k ?? 'text'),
-        x: (function (v) { var t = stripToolMarkup(v); t = t.replace(/\[记忆\][\s\S]*?\[\/记忆\]/gu, ' ').replace(/\[设定\][\s\S]*?\[\/设定\]/gu, ' ').replace(/\[印象\][\s\S]*?\[\/印象\]/gu, ' ').replace(/\[关系\][\s\S]*?\[\/关系\]/gu, ' ').replace(/\[状态\][\s\S]*?\[\/状态\]/gu, ' ').replace(/\[B站\][\s\S]*?\[\/B站\]/gu, ' ').replace(/\n?\[别重复\][^\n]*/gu, ' '); return t.replace(/\s+/gu, ' ').trim().slice(0, TEXT_MAX); })(rec.x), // qqs-clean-injected
+        x: (function (v) { var t = stripInjectedBlocks(stripToolMarkup(v)); return t.replace(/\s+/gu, ' ').trim().slice(0, TEXT_MAX); })(rec.x), // qqs-clean-injected
         ...(rec.me ? { me: true } : {}),
     };
     try {
@@ -270,7 +283,7 @@ export function readMsgHistory(scope, peerId, q = {}) {
             if (kw && !String(r.x ?? '').toLowerCase().includes(kw))
                 continue;
             // 召回前再剥一道：台账里已经存在的脏串（历史遗留）不进上下文
-            const cleanX = stripToolMarkup(r.x).replace(/\s+/gu, ' ').trim();
+            const cleanX = stripInjectedBlocks(stripToolMarkup(r.x)).replace(/\s+/gu, ' ').trim();
             if (!cleanX)
                 continue;
             out.push({ ...r, x: cleanX });

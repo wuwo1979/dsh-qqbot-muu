@@ -18,7 +18,7 @@ export const name = 'sanitize-out';
 // 成对块：与 inbound/aa-memory-recall.mjs stripMemoryBlock 同一清单（两处增删要同步）
 const PAIRED = [
   '记忆', '信条', '设定', '印象', '旧识', '性格观察', '成长',
-  '关系', '状态', 'B站', '学', '情绪回响', '约定', '听懂',
+  '关系', '状态', 'B站', '学', '情绪回响', '约定', '听懂', '接梗', '看见',
 ];
 // 单行块：没有闭标记，一行就是一块
 const LINE_TAGS = ['别重复', '手边'];
@@ -90,6 +90,33 @@ export function sanitize(text) {
   return t;
 }
 
+// ── 伤人话兜底（2026-12-13 实测：模型把「鞭策」玩笑升级成「皮厚就多吃两下鞭子」）──
+// 文明用语（PR #5）只拦脏话；这里补的是**不带脏字、但明确羞辱/贬低/鼓吹疼痛**的话。
+// 只认「指向人的羞辱/暴力/人格贬低」，普通吐槽、玩梗、自嘲不碰；命中就整条换掉，
+// 因为「行，皮厚就多吃两下鞭子。干你的活去吧，别偷懒」这种句子只抹词救不回来。
+const HURTFUL_PATTERNS = [
+  // 拿「皮厚/耐打/挨抽」羞辱，或鼓吹体罚
+  /皮厚[^。！？!?\n]{0,24}(?:鞭子|鞭|抽|打|揍|挨|罚)/,
+  /(?:多|再|该)(?:吃|挨|受)(?:两|几|一)?(?:下|顿)?(?:鞭子|抽|打|揍)/,
+  // 第二人称暴力威胁（「抽你/打你/扇你」）
+  /(?:抽|打|揍|踹|扇|鞭)[你他她](?:两|几|一)?(?:下|顿|巴掌)?(?!电话|手机|微信|招呼|游戏)/,
+  /(?:抽|打|揍|踹|扇|鞭)死你/,
+  // 人格贬低 / 羞辱（不是普通吐槽）
+  /(?:废物(?!利用|回收|分类)|蠢货|窝囊废|没用的东西|烂泥扶不上墙)/,
+  /(?:你|他|她)(?:就是|真是)?(?:活该|欠揍|欠抽|欠收拾|自找的)/,
+  /(?:去死|滚蛋|滚开)/,
+];
+
+/** 是不是明确会伤人的话（纯函数，便于自测） */
+export function isHurtful(text) {
+  const s = String(text == null ? '' : text);
+  if (!s.trim()) return false;
+  return HURTFUL_PATTERNS.some((re) => re.test(s));
+}
+
+/** 命中伤人话时整条替换成的安全句（不解释、不狡辩，像自己发现说重了） */
+export const SAFE_HURTFUL_REPLY = '…刚才那句说重了，收回来。';
+
 // ── 同文重复发送拦截（2026-10-31 主人反馈「容易把同一消息反复发送」）──
 // 短窗口内（120s）与刚发出去的正文完全相同（去标点/空白归一后）→ 消灭这条，不再出站。
 // 只拦整句重复： Length≥8 才算（「嗯」「6」这种短句自然重复不拦）；主人让她「再说一遍」
@@ -139,6 +166,13 @@ export async function onOutbound(ctx, next) {
   const before = String(ctx.text || '');
   if (!before) return next();
   let after = sanitize(before);
+  if (after && isHurtful(after)) {
+    try {
+      ctx.note && ctx.note('sanitize: 拦住伤人的话');
+      ctx.logger?.warn?.('[sanitize] 拦下伤人话，已换成安全回复');
+    } catch { /* 记日志失败不影响发送 */ }
+    after = SAFE_HURTFUL_REPLY;
+  }
   if (!after) after = '……';
 
   const key = dupKeyOf(ctx);

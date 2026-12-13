@@ -77,6 +77,9 @@ const checks = [
   ['语法 install.mjs', () => run(process.execPath, ['--check', 'install.mjs'])],
   ['市场条目预检', () => run(process.execPath, ['scripts/check-submission.mjs'])],
   ['npm 包隐私自检', () => run(process.execPath, ['scripts/check-pack-privacy.mjs'])],
+  // 2026-12-13：纯逻辑自测（排队合并 / 去重 / 梗信号 / 伤人话兜底），不连 QQ、不碰数据根
+  ['自测（队列 / 去重 / 梗）', () => run(process.execPath, ['scripts/selftest-queue-meme.mjs'])],
+  ['自测（伤人话 / 上下文块）', () => run(process.execPath, ['scripts/selftest-safety.mjs'])],
   // 2026-11-30 规范化：仓库级安全/隐私审计（凭证扫描 / 跟踪文件 / 忽略项 / shell 注入 / 同源闸门 / 临时目录登记）
   ['安全与隐私审计', () => run(process.execPath, ['scripts/security-check.mjs'])],
   ['发版闸门（strict）', () => run(process.execPath, ['scripts/release-check.mjs', '--strict'])]

@@ -116,6 +116,6 @@
     "storage": "node scripts/storage.mjs stats",
     "clean": "node scripts/storage.mjs clean",
     "sync": "node scripts/flows.mjs sync",
-    "selftest": "node scripts/selftest-queue-meme.mjs"
+    "selftest": "node scripts/selftest-queue-meme.mjs && node scripts/selftest-safety.mjs"
   }
 }
