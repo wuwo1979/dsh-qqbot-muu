@@ -63,5 +63,6 @@
     "enabled": false,
     "endpoint": "http://127.0.0.1:9891",
     "refAudio": "/mnt/f/qqbot/.models/tts-ref/ref_zh.wav"
-  }
+  },
+  "warm": true
 }

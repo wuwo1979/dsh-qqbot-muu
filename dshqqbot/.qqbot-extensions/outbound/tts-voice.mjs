@@ -25,6 +25,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { synthesize } from '../lib/tts-core.mjs';
+import { synthesizeWarm } from '../lib/tts-polish.mjs';
 
 export const name = 'tts-voice';
 
@@ -206,11 +207,13 @@ export async function onOutbound(ctx, next) {
   _lastAt.set(scopeKey, Date.now());
   const opts = ttsOpts(cfg, dataRoot);
   const sayText = verdict.text;
+  // 聊天语音也走「分段 + 句间呼吸 + 响度后处理」；cfg.warm=false 可退回单次合成。
+  const synth = cfg.warm === false ? synthesize : synthesizeWarm;
 
   const synthAndSend = async () => {
     let r;
     try {
-      r = await synthesize(sayText, opts);
+      r = await synth(sayText, opts);
     } catch (e) {
       ctx?.logger?.warn?.(`[tts] 合成异常(已忽略): ${e instanceof Error ? e.message : String(e)}`);
       return false;
@@ -244,7 +247,7 @@ export async function onOutbound(ctx, next) {
   // ── 只发语音：必须先合成成功才能摘文字（否则语音失败=消息全丢）──
   let r;
   try {
-    r = await synthesize(sayText, opts);
+      r = await synth(sayText, opts);
   } catch (e) {
     ctx?.logger?.warn?.(`[tts] 合成异常(已忽略): ${e instanceof Error ? e.message : String(e)}`);
     return next();

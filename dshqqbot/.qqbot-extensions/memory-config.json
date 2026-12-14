@@ -116,7 +116,7 @@
     "writeProfile": true,
     "mood": true,
     "relation": true,
-    "maxTokens": 280,
+    "maxTokens": 600,
     "temperature": 0.4,
     "ingest": true,
     "log": true,

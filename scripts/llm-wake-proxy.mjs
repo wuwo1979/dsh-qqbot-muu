@@ -192,6 +192,25 @@ function wake(entry) {
   bootInfo.set(entry.id, { startedAt: Date.now(), lastMs: bootInfo.get(entry.id)?.lastMs || 0, ok: null });
   const p = (async () => {
     const t0 = Date.now();
+    // 2026-12-14：35B 需要约 19GB 主机内存存 experts；本地 TTS 的 GSV/Index 后端
+    // 常驻时会把主机内存吃满，引擎报 "no host memory for the experts"。
+    // 拉大模型前先让空闲的 TTS 后端退场；正在合成（inflight>0）就不打扰。
+    if (/qwen4|qwen3\.6|qwen3\.8/i.test(entry.id)) {
+      try {
+        const base = 'http://127.0.0.1:9881';
+        const h = await (await fetch(base + '/health', { signal: AbortSignal.timeout(1500) })).json();
+        const busy = Object.values(h?.supervisor || {}).some((x) => x && Number(x.inflight) > 0);
+        if (!busy) {
+          for (const name of ['gsv', 'breeze', 'index']) {
+            await fetch(base + '/admin/stop-backend', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ name }), signal: AbortSignal.timeout(2000),
+            }).catch(() => {});
+          }
+          log(`[${entry.id}] 已让空闲 TTS 后端退场，释放主机内存`);
+        }
+      } catch { /* TTS 没起就不管 */ }
+    }
     const cmd = entry.start.replace(/\{context\}/g, entry.context);
     log(`[${entry.id}] ${entry.port} 不在，拉起：${cmd}`);
     if (!run(cmd)) return false;
