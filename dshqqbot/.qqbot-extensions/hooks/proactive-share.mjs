@@ -164,6 +164,39 @@ export function inQuietHours(now, q) {
   return s <= e ? (h >= s && h < e) : (h >= s || h < e);
 }
 
+const DEFAULT_VALLEY = [
+  { start: 0, end: 8 },
+  { start: 12, end: 14 },
+  { start: 22, end: 24 },
+];
+const DEFAULT_WEEKDAY_AVOID = [
+  { start: 9, end: 12 },
+  { start: 14, end: 18 },
+];
+
+/**
+ * 自动分享/闲时思考的时间闸：只在电价谷段，且工作日避开 9-12、14-18。
+ * 没有 timePolicy 配置时沿用旧的 quietHours 行为，不破坏老配置。
+ */
+export function allowedByTimePolicy(now, cfg = {}) {
+  const tp = cfg && cfg.timePolicy;
+  if (!tp || tp.enabled === false) return true;
+  const d = new Date(now);
+  const h = d.getHours() + d.getMinutes() / 60;
+  const weekday = d.getDay() >= 1 && d.getDay() <= 5;
+  const inWindow = (w) => {
+    const s = Number(w?.start), e = Number(w?.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;
+    return s < e ? (h >= s && h < e) : (h >= s || h < e);
+  };
+  if (weekday && (Array.isArray(tp.avoidWeekday) ? tp.avoidWeekday : DEFAULT_WEEKDAY_AVOID).some(inWindow)) return false;
+  if (tp.onlyValley !== false) {
+    const wins = Array.isArray(tp.valley) && tp.valley.length ? tp.valley : DEFAULT_VALLEY;
+    if (!wins.some(inWindow)) return false;
+  }
+  return true;
+}
+
 /** 挑一个“今天被分享得最少”的人（手动请求没指定对象时用） */
 function leastRecentTarget(targets, st, day) {
   let best = targets[0];
@@ -300,7 +333,11 @@ export async function run(env = {}) {
         logger?.warn?.('[proactive-share] intervalMinutes 无效，自动分享已暂停（手动不受影响）');
         return;
       }
-      if (inQuietHours(now, cfg.quietHours)) return;
+      if (cfg?.timePolicy?.enabled === false) {
+        if (inQuietHours(now, cfg.quietHours)) return;
+      } else if (cfg?.timePolicy) {
+        if (!allowedByTimePolicy(now, cfg)) return;
+      } else if (inQuietHours(now, cfg.quietHours)) return;
 
       const lastAt = Number(st.lastAt) || 0;
       if (lastAt && now - lastAt < intervalMinutes * 60_000) return;

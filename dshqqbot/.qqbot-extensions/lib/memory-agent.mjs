@@ -357,7 +357,9 @@ const CARD_ALIAS = new Map([
   ['card:MuUAstra', 'card:小蓝'],
   ['card:stelle', 'card:' + STELLE_SID],
   ['card:Stelle', 'card:' + STELLE_SID],
+  ['card:星星', 'card:' + STELLE_SID],
   ['fam:Stelle', 'fam:' + STELLE_SID],
+  ['fam:星星', 'fam:' + STELLE_SID],
 ].filter(([k, v]) => hasId(k) && hasId(v)));
 
 /** 卡里绝不能丢的关系句：模型重写卡时若没写称呼，这里补回去（2026-11-10 主人：关系不能被覆盖掉） */
@@ -395,9 +397,17 @@ function seedFamilyCards(root) {
     }
     const fresh = getPersona(root, GLOBAL_SCOPE) || [];
     // ② 家庭卡：缺称呼就（重新）写；妈妈的权重 4，比爸爸的 3 高一位
+    const nameByKey = {
+      ['card:' + DAD_SID]: FAM.dad,
+      ['card:' + MOM_SID]: FAM.mom,
+      ['card:' + STELLE_SID]: FAM.stelle,
+      'card:小蓝': '小蓝',
+    };
     for (const [ckey, cvalue, mark, weight] of FAMILY_SEED) {
       const cur = fresh.find((p) => String(p.ckey || '') === ckey);
-      if (cur && String(cur.cvalue || '').includes(mark) && Number(cur.weight) >= weight) continue;
+      const wantName = nameByKey[ckey] || '';
+      const nameOk = !wantName || String(cur?.cvalue || '').includes(wantName);
+      if (cur && nameOk && String(cur.cvalue || '').includes(mark) && Number(cur.weight) >= weight) continue;
       setPersona(root, GLOBAL_SCOPE, { ckey, cvalue, weight });
     }
     // ③ 熟识度（fam:）：补称呼 + 给妈妈设下限（a≥46 / t≥48，比爸爸的 45/46 略高）

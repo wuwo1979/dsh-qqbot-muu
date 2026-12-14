@@ -3,8 +3,39 @@
   "enabled": true,
   "mode": "interval",
   "intervalMinutes": 240,
-  "quietHours": { "start": 23, "end": 8 },
+  "quietHours": {
+    "start": 23,
+    "end": 8
+  },
   "dailyMax": 2,
   "perTargetMax": 1,
-  "targets": []
+  "targets": [],
+  "timePolicy": {
+    "enabled": true,
+    "onlyValley": true,
+    "valley": [
+      {
+        "start": 0,
+        "end": 8
+      },
+      {
+        "start": 12,
+        "end": 14
+      },
+      {
+        "start": 22,
+        "end": 24
+      }
+    ],
+    "avoidWeekday": [
+      {
+        "start": 9,
+        "end": 12
+      },
+      {
+        "start": 14,
+        "end": 18
+      }
+    ]
+  }
 }

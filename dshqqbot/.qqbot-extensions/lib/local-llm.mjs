@@ -429,11 +429,26 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
             repeat_penalty: 1.0,
           },
         };
-    const res = await timedFetch(urlOf(c, oa ? '/chat/completions' : '/api/chat'), {
+    const wakeHeaders = localEndpoint ? { 'x-wake-allow': '1' } : {};
+    let res = await timedFetch(urlOf(c, oa ? '/chat/completions' : '/api/chat'), {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...authHeaders(c) },
+      headers: { 'content-type': 'application/json', ...authHeaders(c), ...wakeHeaders },
       body: JSON.stringify(body),
     }, typeof timeoutMs === 'number' ? timeoutMs : c.timeoutMs);
+    // 本地代理的冷启约定——带 x-wake-allow 时，代理会先回 503（已在后台加载），
+    // 等 retry-after 再重试一次就能接上。没有这个重试，第一条简单消息永远回落云端，
+    // 用户看到的就是「本地算力没在工作」。
+    if (!res.ok && localEndpoint && res.status === 503) {
+      const retryAfter = Number(res.headers.get('retry-after') || 0);
+      if (retryAfter > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(Math.max(retryAfter * 1000, 1000), 60000)));
+        res = await timedFetch(urlOf(c, oa ? '/chat/completions' : '/api/chat'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...authHeaders(c), ...wakeHeaders },
+          body: JSON.stringify(body),
+        }, typeof timeoutMs === 'number' ? timeoutMs : c.timeoutMs);
+      }
+    }
     if (!res.ok) {
       const hint = res.status === 404
         ? (oa ? '模型不存在(端点没这个模型: ' + wantModel + ')' : '模型不存在(需要 ollama pull ' + wantModel + ')')

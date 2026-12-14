@@ -418,6 +418,12 @@ export async function run(env = {}) {
         appendFileSync(join(String(dataRoot), '.qqbot', 'digest-log.jsonl'), JSON.stringify({ ts: Date.now(), kind: 'auto', owner, ...r }) + '\n', 'utf8');
       } catch { /* 日志失败不影响主流程 */ }
       if (r && r.ok) logger?.info?.(`[memory-panel] 主人印象卡已更新：${String(r.card || '').slice(0, 60)}`);
+      // 主人卡更新后顺带刷新别的过期卡（最多 2 人，本地模型，失败不影响主人卡）。
+      try {
+        const fr = await refreshPersona(dataRoot, { mode: 'stale', budget: 2, cfg });
+        if (fr?.did?.length) logger?.info?.(`[memory-panel] 印象保鲜：刷新 ${fr.did.length} 人（剩余 ${fr.remaining || 0}）`);
+        if (fr?.did?.some((x) => !x.ok)) logger?.warn?.(`[memory-panel] 部分印象卡刷新失败：${fr.did.filter((x) => !x.ok).map((x) => x.reason || '?').join(', ')}`);
+      } catch (e) { logger?.warn?.(`[memory-panel] 印象保鲜失败（忽略）：${e instanceof Error ? e.message : String(e)}`); }
     } catch (e) {
       if (jobs.digest) { jobs.digest.last = { ok: false, reason: e instanceof Error ? e.message : String(e) }; jobs.digest.running = false; }
       try {

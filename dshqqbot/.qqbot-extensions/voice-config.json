@@ -55,7 +55,7 @@
   "cooldownMs": 45000,
   "keepText": true,
   "timeoutMs": 300000,
-  "model": "index",
+  "model": "",
   "vramSoft": true,
   "_vramSoft说明": "显存不够也强启本地引擎（适配层 --vram-policy soft）：超出显存的部分走 Windows 共享显存（CUDA Sysmem Fallback），慢但能出声。6GB 卡上 IndexTTS-2.5 的 5300MB 预检门槛物理上达不到（桌面合成器自己吃 ~1GB），不开这个 IndexTTS 永远滑档。2026-10-28。",
   "wslIndex": {

@@ -255,7 +255,10 @@ function buildFinalPrompt(person, slices, oldCard) {
 }
 
 function llmRun(llmCfg, agentCfg, messages, { maxTokens, timeoutMs } = {}) {
-  const model = String(agentCfg.model || '').trim() || undefined;
+  let model = String(agentCfg.model || '').trim() || undefined;
+  // ollama:xxx 是 Ollama 专用前缀；本地配置已切到 OpenAI 兼容端点（Strata）时
+  // 继续传这个名字会打到不存在的模型（实测 HTTP 503/404，印象卡永远不更新）。
+  if (model && /^ollama:/i.test(model) && String(llmCfg?.provider || '').toLowerCase() === 'openai') model = undefined;
   return llmChat({
     messages,
     cfg: llmCfg,
