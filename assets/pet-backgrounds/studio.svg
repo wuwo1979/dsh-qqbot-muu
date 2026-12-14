@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f7fbff"/>
+      <stop offset="0.5" stop-color="#e6f1ff"/>
+      <stop offset="1" stop-color="#cddff2"/>
+    </linearGradient>
+    <linearGradient id="glare" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#g)"/>
+  <g opacity="0.55">
+    <rect x="0" y="0" width="160" height="512" fill="url(#glare)"/>
+    <rect x="72" y="0" width="10" height="512" fill="#b6cbe2" opacity="0.45"/>
+    <rect x="0" y="180" width="512" height="8" fill="#ffffff" opacity="0.65"/>
+  </g>
+  <g fill="#ffffff" opacity="0.6">
+    <circle cx="420" cy="92" r="54"/>
+    <circle cx="446" cy="146" r="24"/>
+    <circle cx="86" cy="404" r="46"/>
+  </g>
+  <g fill="#8fb8dd" opacity="0.28">
+    <circle cx="150" cy="110" r="14"/>
+    <circle cx="360" cy="380" r="18"/>
+    <circle cx="470" cy="300" r="9"/>
+    <circle cx="40" cy="260" r="10"/>
+  </g>
+</svg>

@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-11-08T00:03:34",
-  "built": 52,
-  "skipped": 0,
+  "generatedAt": "2026-12-14T22:46:43",
+  "built": 26,
+  "skipped": 44,
   "outfits": [
     {
       "form": "xiaolan",
@@ -58,6 +58,34 @@
         "point"
       ],
       "preview": "assets/pet-outfits/xiaolan/moon/preview.png"
+    },
+    {
+      "form": "xiaolan",
+      "formName": "小蓝",
+      "outfit": "white-suit",
+      "name": "白西装",
+      "poses": [
+        "idle",
+        "talk",
+        "wave",
+        "happy",
+        "point"
+      ],
+      "preview": "assets/pet-outfits/xiaolan/white-suit/preview.png"
+    },
+    {
+      "form": "xiaolan",
+      "formName": "小蓝",
+      "outfit": "aurora",
+      "name": "极光蓝紫",
+      "poses": [
+        "idle",
+        "talk",
+        "wave",
+        "happy",
+        "point"
+      ],
+      "preview": "assets/pet-outfits/xiaolan/aurora/preview.png"
     },
     {
       "form": "muu",
@@ -118,6 +146,36 @@
         "point"
       ],
       "preview": "assets/pet-outfits/muu/mint/preview.png"
+    },
+    {
+      "form": "muu",
+      "formName": "大肥鱼",
+      "outfit": "royal",
+      "name": "皇家蓝",
+      "poses": [
+        "stand",
+        "talk",
+        "wave",
+        "cheer",
+        "lift",
+        "point"
+      ],
+      "preview": "assets/pet-outfits/muu/royal/preview.png"
+    },
+    {
+      "form": "muu",
+      "formName": "大肥鱼",
+      "outfit": "peach",
+      "name": "蜜桃",
+      "poses": [
+        "stand",
+        "talk",
+        "wave",
+        "cheer",
+        "lift",
+        "point"
+      ],
+      "preview": "assets/pet-outfits/muu/peach/preview.png"
     }
   ],
   "contactSheet": "assets/pet-outfits/contact-sheet.png"
