@@ -44,3 +44,6 @@ jobs:
 
       - name: 自测（浮窗版本 / 硬件状态契约）
         run: node scripts/selftest-ui-contract.mjs
+
+      - name: 自测（本地代答 / 识图 / 表情打标链路）
+        run: node scripts/selftest-local-pipeline.mjs

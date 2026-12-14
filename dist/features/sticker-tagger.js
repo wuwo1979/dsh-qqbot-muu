@@ -9,11 +9,12 @@
  * ⚠️ 本地手改功能(fork 新增)。
  */
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 const MODLENS_CANDIDATES = [
 // 公开版不内置任何机器绝对路径。用法: 配置 sticker.visionCli 命令模板(含 {img}), 或把本机视觉 CLI 路径加进候选数组。
 ];
 const PROMPT = '请用简体中文回答，只输出两行，不要输出其他内容：第一行以【标签】开头，给出 3-6 个逗号分隔的中文短标签（从内容/情绪/用途三个维度）；第二行以【描述】开头，给一句中文详细描述（画面内容+情绪+适合在什么群聊场合用这张图）。';
+const LOCAL_PROMPT = '用中文看这张表情包，只输出一个 JSON，不要解释、不要 markdown：{"tags":["3-6个短标签"],"desc":"一句画面描述"}';
 const GENERIC = new Set(['人物', '物品', '画面', '图片', '图像', '场景', '内容', '插画', '动漫', '二次元', '背景', '角色', '风格']);
 /** 找可用的 modlens CLI 路径(缓存) */
 let cliPath;
@@ -52,6 +53,10 @@ export async function autoTagImage(localPath, visionCli, logger) {
         argv = splitArgs(templ.replaceAll('{img}', localPath));
     }
     else {
+        // 2026-12-14：没有外部视觉 CLI 时，优先用本机 Ollama 视觉模型（零云 token）。
+        const local = await localVisionTag(localPath, logger);
+        if (local)
+            return local;
         const cli = resolveCli();
         if (!cli) {
             logger?.debug?.('[sticker-tagger] 无可用视觉CLI(config.visionCli 为空且未探测到), 跳过自动打标');
@@ -87,6 +92,68 @@ export async function autoTagImage(localPath, visionCli, logger) {
     }
     catch (err) {
         logger?.debug?.(`[sticker-tagger] 自动打标失败: ${err instanceof Error ? err.message : String(err)}`);
+        // 外部 CLI 没装/模型没 pull 时，回落到本机 Ollama 视觉模型，别再摆烂
+        if (templ) {
+            const local = await localVisionTag(localPath, logger);
+            if (local)
+                return local;
+        }
+        return null;
+    }
+}
+/**
+ * 本机 Ollama 视觉打标：不花云 token，失败返回 null 让调用方保持 needsDescribe。
+ * 走 /api/chat（qwen3-vl 等）；只有本地，不下载外部 URL。
+ */
+async function localVisionTag(localPath, logger) {
+    try {
+        const model = String(process.env.QQBOT_VISION_MODEL || 'qwen3-vl:8b');
+        const base = String(process.env.QQBOT_VISION_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+        const b64 = readFileSync(localPath).toString('base64');
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 90000);
+        try {
+            const res = await fetch(base + '/api/chat', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                signal: ac.signal,
+                body: JSON.stringify({
+                    model,
+                    stream: false,
+                    think: false,
+                    messages: [{ role: 'user', content: LOCAL_PROMPT, images: [b64] }],
+                    format: 'json',
+                    options: { temperature: 0.2, num_predict: 600 },
+                }),
+            });
+            if (!res.ok)
+                return null;
+            const j = await res.json();
+            const text = String(j?.message?.content || j?.message?.thinking || '')
+                .replace(/<think>[\s\S]*?<\/think>/gi, '')
+                .replace(/<\/?think>/gi, '')
+                .trim();
+            if (!text)
+                return null;
+            try {
+                const obj = JSON.parse(text);
+                const tags = Array.isArray(obj?.tags) ? obj.tags.map((x) => String(x).trim().slice(0, 12)).filter(Boolean).slice(0, 8) : [];
+                const desc = String(obj?.desc || '').trim().slice(0, 300);
+                if (tags.length || desc)
+                    return { tags, desc };
+            }
+            catch { /* 模型偶尔不按 JSON 输出，退回两行解析 */ }
+            const { tags, desc } = parseSummary(text, {});
+            if (!desc && tags.length === 0)
+                return null;
+            return { tags, desc };
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    }
+    catch (e) {
+        logger?.debug?.(`[sticker-tagger] 本地视觉不可用: ${e instanceof Error ? e.message : String(e)}`);
         return null;
     }
 }

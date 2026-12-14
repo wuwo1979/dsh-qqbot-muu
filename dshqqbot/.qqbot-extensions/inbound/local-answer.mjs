@@ -295,7 +295,7 @@ function shouldTake(ctx, text, cfg) {
   // 有 B 站待汇报（登录失效/定时浏览结果）时交给云端：本地小模型不会主动转述汇报
   if (/\[B站\]/.test(text)) return { take: false, why: 'bili-report' };
   // 太长的一律不接（本地小模型长文会胡说）
-  const maxLen = num(cfg.maxInputChars, 24);
+  const maxLen = num(cfg.maxInputChars, 24) + (ctx?.state?.visionText ? 160 : 0);
   if (text.length > maxLen) return { take: false, why: 'too-long' };
 
   const mentioned = ctx?.platform?.mentioned === true;
@@ -315,6 +315,7 @@ function shouldTake(ctx, text, cfg) {
 
   // 简单话（trivial / 短句 / 非任务）本地先接；复杂话仍按下面的规矩让给云端。
   const simple = worthLocal(text, cfg);
+  const visionTake = !!ctx?.state?.visionText && !isTask(text) && !needsTools(text) && text.length <= maxLen;
 
   const allowUnmentioned = cfg.allowUnmentioned === true;
   if (!mentioned && !isC2C) {
@@ -327,7 +328,8 @@ function shouldTake(ctx, text, cfg) {
   if (ctx?.isOwner === true && cfg.ownerToo === false) return { take: false, why: 'owner' };
 
   if (rateLimited(cfg)) return { take: false, why: 'rate-limited' };
-  return { take: true, why: 'gate-ok' };
+  if (!simple.take && !visionTake) return { take: false, why: simple.why };
+  return { take: true, why: simple.take ? 'gate-ok' : 'vision' };
 }
 
 /**
@@ -549,7 +551,10 @@ export async function onInbound(ctx, next) {
   const scope = scopeOf(ctx);
   // 图片消息：00-vision.mjs 已把图描述写进 state.visionText，正文为空时用它当"人话"
   const visionText = String(ctx?.state?.visionText || '');
-  const raw = plainText(ctx?.text) || visionText;
+  const textOnly = plainText(ctx?.text) || '';
+  const raw = textOnly && visionText
+    ? `${textOnly}\n[看见]${visionText}[/看见]`
+    : (textOnly || visionText);
   // 判定日志：每条消息留一行"谁答的/为什么没本地答"，面板直接读它
   const cloud = (why) => {
     try { appendLog(root, { by: 'cloud', why, scope, text: raw || emptyLabel(ctx) }); } catch { /* 日志失败不影响链路 */ }
@@ -649,7 +654,9 @@ export async function onInbound(ctx, next) {
 
   // 值不值得交给本地（trivial / 短闲聊 / who=chat|all 时的闲聊）
   const worth = worthLocal(raw, cfg);
-  if (!worth.take) return cloud(worth.why);
+  const visionTake = !!ctx?.state?.visionText && !isTask(raw) && !needsTools(raw)
+    && raw.length <= num(cfg.maxInputChars, 80) + 160;
+  if (!worth.take && !visionTake) return cloud(worth.why);
 
   // 服务/模型可用性（有 5 秒缓存，不会每条都探测）
   let h;
@@ -657,6 +664,13 @@ export async function onInbound(ctx, next) {
     h = await health(cfg);
   } catch {
     h = { ok: false };
+  }
+  // 本地端点没起时，只有已经判定「这条值得本地接」才允许拉起（普通探测仍然无副作用）；
+  // 否则 Ollama 一停就永远走云端，本地算力等于白装。
+  if (!h.ok && cfg.autoStart !== false) {
+    try {
+      h = await health(cfg, true, { allowStart: true });
+    } catch { h = { ok: false }; }
   }
   if (!h.ok && h.started) {
     // 刚把 Ollama 拉起来：它要 5~7 秒才发现 GPU、开端口（实测 1.8s 不够），最多等约 8 秒
@@ -712,12 +726,12 @@ export async function onInbound(ctx, next) {
   }
 
   if (await deliver(ctx, reply, `local ${answer.ms}ms`, {
-    root, scope, cfg, why: worth.why, model: String(cfg.model || ''), ms: answer.ms, text: raw,
+    root, scope, cfg, why: worth.take ? worth.why : 'vision', model: String(cfg.model || ''), ms: answer.ms, text: raw,
   })) {
     try {
-      appendLog(root, { by: 'local', why: worth.why, model: String(cfg.model || ''), ms: answer.ms, scope, text: raw, reply });
+      appendLog(root, { by: 'local', why: worth.take ? worth.why : 'vision', model: String(cfg.model || ''), ms: answer.ms, scope, text: raw, reply });
     } catch { /* ignore */ }
-    try { lockMark(root, scope, 'local', { why: worth.why }); } catch { /* ignore */ }
+    try { lockMark(root, scope, 'local', { why: worth.take ? worth.why : 'vision' }); } catch { /* ignore */ }
     // 她这轮"承诺了自己会出声" ⇒ 让出站那跳必须真发一条语音（否则自相矛盾）
     if (wantsVoice(raw, reply)) {
       const p = writeForceVoice(root, scope);

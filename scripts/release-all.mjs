@@ -84,6 +84,7 @@ const checks = [
   ['自测（新会话连续性 / peerId 回归）', () => run(process.execPath, ['scripts/selftest-session-continuity.mjs'])],
   ['自测（网关生命周期 / timer 泄漏）', () => run(process.execPath, ['scripts/selftest-lifecycle.mjs'])],
   ['自测（浮窗版本 / 硬件状态契约）', () => run(process.execPath, ['scripts/selftest-ui-contract.mjs'])],
+  ['自测（本地代答 / 识图 / 表情打标链路）', () => run(process.execPath, ['scripts/selftest-local-pipeline.mjs'])],
   // 2026-11-30 规范化：仓库级安全/隐私审计（凭证扫描 / 跟踪文件 / 忽略项 / shell 注入 / 同源闸门 / 临时目录登记）
   ['安全与隐私审计', () => run(process.execPath, ['scripts/security-check.mjs'])],
   ['发版闸门（strict）', () => run(process.execPath, ['scripts/release-check.mjs', '--strict'])]

@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.1.30 — 2026-12-14
+
+### 云 / 本地算力链路
+- **本地代答其实被配置关死了**：`local-llm-config.json` 的 `whoAnswers: "off"` 让所有消息直接走云端（本地判定日志里全是 `who:off`）。已改回推荐档 `simple`（简单话/短聊本地答，任务型仍交云端）；本地答了会 annihilate 摘掉云端回合，摘不掉才回落云端。
+- **本地端点冷启动**：只有在消息已经判定「值得本地接」后，才允许 `health(..., {allowStart:true})` 拉起本地端点，避免普通探测把 20G 模型点着；同时让本地代答在端点重启后能真正恢复。
+- **图片识别统一成一条链路**：`00-vision` 不再自己拼 Ollama 请求，统一用 `lib/vision.mjs`（缓存、引用图/表情包、上下文重试、`ctx.rewrite` 写回）；`ac-image-see` 看到 `visionSeen` 后跳过，不再对同一张图跑两次本地视觉。
+- **qwen3-vl 输出兼容**：视觉请求改走 `/api/chat` 并兼容 `message.content` / `thinking`，修掉之前「模型没说话」和把思考过程当图片描述的问题；本地代答现在会把图片描述拼进本地输入，视觉消息也能走本地（不花云 token）。
+
+### 表情包
+- **自动打标回落到本机视觉模型**：外部 `visionCli` 没装/模型没 pull/超时后，`sticker-tagger` 会改用本机 Ollama `qwen3-vl:8b`，不再静默留 `needsDescribe`；本机 CLI 默认模型也从不在本机的 `qwen2.5vl:3b` 改为 `qwen3-vl:8b`，并使用 JSON 输出避免思考链吃光 token。
+- **自动打标默认开启**（`sticker.autoTagEnabled` 默认 true，可在设置里关）；本地视觉打标零云 token。打标结果会写回 tags/desc，`sticker_send` 的标签/语义检索随之可用。
+- `local-models` 自测更新到 186 项全过（默认开关、LLM 优先本地 ollama、工具数 8）；新增本地链路契约测试 6 项。
+
 ## 0.1.29 — 2026-12-14
 
 ### 修了什么（浮窗版本 / 本地模型硬件状态）

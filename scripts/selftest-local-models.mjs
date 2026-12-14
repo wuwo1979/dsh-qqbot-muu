@@ -165,9 +165,10 @@ const { writeFileSync } = await import('node:fs');
 writeFileSync(fakeAudio, Buffer.alloc(100));
 
 // ══════════════════════════════════════════════════════════════════
-console.log('\n[1] 默认值：全关');
-eq('DEFAULT_CONFIG.enabled', DEFAULT_CONFIG.enabled, false);
-for (const cap of ['asr', 'ocr', 'tts', 'llm', 'image']) eq(`DEFAULT_CONFIG.${cap}`, DEFAULT_CONFIG[cap], false);
+console.log('\n[1] 默认值：总开关/LLM 开，重型能力关');
+eq('DEFAULT_CONFIG.enabled', DEFAULT_CONFIG.enabled, true);
+for (const [cap, want] of [['asr', false], ['ocr', false], ['tts', false], ['llm', true], ['image', false]])
+    eq(`DEFAULT_CONFIG.${cap}`, DEFAULT_CONFIG[cap], want);
 
 // ══════════════════════════════════════════════════════════════════
 console.log('\n[2] 总开关关着 → disabled（且不连后端）');
@@ -309,7 +310,7 @@ configureLocalModels({
     eq('全链失败 code', r.code, 'all_backends_failed');
     ok('attempts 是数组且 4 条', Array.isArray(r.attempts) && r.attempts.length === 4, JSON.stringify(r.attempts));
     ok('attempts 顺序 localai/strata/gateway/ollama',
-        (r.attempts || []).map((a) => a.backend).join(',') === 'localai,strata,gateway,ollama',
+        (r.attempts || []).map((a) => a.backend).join(',') === 'ollama,localai,strata,gateway',
         JSON.stringify((r.attempts || []).map((a) => a.backend)));
     ok('每条都有 code', (r.attempts || []).every((a) => typeof a.code === 'string'));
     ok('all_backends_failed 里带 lastCode', typeof r.lastCode === 'string', String(r.lastCode));
@@ -317,7 +318,7 @@ configureLocalModels({
 
 // ══════════════════════════════════════════════════════════════════
 console.log('\n[10] LLM 成功（假 localai /llm）');
-configureLocalModels({ enabled: true, llm: true, localaiUrl: BASE, llmBackend: 'auto', timeoutMs: 3000 });
+configureLocalModels({ enabled: true, llm: true, localaiUrl: BASE, ollamaUrl: 'http://127.0.0.1:9', llmBackend: 'auto', timeoutMs: 3000 });
 {
     const r = await localLlm('说一句');
     ok('LLM ok', r.ok === true, JSON.stringify(r));
@@ -365,8 +366,8 @@ console.log('\n[13] 工具装配（用假 defineTool，不需要宿主包）');
         return def;
     };
     const tools = buildLocalModelTools(fakeDefine);
-    eq('工具数 7', tools.length, 7);
-    eq('工具名', seen.join(','), 'local_asr,local_ocr,local_tts,local_llm,local_image,local_status,local_models');
+    eq('工具数 8', tools.length, 8);
+    eq('工具名', seen.join(','), 'local_asr,local_ocr,local_tts,local_llm,local_image,local_enhance,local_status,local_models');
     // 关掉总开关，跑一次 execute，确认回 {ok:false} 且文本带 disabled
     configureLocalModels({ enabled: false });
     const asr = tools.find((t) => t.tool.name === 'local_asr').tool;

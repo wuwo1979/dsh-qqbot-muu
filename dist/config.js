@@ -401,7 +401,7 @@ export const EditableConfigSchema = Schema.object({
     groupAdmin: groupAdminSchema,
     sticker: Schema.object({
         gates: stickerGatesSchema,
-        autoTagEnabled: Schema.boolean().default(false).description('新图后台自动识图打标(耗视觉额度,默认关)'),
+        autoTagEnabled: Schema.boolean().default(true).description('新图后台自动识图打标(优先本地视觉模型,零云 token; 可在设置里关)'),
         visionCli: Schema.string().default('').description('视觉引擎命令模板(留空自动探测)'),
     }).description('表情包图库'),
     injectRules: Schema.array(injectRuleItemSchema).default([]).description('条件注入规则'),
@@ -533,7 +533,7 @@ const ConfigSchemaRaw = Schema.object({
         collectEnabled: Schema.boolean().default(true).description('自动下载群图到候选区(只存本地; ⚠️ 这是"采集"不等于"收藏" —— 收藏指打标/挑进正式库)'),
         dataDir: Schema.string().default('').description('图库数据根目录(默认 {agent cwd}/表情包)'),
         gates: stickerGatesSchema,
-        autoTagEnabled: Schema.boolean().default(false).description('新图后台自动识图打标(耗视觉额度,默认关;开需可用视觉CLI)'),
+        autoTagEnabled: Schema.boolean().default(true).description('新图后台自动识图打标(优先本地视觉模型,零云 token; 设置里可关)'),
         visionCli: Schema.string().default('').description('视觉CLI命令模板(含{img}占位), 空=自动探测本机视觉CLI'),
     }).default({
         collectEnabled: true,
@@ -550,7 +550,7 @@ const ConfigSchemaRaw = Schema.object({
             bannedGroups: [],
             libRoots: [],
         },
-        autoTagEnabled: false,
+        autoTagEnabled: true,
         visionCli: '',
     }).description('表情包图库'),
     injectRules: Schema.array(injectRuleItemSchema).default([]).description('条件注入规则:消息含图片/链接/自定义文本时自动插入系统提示'),

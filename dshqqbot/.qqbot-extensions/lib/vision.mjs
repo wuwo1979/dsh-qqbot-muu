@@ -116,16 +116,16 @@ export async function describeImage(dataRoot, ref, opts = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const send = (numCtx) => fetch(endpoint + '/api/generate', {
+    const send = (numCtx) => fetch(endpoint + '/api/chat', {
       method: 'POST',
       signal: ac.signal,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         model,
-        prompt: PROMPT,
-        images: [got.bytes.toString('base64')],
+        messages: [{ role: 'user', content: PROMPT, images: [got.bytes.toString('base64')] }],
         stream: false,
-        options: { num_predict: 220, temperature: 0.2, num_ctx: numCtx },
+        ...(/qwen3|qwq|deepseek|r1/i.test(String(model)) ? { think: false } : {}),
+        options: { num_predict: 300, temperature: 0.2, num_ctx: numCtx },
       }),
     });
     let r = await send(CTX_TOKENS);
@@ -139,7 +139,10 @@ export async function describeImage(dataRoot, ref, opts = {}) {
       return { ok: false, error: 'ollama HTTP ' + r.status };
     }
     const j = await r.json();
-    const text = String(j?.response || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+    const text = String(j?.message?.content || j?.response || '')
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .replace(/<\/?think>/gi, '')
+      .replace(/\s+/g, ' ').trim().slice(0, 260);
     if (!text) return { ok: false, error: '模型没说话' };
     writeCache(dataRoot, key, text, { model, bytes: got.bytes.length });
     return { ok: true, text, ms: Date.now() - t0 };
@@ -166,7 +169,7 @@ export function imageRefsOf(message, n = 2) {
     if (!Array.isArray(list)) continue;
     for (const a of list) {
       const ct = String(a?.contentType || a?.type || a?.content_type || '').toLowerCase();
-      const url = String(a?.url || a?.file || a?.path || '').trim();
+      const url = String(a?.url || a?.file || a?.path || a?.localPath || a?.filePath || '').trim();
       if (!url) continue;
       // 普通图片：contentType 带 image 或扩展名像图；表情包：sticker/emoji 或 gif/webp
       const isImg = ct.includes('image') || ct.includes('sticker') || ct.includes('emoji')

@@ -20,7 +20,7 @@ if (!img) {
   process.exit(2);
 }
 
-const MODEL = process.env.STICKER_VISION_MODEL || 'qwen2.5vl:3b';
+const MODEL = process.env.STICKER_VISION_MODEL || 'qwen3-vl:8b';
 // OLLAMA_HOST 常被服务端设成 0.0.0.0（监听地址），客户端要换回本机回环；缺协议/端口时补齐
 function normalizeHost(raw) {
   let h = String(raw || '').trim().replace(/\/+$/, '');
@@ -31,7 +31,7 @@ function normalizeHost(raw) {
   return h;
 }
 const HOST = normalizeHost(process.env.OLLAMA_HOST);
-const PROMPT = '请用简体中文回答，只输出两行，不要输出其他内容：第一行以【标签】开头，给出 3-6 个逗号分隔的中文短标签（从内容/情绪/用途三个维度）；第二行以【描述】开头，给一句中文详细描述（画面内容+情绪+适合在什么群聊场合用这张图）。';
+const PROMPT = '用中文看这张表情包，只输出一个 JSON，不要解释、不要 markdown：{"tags":["3-6个短标签"],"desc":"一句画面描述"}';
 
 let buf;
 try {
@@ -67,7 +67,7 @@ async function ask(prompt, attempt) {
     options: {
       temperature: [0.3, 0.6, 0.8][attempt] || 0.8,
       seed: attempt === 0 ? 7 : attempt * 131 + 7,
-      num_predict: attempt >= 2 ? 96 : 160,
+      num_predict: attempt >= 2 ? 300 : 600,
       repeat_penalty: 1.1,
       repeat_last_n: 128,
     },
@@ -83,7 +83,11 @@ async function ask(prompt, attempt) {
     }).finally(() => clearTimeout(timer));
     if (!res.ok) return { error: `Ollama 返回 ${res.status}: ${(await res.text()).slice(0, 200)}` };
     const data = await res.json();
-    return { text: String(data?.message?.content || '').trim() };
+    const text = String(data?.message?.content || data?.message?.thinking || '')
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .replace(/<\/?think>/gi, '')
+      .trim();
+    return { text };
   } catch (e) {
     return { error: e.message };
   }

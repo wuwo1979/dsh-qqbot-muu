@@ -58,6 +58,8 @@ function scopeOf(ctx) {
 
 export async function onInbound(ctx, next) {
   try {
+    // 00-vision 已经用统一视觉链路看过并写回描述 → 绝不重复识别（之前一张图跑两次本地模型）
+    if (ctx?.state?.visionSeen === true) return next();
     const root = dataRootOf(ctx?.config || ctx?.cfg || {});
     const cfg = readCfg(root);
     if (!cfg.enabled) return next();
