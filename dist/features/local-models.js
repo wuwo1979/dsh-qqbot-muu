@@ -14,11 +14,10 @@
  *  - 所有网络调用都有超时（默认 60s；图像/视频 300s），超时单独返回 code='timeout'。
  *  - 开关关着 → 直接返回 code='disabled' / 'disabled_capability'，并附「在哪开」。
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { DEFAULT_TOOLKIT_PYTHON } from '../config.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 // 包根/真仓库根/产出根统一由 shared/paths.js 提供（2026-12-04 路径中心化）
 import { PKG_ROOT, REPO_ROOT, OUT_ROOT } from '../shared/paths.js';
@@ -76,7 +75,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     strataModel: 'qwen4-35b-a3b-ud-fast',
     // 被调用时自己不在（白天空闲卸载过）→ 用这个脚本拉起，再重试一次。
     // 2026-12-05 修：之前 dsh 直接报 Connection error，就是因为没人负责"叫醒"。
-    strataStartCmd: 'F:\\qqbot\\services\\compute\\start_strata_qwen4_ud_fast.bat',
+    strataStartCmd: join(REPO_ROOT, 'services', 'compute', 'start_strata_qwen4_ud_fast.bat'),
     gatewayUrl: 'http://127.0.0.1:8090/v1',
     // 2026-11-29 安全：不再把本地网关的 key 写死在包里（发布闸门会把它当成泄漏的云密钥）。
     //   留空 = 运行时自动读 QQBOT_GATEWAY_KEY 环境变量，或本机 services/gateway/clients.json
@@ -84,7 +83,6 @@ export const DEFAULT_CONFIG = Object.freeze({
     gatewayKey: '',
     gatewayModel: '',
     llmBackend: 'auto',
-    llmModel: '',
     llmTimeoutMs: 120000,
     imagePorts: '8188,8189,7860',
     comfyCheckpoint: 'v1-5-pruned-emaonly.safetensors',
@@ -1312,7 +1310,7 @@ export async function localStatus() {
     if (out.backends.localai.up && out.backends.localai.health?.tts === false) {
         out.notes.push('localai /tts 未就绪（/health 里 tts=false）');
     }
-    if (!out.backends.gateway.up) out.notes.push('网关 8090 没起：cd /f/qqbot/services/gateway && start //b "" "E:\\Anaconda\\envs\\ai25\\pythonw.exe" app.py');
+    if (!out.backends.gateway.up) out.notes.push(`网关 8090 没起：先在 ${join(REPO_ROOT, 'services', 'gateway')} 运行 python app.py`);
     if (!out.backends.sdserver.up) out.notes.push('sd_server 7861 没起：local_image 会自动起（首次加载约 30-90s）');
     if (out.vramFreeMb !== null && out.vramFreeMb < 6000) out.notes.push(`当前空闲显存只有 ${out.vramFreeMb}MB，出图/TTS 前可能要先腾卡`);
     // 统一注册表：让"本机到底有哪些模型"有唯一答案（语言/图/视频/音频）
@@ -1576,4 +1574,3 @@ export function buildLocalModelTools(defineTool, opts = {}) {
 
     return [asrTool, ocrTool, ttsTool, llmTool, imageTool, enhanceTool, statusTool, modelsTool].map((tool) => ({ tool }));
 }
-

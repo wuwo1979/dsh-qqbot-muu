@@ -60,9 +60,7 @@ pluginCtx) {
     //    （热刷入口 SessionManager.reloadAllChannelTools → reloadExtCommands，见 features/ext-reload.ts）。
     //    注意 cmdList / cmdMap 都**保持同一引用、只换内容** —— 它们还会被下面的对象捕获(如 commands: cmdList)。
     // ── 命令表提前构建(2026-09-08): 供"历史缓冲跳过命令消息"(命令不进 AI 上下文) + 第8步命令执行复用 ──
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const cmdList = [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const cmdMap = new Map();
     /** 重扫扩展目录 + 重建命令表；首次启动与热重载走同一条路，避免两套逻辑漂移 */
     const rebuildCommandTable = async () => {

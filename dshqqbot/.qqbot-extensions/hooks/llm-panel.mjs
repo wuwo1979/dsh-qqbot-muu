@@ -31,22 +31,55 @@ const MANUAL_PIN = 'manual';   // 浮窗手动钉住的 reason 名
  * 背景：面板「当前挂在显存里（N 个）」只统计 Ollama —— TTS/游戏/出图占的显存它看不见，
  * 主人反馈"和实际无法匹配上"。nvidia-smi 拿整机视角，让 0 个也能看出显存去哪了。
  */
+// 2026-12-13：显存之外再加温度/功耗/利用率（主人要在浮窗里一眼看整机状态）。
+// CPU 温度走 LibreHardwareMonitor 的 WMI（装了才有），WMI 冷查 1~2s，结果缓存 20s 别拖慢轮询。
+let CPU_TEMP_CACHE = { at: 0, value: null };
+function cpuTempC() {
+  const now = Date.now();
+  if (now - CPU_TEMP_CACHE.at < 20000) return CPU_TEMP_CACHE.value;
+  CPU_TEMP_CACHE.at = now;
+  let value = null;
+  try {
+    const ps = 'try { $s = Get-CimInstance -Namespace root/LibreHardwareMonitor -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq "Temperature" -and $_.Name -match "CPU" } | Sort-Object Value -Descending | Select-Object -First 1; if ($s) { [math]::Round([double]$s.Value, 1) } } catch {}';
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 5000, encoding: 'utf8', windowsHide: true });
+    const v = parseFloat(String((r && r.stdout) || '').trim());
+    if (Number.isFinite(v) && v > 0 && v < 130) value = v;
+  } catch { value = null; }
+  CPU_TEMP_CACHE.value = value;
+  return value;
+}
+
 function gpuInfo() {
   try {
     const q = (args) => {
       const r = spawnSync('nvidia-smi', args, { timeout: 2500, encoding: 'utf8' });
       return String((r && r.stdout) || '').trim();
     };
-    const head = q(['--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits']).split('\n')[0] || '';
-    const [used, total] = head.split(',').map((x) => parseInt(String(x).trim(), 10));
+    const num = (x) => (Number.isFinite(x) ? x : null);
+    const head = q(['--query-gpu=memory.used,memory.total,temperature.gpu,power.draw,power.limit,utilization.gpu', '--format=csv,noheader,nounits']).split('\n')[0] || '';
+    if (!head) return { ok: false, used: 0, total: 0, procs: [], name: '', tempC: null, powerW: null, powerLimitW: null, utilPct: null };
+    const [used, total, temp, powerW, powerLimitW, utilPct] = head.split(',').map((x) => parseFloat(String(x).trim()));
+    const name = q(['--query-gpu=name', '--format=csv,noheader']).split('\n')[0] || '';
     const procs = q(['--query-compute-apps=pid,process_name,used_memory', '--format=csv,noheader,nounits'])
       .split('\n').filter(Boolean).slice(0, 12).map((l) => {
         const [pid, name, mem] = l.split(',').map((x) => String(x).trim());
         return { pid: pid || '', name: String(name || '').replace(/^.*[\\/]/, ''), mem: Number(mem) || 0 };
       });
-    if (!Number.isFinite(used) || !used) return { ok: false, used: 0, total: total || 0, procs: [] };
-    return { ok: true, used, total: total || 0, procs };
-  } catch { return { ok: false, used: 0, total: 0, procs: [] }; }
+    if (!Number.isFinite(used)) return { ok: false, used: 0, total: total || 0, procs, name, tempC: null, powerW: null, powerLimitW: null, utilPct: null };
+    return {
+      ok: true,
+      used,
+      total: total || 0,
+      procs,
+      name,
+      tempC: num(temp),
+      powerW: num(powerW),
+      powerLimitW: num(powerLimitW),
+      utilPct: num(utilPct),
+    };
+  } catch {
+    return { ok: false, used: 0, total: 0, procs: [], name: '', tempC: null, powerW: null, powerLimitW: null, utilPct: null };
+  }
 }
 
 // ── 判定模型管理（主人 2026-10-27：让别人也能选模型用）──
@@ -267,6 +300,7 @@ export async function run(env = {}) {
               },
               ...snap,
               gpu: gpuInfo(),   // [qqbot-mod] gpu-probe：整机显存视角
+              cpu: { tempC: cpuTempC() },   // 2026-12-13：CPU 温度（LibreHardwareMonitor 才有）
             });
           } catch (e) {
             send(500, { ok: false, error: String((e && e.message) || e) });

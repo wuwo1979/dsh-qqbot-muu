@@ -1,5 +1,22 @@
 # 更新日志
 
+## 0.1.28 — 2026-12-14
+
+### 修了什么（静态审计 + 运行时回归）
+- **`turn/end` 里 `record is not defined`**：出站回合收尾的轮数迁移/换档分支一直引用未定义的 `record`（日志里反复出现的那个错），并且 `loadTurns/saveTurns/bumpTurns` 从未 import。结果每轮 end 都进 catch，轮数记账、轮数换档和一段清理悄悄失效。现在统一用 `_record` 并补齐 import。
+- **客户端多处未定义函数/变量**：`autoSaveAfterBind` 被放错到日程组件（扫码绑定后必抛 `setBusy is not defined`）；`dkPollJobs` 定义在 `load()` 内部，生成/投稿后调用不到；B 站 tab 的 `loadBiliLog/loadDrawInfo`、聊天追加的 `syncJumpLatest` 跨作用域；`_extSessionsSvc` 赋值前未声明。全部收口到正确作用域 / 共享引用。
+- **settings-host 三处未定义引用**：`parsePatch` 在密钥镜像兜底里跨作用域（现已移除失效兜底，回落到仓库根）；`bots` 兜底引用不存在的变量；市场安装结果的 `files.length` 应为 `list.length`。
+- **重复键**：`local-models` 的 `llmModel`、`local-llm` 的 `top_k`、`bili_ops` 的 `draftId` 各重复两处；去掉被覆盖的旧值，消除"改了没生效"的隐患。
+- **自测信息**：`session_create` 权限提示里的 `preset=${preset}` 未定义，改为 `agentPreset`。
+- **timer 泄漏**：outbound 回合看门狗、bootstrap 补回巡检的 `setTimeout/setInterval` 都不随网关 dispose 清理，重建一次多挂两份。现在统一保存并在 `dispose` 清掉，避免旧实例继续跑、重复唤醒。
+- **叫醒代理不再写死作者机器路径**：entry/index 两份重复的 F:\qqbot + F:\nodejs 探测合并到 `dist/features/wake-proxy.js`，路径从仓库根推导，支持 `QQBOT_NO_WAKE_PROXY=1` 关闭；市场包不再携带 `llm-wake-proxy.mjs` 这个个人算力脚本。
+- **个人机器路径清理**：`local-exec` / `settings-host` / `local-models` 的写死 conda、F:\qqbot 路径改为环境变量/仓库根推导；`dist/shared/paths.js` 只保留"存在才用"的 conda 兜底。
+
+### 打包与流程
+- npm 包从 1217 个文件降到约 596 个、tarball 约 3.59MB → 2.51MB：排除 `*.map`、`__pycache__`、`scripts/train`、`chat-archive`、`secure-room`、`tests`、`_` 调试脚本、个人 `llm-wake-proxy` 和 vendor 里重复的 `node_modules`（`qrcode`/`abogus` 已改为正式依赖）。
+- 新自测 `selftest-lifecycle.mjs`（5 项）覆盖：看门狗释放、补回 timer 清理、合成 `turn/end` 不再 `record is not defined`、叫醒代理可关闭。`selftest-session-continuity` 新增 `peerId` 声明顺序回归。
+- 本地 release 流程与 GitHub Actions 都纳入了会话连续性/生命周期自测；以后不会只靠"发版前碰运气"。
+
 ## 0.1.27 — 2026-12-13
 
 ### 修了什么

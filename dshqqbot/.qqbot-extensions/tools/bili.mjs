@@ -237,7 +237,9 @@ async function run(args = {}, env = {}) {
     const qrPath = join(metaDir(root), 'bili-qr.png');
     let pngOk = false;
     try {
-      const QRCode = requireVendor('../vendor/qrcode/node_modules/qrcode');
+      let QRCode;
+      try { QRCode = requireVendor('qrcode'); }
+      catch { QRCode = requireVendor('../vendor/qrcode/node_modules/qrcode'); }
       await QRCode.toFile(qrPath, q.url, { width: 300, margin: 1 });
       pngOk = true;
     } catch { /* 本地渲染失败就不发图，绝不外联 */ }

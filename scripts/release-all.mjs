@@ -81,6 +81,8 @@ const checks = [
   // 2026-12-13：纯逻辑自测（排队合并 / 去重 / 梗信号 / 伤人话兜底），不连 QQ、不碰数据根
   ['自测（队列 / 去重 / 梗）', () => run(process.execPath, ['scripts/selftest-queue-meme.mjs'])],
   ['自测（伤人话 / 上下文块）', () => run(process.execPath, ['scripts/selftest-safety.mjs'])],
+  ['自测（新会话连续性 / peerId 回归）', () => run(process.execPath, ['scripts/selftest-session-continuity.mjs'])],
+  ['自测（网关生命周期 / timer 泄漏）', () => run(process.execPath, ['scripts/selftest-lifecycle.mjs'])],
   // 2026-11-30 规范化：仓库级安全/隐私审计（凭证扫描 / 跟踪文件 / 忽略项 / shell 注入 / 同源闸门 / 临时目录登记）
   ['安全与隐私审计', () => run(process.execPath, ['scripts/security-check.mjs'])],
   ['发版闸门（strict）', () => run(process.execPath, ['scripts/release-check.mjs', '--strict'])]

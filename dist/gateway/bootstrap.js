@@ -29,7 +29,7 @@ const __repoRoot = (() => {
     return cached
   }
 })()
-import { join, resolve, relative, isAbsolute, basename, extname } from 'node:path';
+import { join, resolve, relative, isAbsolute, basename } from 'node:path';
 import { readFileSync as qqReadFileSync, writeFileSync as qqWriteFileSync, appendFileSync as qqAppendFileSync, mkdirSync as qqMkdirSync, realpathSync as qqRealpathSync, existsSync as qqExistsSync, statSync as qqStatSync, unlinkSync as qqUnlinkSync, renameSync as qqRenameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawn as qqSpawn } from 'node:child_process';
@@ -1245,6 +1245,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     // ── 生命周期 ──
     let stopScheduler;
     let stopJoinPoll;
+    let catchupTimer;
+    let catchupKick;
     // 会话自设定时任务(schedule-store 系, schedule_timer 工具创建)
     let scheduleTicker;
     const scheduleInFlight = new Set();
@@ -1493,8 +1495,10 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             }
         };
         // 重启后尽快补一次（10s 内），之后每 2 分钟巡检：积压必须自己冒出来，不能等人催。
-        setTimeout(() => { void runQqCatchup(); }, 10_000);
-        setInterval(() => { void runQqCatchup(); }, 2 * 60_000);
+        catchupKick = setTimeout(() => { void runQqCatchup(); }, 10_000);
+        catchupKick.unref?.();
+        catchupTimer = setInterval(() => { void runQqCatchup(); }, 2 * 60_000);
+        catchupTimer.unref?.();
         // 入群申请轮询(2026-09-09 主人定, 事件驱动兜底): 定时拉各群审批列表,
         // 有新增就唤醒 LLM 提醒主人; live config 控制(Web 设置热更, 无需重启)。
         stopJoinPoll = startJoinRequestPolling(manager, config, logger);
@@ -1637,7 +1641,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         // 任务量小 store 内存读, 5s 开销可忽略) → 延迟压到 ≤5s。
         scheduleTicker = setInterval(tickSchedule, 5_000);
         scheduleTicker.unref?.();
-        logger.info(`[schedule] ticker 启动 (30s, dataDir=${scheduleDataDir})`);
+        logger.info(`[schedule] ticker 启动 (5s, dataDir=${scheduleDataDir})`);
         // botplay 过期卡定期清理(Phase2): 60s 扫一次, 防内存积压(卡默认最长 600s 存活)
         const botplaySweeper = setInterval(() => {
             try {
@@ -1660,6 +1664,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             clearTimeout(retryTimer);
             clearInterval(ipWatchTimer);
             clearInterval(requestTimer);
+            clearTimeout(catchupKick);
+            clearInterval(catchupTimer);
             logger.info('Shutting down');
             registerApprovalController(myNs, undefined);
             registerQuestionController(myNs, undefined);
@@ -1672,6 +1678,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             botplayController?.clear();
             stopScheduler?.();
             stopJoinPoll?.();
+            outboundHandler.dispose?.();
             if (scheduleTicker) {
                 clearInterval(scheduleTicker);
                 scheduleTicker = undefined;

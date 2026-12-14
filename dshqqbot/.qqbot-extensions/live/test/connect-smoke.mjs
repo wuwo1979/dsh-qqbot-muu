@@ -8,8 +8,10 @@
 import { loadConfig, loadBiliCookies } from '../config.mjs';
 import { createRedactor, makeLogger } from '../redact.mjs';
 import { BiliWebAdapter } from '../adapters/bilibili-web.mjs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const dataRoot = __repoRoot() + '/dshqqbot';
+const dataRoot = (process.env.QQBOT_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), '../../../..', 'dshqqbot')).replace(/\\/g, '/');
 const roomId = String(process.argv[2] || '').trim();
 const cfg = loadConfig(dataRoot);
 const cookies = loadBiliCookies(dataRoot);

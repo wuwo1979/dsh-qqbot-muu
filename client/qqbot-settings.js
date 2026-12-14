@@ -2211,7 +2211,7 @@ window.__ModuleLoader__.load({
             return h('button', { className: 'qqs-btn', key: p[0], style: { padding: '3px 10px', fontWeight: layer === p[0] ? 700 : 400 }, onClick: function () { setLayer(p[0]) } }, p[1])
           }),
           h('input', { className: 'qqs-inp', placeholder: '搜标签/描述…', value: q, style: { flex: 1, minWidth: 140 }, onChange: function (e) { setQ(e.target.value) } }),
-          h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } }, h('input', { className: 'qqs-inp', type: 'checkbox', className: 'qqs-cb', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
+          h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } }, h('input', { type: 'checkbox', className: 'qqs-cb', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
           h('button', { className: 'qqs-btn', onClick: function () { setImp(true) } }, '导入'),
           h('button', { className: 'qqs-btn', onClick: load }, '刷新'),
           // [qqbot-mod] sticker-purge
@@ -2240,7 +2240,7 @@ window.__ModuleLoader__.load({
             var on = sel.includes(it.id)
             return h('div', { key: it.id, 'data-sel-card': true, className: 'qqs-card', style: { position: 'relative', border: '1px solid ' + (on ? '#2f9e44' : '#8883'), borderRadius: 8, overflow: 'hidden', cursor: 'pointer' }, onClick: function () { if (suppressRef.current) return; setBox(it) } },
               h('img', { src: API_IMG + encodeURIComponent(it.id) + (DD ? '&dataDir=' + encodeURIComponent(DD) : ''), style: { width: '100%', height: 104, objectFit: 'cover', display: 'block' } }),
-              h('input', { className: 'qqs-inp', type: 'checkbox', className: 'qqs-cb', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
+              h('input', { type: 'checkbox', className: 'qqs-cb', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
               it.tags && it.tags.length ? h('span', { style: { position: 'absolute', left: 4, bottom: 2, fontSize: 10, color: '#fff', background: '#0009', borderRadius: 4, padding: '0 4px', maxWidth: '80%', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, it.tags[0]) : null,
               it.layer === 'library' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffd43b' } }, '★') : null,
               it.layer === 'trash' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffa94d' } }, '回收站') : null)
@@ -2407,18 +2407,6 @@ window.__ModuleLoader__.load({
         setTargets(list)
       }
       // 保存: 整表(行→分组已实时同步)全量 patch
-      // 2026-10-22（主人定）：扫码拿到凭据后自动保存，用户不用再手动点「保存」
-      function autoSaveAfterBind(list) {
-        setMsg('💾 自动保存中…')
-        setTimeout(function () {
-          try {
-            setBusy('')
-            save(list, true)
-          } catch (e) {
-            setMsg('扫码成功但自动保存失败: ' + (e && e.message ? e.message : e) + ' —— 请手动点保存')
-          }
-        }, 150)
-      }
       function save(listOverride) {
         setMsg('保存中…')
         var v = cfg || {}
@@ -2924,6 +2912,18 @@ window.__ModuleLoader__.load({
           else setMsg('已保存到 cordis.patch.yml ✓ —— 重启 dsh(web) 后生效')
           load(true)
         }).catch(function (e) { setBusy(''); setMsg('保存异常: ' + e.message) })
+      }
+      // 2026-10-22（主人定）：扫码拿到凭据后自动保存，用户不用再手动点「保存」
+      function autoSaveAfterBind(list) {
+        setMsg('💾 自动保存中…')
+        setTimeout(function () {
+          try {
+            setBusy('')
+            save(list, true)
+          } catch (e) {
+            setMsg('扫码成功但自动保存失败: ' + (e && e.message ? e.message : e) + ' —— 请手动点保存')
+          }
+        }, 150)
       }
       function removeInst(i) {
         var list = (insts || []).slice()
@@ -6225,10 +6225,6 @@ try { ensureDockCss10() } catch (e) {}
             cl.disabled = false
             loadGames()
           })
-          cl.disabled = true
-          try { await apiPost('games', { action: 'clear' }) } catch (e) { /* ignore */ }
-          cl.disabled = false
-          loadGames()
         }
         loadGames()
       }
@@ -7229,22 +7225,6 @@ try { ensureDockCss10() } catch (e) {}
               if (s === 'failed') return '❌ 失败'
               return s || '新建'
             }
-            var _dkJobPoll = null
-            function dkPollJobs(n) {
-              if (_dkJobPoll) { clearTimeout(_dkJobPoll); _dkJobPoll = null }
-              if (n > 150) return
-              if (state._biliPollUntil && Date.now() > state._biliPollUntil) return
-              _dkJobPoll = setTimeout(async function () {
-                var d = null
-                try { d = await api('bili') } catch (e) { return }
-                if (!d || d.ok === false) return
-                var active = (d.jobs || []).some(function (j) {
-                  return j.status === 'scripting' || j.status === 'rendering' || j.status === 'scripted'
-                })
-                try { load() } catch (e) {}
-                if (active) dkPollJobs(n + 1)
-              }, 6000)
-            }
             var jobRow = function (j) {
               var cover = j.cover ? '<img src="' + esc(imgUrl(j, 'cover.jpg')) + '" style="width:132px;height:74px;object-fit:cover;border-radius:6px;flex:none;background:#f0f0f0">' : ''
               var vid = j.video ? '<a href="' + esc(imgUrl(j, 'video.mp4')) + '" target="_blank" style="font-size:11px;color:#1971c2">▶ 看成片</a>' : ''
@@ -7294,6 +7274,22 @@ try { ensureDockCss10() } catch (e) {}
               load()
             }
           } catch (e) { stateEl.textContent = '读取失败：' + ((e && e.message) || e) }
+        }
+        var _dkJobPoll = null
+        function dkPollJobs(n) {
+          if (_dkJobPoll) { clearTimeout(_dkJobPoll); _dkJobPoll = null }
+          if (n > 150) return
+          if (state._biliPollUntil && Date.now() > state._biliPollUntil) return
+          _dkJobPoll = setTimeout(async function () {
+            var d = null
+            try { d = await api('bili') } catch (e) { return }
+            if (!d || d.ok === false) return
+            var active = (d.jobs || []).some(function (j) {
+              return j.status === 'scripting' || j.status === 'rendering' || j.status === 'scripted'
+            })
+            try { load() } catch (e) {}
+            if (active) dkPollJobs(n + 1)
+          }, 6000)
         }
         var imgSel = document.querySelector('#dk-bili-img')
         var vsSel = document.querySelector('#dk-bili-vstyle')
@@ -7370,6 +7366,8 @@ try { ensureDockCss10() } catch (e) {}
               + ' · 产物: ' + esc(String(v.jobsDir || '')) + '（' + (v.jobCount || 0) + ' 个任务）'
           } catch (e) { box.textContent = '方案信息读取失败：' + ((e && e.message) || e) }
         }
+        state._loadBiliLog = loadBiliLog
+        state._loadDrawInfo = loadDrawInfo
         var rootBtn = document.querySelector('#dk-bili-open-root')
         if (rootBtn) rootBtn.onclick = async function () {
           try {
@@ -10384,7 +10382,7 @@ try { ensureDockCss10() } catch (e) {}
               if (!want || want === state.tab) return
               state.tab = want; state.msg = ''
               if (want === 'roster') { try { loadOutMode() } catch (e) {} try { loadContact() } catch (e) {} }
-              if (want === 'bili') { try { loadBiliLog() } catch (e) {} try { loadDrawInfo() } catch (e) {} }
+              if (want === 'bili') { try { state._loadBiliLog && state._loadBiliLog() } catch (e) {} try { state._loadDrawInfo && state._loadDrawInfo() } catch (e) {} }
               if (want === 'session') { try { loadModules() } catch (e) {} }
               if (want === 'llm') { try { loadLlmChoices() } catch (e) {} }
               try { paintBody() } catch (e) {}
@@ -10807,6 +10805,7 @@ try { ensureDockCss10() } catch (e) {}
             else jb.classList.remove('on')
           } catch (e) { /* ignore */ }
         }
+        state._syncJumpLatest = syncJumpLatest
         if (cbox) cbox.onscroll = function () {
           // ⚠️ 必须放在下面的 early return **之前** —— 否则 tab 不是 chat / 加载中就永远不显示按钮
           syncJumpLatest(cbox)
@@ -11522,7 +11521,7 @@ try { ensureDockCss10() } catch (e) {}
         bindChatImgs(box)
         // 追加内容**不会触发 scroll 事件** ⇒ 主动同步一次「↓ 最新」按钮的显隐
         //   （不含图片：图撑开导致的高度变化由上面 renderChatList 的 ResizeObserver 管）
-        try { syncJumpLatest(box) } catch (e) { /* ignore */ }
+        try { state._syncJumpLatest && state._syncJumpLatest(box) } catch (e) { /* ignore */ }
       }
       // 滚轮触发的"取更新的消息"：afterSeq = 当前已加载的最新位置
       function loadChatNewer() {
@@ -12062,6 +12061,7 @@ try { ensureDockCss10() } catch (e) {}
     // ═════════════════════════════════════════════════════════════════════════
     var _lastCwd = ''
     var _lastSid = ''
+    var _extSessionsSvc = null
     // 当前会话工作区（跟随 GUI 切换工作区）：与 dsh-auto-memory 的 currentWs() 同一套取法
     // sessions.list.getSnapshot().byId[current].cwd 是官方 buildListSnapshot 投影出来的权威字段
     /** 取当前会话 id（cwd 拿不到时后端靠它反查工作区） */

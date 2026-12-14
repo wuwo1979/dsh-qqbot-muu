@@ -405,13 +405,8 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
 //   这里把它包一层暴露出去：没下模型 / 加载失败 ⇒ 返回 null，扩展自行回落 bigram。
 /** 小模型是否可用（同步探测，不加载） */
 function embedderAvailable() {
-    try {
-        // 懒探测：真正的可用性在 embedPassages 里判；这里只回答"配置上有没有开"
-        return true;
-    }
-    catch {
-        return false;
-    }
+    // 懒探测：真正的可用性在 embedPassages 里判；这里只回答"配置上有没有开"
+    return true;
 }
 /**
  * passage 向量缓存：**文本 → 向量**（模块级，进程内长期有效）。

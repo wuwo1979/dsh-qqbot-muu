@@ -19,16 +19,33 @@
  *   · 任何异常都转成 state='failed' 并带 error，不抛给宿主。
  */
 
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const PANEL = process.env.COMPUTE_PANEL || 'http://127.0.0.1:8199';
 const PROXY = process.env.STRATA_PROXY || 'http://127.0.0.1:8080';
 const ENGINE = process.env.STRATA_ENGINE || 'http://127.0.0.1:8180';
-const TRACE = process.env.QQBOT_TRACE_LOG || 'F:/qqbot/logs/turn-trace.jsonl';
-const PY = process.env.QQBOT_PY || 'E:\\Anaconda\\envs\\ai25\\python.exe';
-const TOOLKIT = process.env.QQBOT_TOOLKIT || 'F:\\qqbot\\scripts\\ai-toolkit.py';
+const __dir = dirname(fileURLToPath(import.meta.url));
+/** 仓库根：优先环境变量/指针文件，其次扩展所在仓库（lib → .qqbot-extensions → dshqqbot → 根）。 */
+function findRepoRoot() {
+  const cands = [process.env.QQBOT_REPO_ROOT, process.env.QQBOT_ROOT, resolve(__dir, '../../..'), process.cwd()].filter(Boolean);
+  for (const c of cands) {
+    try {
+      const j = JSON.parse(readFileSync(join(c, 'config', 'repo-root.json'), 'utf8'));
+      if (j?.root && existsSync(String(j.root))) return String(j.root);
+    } catch { /* 没有指针 */ }
+  }
+  for (const c of cands) {
+    if (existsSync(join(c, 'scripts', 'ai-toolkit.py'))) return c;
+  }
+  return resolve(__dir, '../../..');
+}
+const REPO = findRepoRoot();
+const TRACE = process.env.QQBOT_TRACE_LOG || join(REPO, 'logs', 'turn-trace.jsonl');
+const PY = process.env.QQBOT_PY || (process.platform === 'win32' ? 'python' : 'python3');
+const TOOLKIT = process.env.QQBOT_TOOLKIT || join(REPO, 'scripts', 'ai-toolkit.py');
 
 /** 实测冷启（qwen4-35b-a3b-ud-fast，2026-12-08：45~70s）；判断"值不值得等"用它 */
 export const COLD_START_EST_MS = 70_000;
@@ -60,7 +77,7 @@ export function resolveDataRoot(x) {
   if (env) return env;
   if (typeof x === 'string' && x) return x;
   if (x && typeof x.dataRoot === 'string' && x.dataRoot) return x.dataRoot;
-  return 'F:/qqbot/dshqqbot';
+  return join(REPO, 'dshqqbot');
 }
 
 // ---------------------------------------------------------------------------

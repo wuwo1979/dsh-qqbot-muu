@@ -34,3 +34,10 @@ jobs:
       # 2026-12-13：伤人话兜底 / 注入块清洗 / 心疼意图（纯逻辑，不连 QQ）
       - name: 自测（伤人话 / 上下文块）
         run: node scripts/selftest-safety.mjs
+
+      # 2026-12-14：新会话连续性（含 peerId 回归）+ 网关定时器生命周期
+      - name: 自测（会话连续性 / peerId）
+        run: node scripts/selftest-session-continuity.mjs
+
+      - name: 自测（网关生命周期 / timer 泄漏）
+        run: node scripts/selftest-lifecycle.mjs

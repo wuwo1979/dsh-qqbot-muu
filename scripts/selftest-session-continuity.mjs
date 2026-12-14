@@ -88,6 +88,15 @@ await ok('新会话补历史：群聊和私聊都从台账补', () => {
   assert.match(src, /history\.length < LEDGER_FILL_MIN/);
   assert.equal(/history\.length === 0 && isGroup/.test(src), false, '旧的「仅群聊且空缓冲」条件应已替换');
 });
+await ok('新会话补历史：peerId 在函数内声明，使用前不再 ReferenceError', () => {
+  const src = readFileSync(new URL('../dist/transport/inbound.js', import.meta.url), 'utf8');
+  const fn = src.slice(src.indexOf('function assembleAgentBody'));
+  assert.ok(fn.length > 0, '找不到 assembleAgentBody');
+  const decl = fn.indexOf('const peerId = String(');
+  const use = fn.indexOf('if (peerId && history.length < LEDGER_FILL_MIN)');
+  assert.ok(decl >= 0, '缺少 assembleAgentBody 内的 peerId 声明（0.1.26 回归就出在这里）');
+  assert.ok(use > decl, 'peerId 使用点必须在声明之后');
+});
 
 console.log(`\n通过 ${pass} 项`);
 rmSync(root, { recursive: true, force: true });

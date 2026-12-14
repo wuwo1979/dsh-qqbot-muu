@@ -427,7 +427,6 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
             // 2026-12-05 实测：repeat_penalty 抬到 1.25 会让 8B 发散成长篇（"我刚跑完步…"），
             // 真正管住短话的是低温 + top_k 收窄，所以这里回退成 1.0。
             repeat_penalty: 1.0,
-            top_k: 40,
           },
         };
     const res = await timedFetch(urlOf(c, oa ? '/chat/completions' : '/api/chat'), {

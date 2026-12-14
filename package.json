@@ -1,6 +1,6 @@
 {
   "name": "dsh-qqbot-muu",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "description": "独立的 DSH QQ 桌宠助手插件：统一记忆库/印象卡、人格注入、表情包视觉打标、三形态桌宠+公网受限链接、逐帧视频流水线、B站运营（自持底盘，零 @zaofan 依赖）",
   "type": "module",
   "main": "./entry.js",
@@ -40,16 +40,27 @@
     "dist/**",
     "!dist/_backup*/**",
     "!dist/**/*.bak*",
+    "!dist/**/*.map",
     "client/**",
     "config/modules.json",
     "scripts/**",
     "dshqqbot/.qqbot-extensions/**",
+    "!dshqqbot/.qqbot-extensions/vendor/**/node_modules/**",
+    "!dshqqbot/.qqbot-extensions/lib/.pet-form.json",
     "!dshqqbot/.qqbot-extensions/data/**",
     "!dshqqbot/.qqbot-extensions/*.json",
     "dshqqbot/.qqbot-extensions/*.example.json",
     "!dshqqbot/.qqbot-extensions/**/*.bak*",
     "!dshqqbot/.qqbot-extensions/**/*.lnk",
     "!scripts/*.bak*",
+    "!scripts/_*",
+    "!scripts/llm-wake-proxy.mjs",
+    "!scripts/__pycache__/**",
+    "!scripts/**/*.pyc",
+    "!scripts/train/**",
+    "!scripts/chat-archive/**",
+    "!scripts/secure-room/**",
+    "!scripts/tests/**",
     "!scripts/private-people*.json",
     "!dshqqbot/.qqbot-extensions/**/.state/**",
     "!scripts/wx4-*.ps1",
@@ -58,6 +69,7 @@
     "!data/**",
     "!scripts/publish-npm.mjs",
     "docs/RELEASE_CHECKLIST.md",
+    "!docs/README.md",
     "!scripts/*.ps1"
   ],
   "dsh": {
@@ -85,6 +97,8 @@
     "@tencent-connect/qqbot-nodejs": "^1.0.4",
     "js-yaml": "^4.1.0",
     "lamejs-fixed": "^1.2.2",
+    "qrcode": "^1.5.4",
+    "abogus": "^2.1.1",
     "silk-wasm": "^3.7.1"
   },
   "engines": {
@@ -116,6 +130,6 @@
     "storage": "node scripts/storage.mjs stats",
     "clean": "node scripts/storage.mjs clean",
     "sync": "node scripts/flows.mjs sync",
-    "selftest": "node scripts/selftest-queue-meme.mjs && node scripts/selftest-safety.mjs && node scripts/selftest-session-continuity.mjs"
+    "selftest": "node scripts/selftest-queue-meme.mjs && node scripts/selftest-safety.mjs && node scripts/selftest-session-continuity.mjs && node scripts/selftest-lifecycle.mjs"
   }
 }

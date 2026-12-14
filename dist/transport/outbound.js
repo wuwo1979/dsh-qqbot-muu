@@ -34,6 +34,7 @@ export function isGateSilence(rawArgs) {
 import { parseEvent, extractTurnError, } from './events.js';
 import { feedReasoning, endReasoningTurn } from '../features/reasoning-bus.js';
 import { rewriteLocalMarkdownImages } from '../features/md-media-rewrite.js';
+import { loadTurns, saveTurns, bumpTurns } from '../features/session-rotate.js';
 /** 不展示给用户的轮次错误码（底层传输/网络错误，对用户无意义，且常被重试兜住） */
 const SILENT_TURN_ERROR_CODES = new Set(['STREAM_CLOSED']);
 /** 适配主动: 同一入站消息(msg_id)最多被动回复条数(QQ 回复同一消息上限 ~4-5 条), 超出自动转主动 */
@@ -124,6 +125,10 @@ class OutboundRouter {
     turnAcc = new Map();
     constructor(manager, bot, config, logger, toolsRegistry) {
         this.manager = manager;
+        this.bot = bot;
+        this.config = config;
+        this.logger = logger;
+        this.toolsRegistry = toolsRegistry;
         // 0.1.14：回合看门狗 —— 用户反馈「会话超时后工具调用卡住、日志看不到原因」。
         //   回合超过 N 分钟没有结束（默认 15 分钟，QQBOT_TURN_TIMEOUT_MS 可调）就：
         //   写一条明确的 warn（带 sessionKey / 已过时长 / 是否有工具在跑）→ cancel 本回合，
@@ -153,11 +158,26 @@ class OutboundRouter {
             catch { /* 看门狗自身异常不影响出站 */ }
         }, 60_000);
         this.stuckWatchdog.unref?.();
-        this.manager = manager;
-        this.bot = bot;
-        this.config = config;
-        this.logger = logger;
-        this.toolsRegistry = toolsRegistry;
+    }
+    /** 释放看门狗等常驻资源（网关重建/插件卸载时必须调用，否则每次重载都会多一个 interval） */
+    dispose() {
+        if (this.stuckWatchdog) {
+            clearInterval(this.stuckWatchdog);
+            this.stuckWatchdog = undefined;
+        }
+        try {
+            this.buffers?.clear?.();
+            this.turnAcc?.clear?.();
+            this.toolNotices?.clear?.();
+            this.toolCalls?.clear?.();
+            this.streamAttempt?.clear?.();
+            this.streamSawText?.clear?.();
+            this.turnBlocks?.clear?.();
+            this.innerToolText?.clear?.();
+            this.adaptiveState?.clear?.();
+            this.gateSilenced?.clear?.();
+        }
+        catch { /* 清理失败不影响卸载 */ }
     }
     /** 出站目标(每次实际发送前逐条调用, [RECALL] 除外):
      *  passive → 一律带 msg_id 回复(其余行为不变; 唯一例外: 回合主回复正文块>5 时
@@ -593,19 +613,19 @@ class OutboundRouter {
         })();
         let _turnsNow = 0;
         try {
-            const _st0 = loadTurns(_turnsRoot, record.sessionKey);
-            if ((Number(record.turns) || 0) > 0 && (Number(_st0.turns) || 0) === 0) {
-                _st0.turns = Number(record.turns) || 0;
-                saveTurns(_turnsRoot, record.sessionKey, _st0);
-                this.logger.info?.(`im-qqbot: 轮数迁移(旧内存值→session-turns) key=${record.sessionKey} turns=${_st0.turns}`);
+            const _st0 = loadTurns(_turnsRoot, _record.sessionKey);
+            if ((Number(_record.turns) || 0) > 0 && (Number(_st0.turns) || 0) === 0) {
+                _st0.turns = Number(_record.turns) || 0;
+                saveTurns(_turnsRoot, _record.sessionKey, _st0);
+                this.logger.info?.(`im-qqbot: 轮数迁移(旧内存值→session-turns) key=${_record.sessionKey} turns=${_st0.turns}`);
             }
-            const _bumped = bumpTurns({ dataRoot: _turnsRoot, sessionKey: record.sessionKey, sid: sessionId });
+            const _bumped = bumpTurns({ dataRoot: _turnsRoot, sessionKey: _record.sessionKey, sid: sessionId });
             _turnsNow = _bumped.turns;
         }
         catch (turnErr) {
             this.logger.debug?.(`im-qqbot: 轮数记账失败(忽略): ${turnErr instanceof Error ? turnErr.message : String(turnErr)}`);
         }
-        record.turns = 0; // 旧通道停用：只留迁移用途，永不再自增（读轮数请用 loadTurns）
+        _record.turns = 0; // 旧通道停用：只留迁移用途，永不再自增（读轮数请用 loadTurns）
         const _errText = failure === undefined ? '' : (String(failure.code ?? '') + ' ' + String(failure.message ?? '')).toLowerCase();
         const _overflow = _errText !== '' && /context|too long|maximum|token limit|413|超长|超出/.test(_errText);
         const _maxTurns = Number(process.env.QQBOT_SESSION_MAX_TURNS || 60) || 60;
@@ -616,8 +636,8 @@ class OutboundRouter {
             && this.config.sessionRotateByTurns !== false && _turnsNow >= _maxTurns;
         if ((_overflow || _turnLimit) && typeof this.manager?.forceRotate === 'function') {
             const _why = _overflow ? 'context-overflow' : 'turn-limit';
-            this.logger.warn?.(`im-qqbot: 换新档 key=${record.sessionKey} turns=${_turnsNow} reason=${_why}`);
-            void Promise.resolve(this.manager.forceRotate(record.scope, record.peerId ?? record.targetId, _why)).catch((e) => this.logger.warn?.(`im-qqbot: 换档失败: ${e instanceof Error ? e.message : String(e)}`));
+            this.logger.warn?.(`im-qqbot: 换新档 key=${_record.sessionKey} turns=${_turnsNow} reason=${_why}`);
+            void Promise.resolve(this.manager.forceRotate(_record.scope, _record.peerId ?? _record.targetId, _why)).catch((e) => this.logger.warn?.(`im-qqbot: 换档失败: ${e instanceof Error ? e.message : String(e)}`));
         }
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
         if (failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
@@ -711,6 +731,7 @@ export function createOutboundHandler(manager, bot, config, logger, toolsRegistr
     const router = new OutboundRouter(manager, bot, config, logger, toolsRegistry);
     const handler = ((session, event) => router.route(session, event));
     handler.routeStreamFrame = (agentId, delta) => router.routeStreamFrame(agentId, delta);
+    handler.dispose = () => router.dispose();
     return handler;
 }
 //# sourceMappingURL=outbound.js.map

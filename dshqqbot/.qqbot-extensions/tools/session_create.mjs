@@ -145,7 +145,7 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
           try { const r = await sc.resolveAgent(sid); sess = r?.agent?.session ?? null; } catch { /* ignore */ }
         }
         if (sess) { await pp.set(sess, permPreset); out.push('② 权限预设 → ' + permPreset); }
-        else out.push(`② 权限预设跳过（没有 live session 对象；会话默认权限等它首次唤醒后由 preset=${preset} 生效）`);
+        else out.push(`② 权限预设跳过（没有 live session 对象；会话默认权限等它首次唤醒后由 agentPreset=${agentPreset} 生效）`);
       } else {
         out.push('② permissionPresets 服务不可用（跳过；create 时已带 agentPreset）');
       }

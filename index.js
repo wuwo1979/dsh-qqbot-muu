@@ -42,31 +42,11 @@ const __repoRoot = (() => {
 export const name = 'dsh-qqbot-muu';
 export const inject = [];
 
-/**
- * 2026-12-05：本地算力链路的"谁负责拉起"。
- *
- * 之前 dsh 反复报 Connection error，根因不是模型起不来，而是没人负责把
- * 0 显存的叫醒代理（8080）和网关（8090）留在那里 —— 它们一旦跟着某个终端会话
- * 退出，dsh 下一次调用就是 TRANSPORT 层的 Connection error。
- * dsh 是用户一定会开着的程序，所以让插件加载时顺手确保代理在跑：
- *   代理（0 显存）→ 网关（0 显存）→ 用到哪个模型才拉起哪个（空闲 5 分钟卸）。
- * 幂等：已经在跑就直接返回，不会起第二个。
- */
+/** 2026-12-14：叫醒代理的探测/拉起统一在 dist/features/wake-proxy.js（路径按仓库根推导）。 */
 async function ensureWakeProxy(ctx) {
-  const script = 'F:\\qqbot\\scripts\\llm-wake-proxy.mjs';
   try {
-    if (!__existsSync(script)) return;
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 1500);
-    try {
-      const r = await fetch('http://127.0.0.1:8080/wake/status', { signal: ac.signal });
-      if (r.ok) return; // 已经在跑
-    } finally {
-      clearTimeout(timer);
-    }
-    const { spawn } = await import('node:child_process');
-    spawn(process.execPath, [script], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    ctx.logger?.info?.('[dsh-qqbot-muu] 叫醒代理未运行，已拉起（8080/8081，0 显存）');
+    const m = await import('./dist/features/wake-proxy.js');
+    await m.ensureWakeProxy(ctx.logger);
   } catch (e) {
     ctx.logger?.warn?.(`[dsh-qqbot-muu] 叫醒代理启动失败：${e instanceof Error ? e.message : String(e)}`);
   }

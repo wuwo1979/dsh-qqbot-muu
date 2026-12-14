@@ -67,7 +67,6 @@ export const inputSchema = {
   message: { type: 'string', description: '指定评论文案（comment，可不填让 AI 写）' },
   intent: { type: 'string', description: '评论意图/角度（comment）' },
   tags: { type: 'string', description: 'comments_video 可选：逗号分隔标签，默认「评论区,热评,解说」' },
-  draftId: { type: 'string', description: '评论草稿 id（comment approve）' },
   rpid: { type: 'string', description: '要道歉的那条评论 rpid（apologize；comments/engage 可查）' },
   root: { type: 'string', description: 'apologize 可选：楼中楼的根评论 rpid' },
   reason: { type: 'string', description: '道歉原因（apologize，会写进评论和动态）' },

@@ -9,6 +9,8 @@
 # 缺了任何一个，`dsh plugin add dsh-qqbot-muu` 都会装不上（2026-10-26 市场审核打回的原因）
 !/index.js
 !/cordis.patch.yml
+!/settings-host.js
+!/voice-convert.mjs
 # 独立化（v0.1.3）新增底盘：entry.js 是 package.json main 指向的入口，
 # client/ 是浮窗 UI，dist/ 是运行时编译产物 —— 缺一个 `dsh plugin add` 从 git/npm 都装不上
 # （2026-11-01 CI「插件市场提交预检」打回：main 指向的 ./entry.js 不在仓库）
@@ -133,6 +135,7 @@ __pycache__/
 # 首跑流程文档要进仓库（/docs/ 整体忽略，单文件放行）
 !/docs/
 !/docs/publish-flow.md
+!/docs/README.md
 /data/
 
 # 桌宠形态运行时状态（2026-10-31）
