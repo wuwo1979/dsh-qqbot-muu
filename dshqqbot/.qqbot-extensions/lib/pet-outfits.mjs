@@ -23,6 +23,11 @@ const _cache = new Map(); // file → { mtimeMs, manifest }
 export function assetsRoot() {
   const env = String(process.env.QQBOT_ASSETS_ROOT || '').trim();
   if (env) return join(env, 'pet-outfits');
+  // 安装副本里 assets/ 不随 npm 包复制；优先按 config/repo-root.json 指回真仓库。
+  try {
+    const j = JSON.parse(String(readFileSync(join(REPO, 'config', 'repo-root.json'), 'utf8')));
+    if (j?.root && existsSync(join(String(j.root), 'assets', 'pet-outfits'))) return join(String(j.root), 'assets', 'pet-outfits');
+  } catch { /* 没有指针就 fallback */ }
   return join(REPO, 'assets', 'pet-outfits');
 }
 
