@@ -102,13 +102,31 @@ export function dshHome() {
 export const OUT_ROOT = join(PKG_ROOT, 'out');
 
 /**
+ * 可选的本机 Python 候选（2026-12-14）：把作者机器的 conda 路径从代码搬到
+ * 不入库的 config/local-python.json，既保留本机行为，又不把硬编码路径带进发布包。
+ * 文件格式：{ "candidates": ["E:/Anaconda/envs/ai25/python.exe"] }
+ */
+function localPythonCandidates() {
+    const out = [];
+    for (const root of [PKG_ROOT, REPO_ROOT]) {
+        try {
+            const j = JSON.parse(readFileSync(join(root, 'config', 'local-python.json'), 'utf8'));
+            if (Array.isArray(j?.candidates))
+                for (const c of j.candidates) if (typeof c === 'string' && c.trim()) out.push(c.trim());
+        }
+        catch { /* 没配置就用系统 python */ }
+    }
+    return out;
+}
+
+/**
  * Python 解释器候选（按顺序试，第一个存在的胜出）。
- * 表里保留作者机器的 conda 路径只是"存在才用"，别的用户机器上自动落到 python3 / python。
+ * 本机的 conda 路径放 config/local-python.json（不入库），别的用户机器上自动落到 python3 / python。
  * 想指定自己的解释器：设环境变量 QQBOT_PYTHON。
  */
 export function pythonCandidates(extra = []) {
     const env = String(process.env.QQBOT_PYTHON || '').trim();
-    const list = [env, ...extra, 'E:/Anaconda/envs/ai25/python.exe', 'python3', 'python'].filter(Boolean);
+    const list = [env, ...extra, ...localPythonCandidates(), 'python3', 'python'].filter(Boolean);
     return [...new Set(list)];
 }
 

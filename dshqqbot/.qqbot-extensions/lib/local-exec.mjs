@@ -44,7 +44,20 @@ function findRepoRoot() {
 }
 const REPO = findRepoRoot();
 const TRACE = process.env.QQBOT_TRACE_LOG || join(REPO, 'logs', 'turn-trace.jsonl');
-const PY = process.env.QQBOT_PY || (process.platform === 'win32' ? 'python' : 'python3');
+function pickPython() {
+  const env = String(process.env.QQBOT_PY || '').trim();
+  if (env) return env;
+  for (const root of [process.env.QQBOT_REPO_ROOT, process.env.QQBOT_ROOT, REPO].filter(Boolean)) {
+    try {
+      const j = JSON.parse(readFileSync(join(root, 'config', 'local-python.json'), 'utf8'));
+      for (const c of (Array.isArray(j?.candidates) ? j.candidates : [])) {
+        if (typeof c === 'string' && c && existsSync(c)) return c;
+      }
+    } catch { /* 没配置 */ }
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+const PY = pickPython();
 const TOOLKIT = process.env.QQBOT_TOOLKIT || join(REPO, 'scripts', 'ai-toolkit.py');
 
 /** 实测冷启（qwen4-35b-a3b-ud-fast，2026-12-08：45~70s）；判断"值不值得等"用它 */

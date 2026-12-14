@@ -3836,7 +3836,7 @@ try { ensureDockCss10() } catch (e) {}
       setInterval(refreshBadge, 20000)
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
-      var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
+      var state = { ns: '', pluginVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
       // 🗂 自定义目标分组(仿 QQ 分组): 2026-09-12 起**host 持久化**({dataRoot}/.qqbot/target-groups.json),
       // localStorage 只当秒开缓存 —— 这样 **AI 与主人共用同一份分组**(agent 侧 broadcast_send 可直接写分组名群发),
       // 顺带修掉"换个浏览器分组就没了"的老毛病。
@@ -5115,6 +5115,21 @@ try { ensureDockCss10() } catch (e) {}
           var _gp = (d.gpu.procs || []).map(function (p) { return esc(p.name) + ' ' + fmtMb(p.mem * 1024 * 1024) }).join(' · ')
           html += '<div class="dk-msg" style="line-height:1.6">🖥 整机显存 <b>' + fmtMb(d.gpu.used * 1024 * 1024) + '</b> / ' + fmtMb(d.gpu.total * 1024 * 1024) + (_gp ? '（' + _gp + '）' : '（当前没有进程占用）') + '</div>'
         }
+        // 温度/功耗/利用率：CPU 来自 LibreHardwareMonitor WMI，GPU 来自 nvidia-smi；读不到就整行不显示。
+        (function () {
+          var _cpu = d.cpu || {}
+          var _gpu = d.gpu || {}
+          var _hw = []
+          if (_cpu.tempC != null) _hw.push('🌡 CPU ' + Number(_cpu.tempC).toFixed(1) + '°C')
+          if (_gpu.tempC != null) _hw.push('🌡 GPU ' + Number(_gpu.tempC).toFixed(1) + '°C')
+          if (_gpu.powerW != null) _hw.push('⚡ GPU ' + Number(_gpu.powerW).toFixed(1) + 'W' + (_gpu.powerLimitW != null ? ' / ' + Number(_gpu.powerLimitW).toFixed(0) + 'W' : ''))
+          if (_gpu.utilPct != null) _hw.push('📈 GPU ' + Number(_gpu.utilPct).toFixed(0) + '%')
+          var _total = d.totalPowerW != null ? d.totalPowerW : (_gpu.powerW != null ? _gpu.powerW : null)
+          if (_total != null) {
+            _hw.push('<span title="' + (d.totalPowerW != null ? 'CPU Package + GPU 功耗估算' : 'CPU 功耗传感器未读到，这里只显示 GPU 功耗') + '">🔌 整机功耗≈ ' + Number(_total).toFixed(1) + 'W' + (d.totalPowerW == null ? '(GPU)' : '') + '</span>')
+          }
+          if (_hw.length) html += '<div class="dk-msg" style="line-height:1.6">' + _hw.join(' · ') + '</div>'
+        })()
         html += '<div class="q-sec"><summary>Ollama 挂在显存里（' + loaded.length + ' 个）—— TTS/游戏占的显存看上面整机一行</summary>'
         if (!loaded.length) {
           html += '<div class="dk-msg">没有模型在显存里（空闲，游戏可放心跑）</div>'
@@ -7965,6 +7980,14 @@ try { ensureDockCss10() } catch (e) {}
       function refreshAll() {
         loadGroups(); loadC2cs()
       }
+      function loadVersion() {
+        api('version').then(function (d) {
+          if (d && d.version) {
+            state.pluginVersion = String(d.version)
+            if (open) paintHead()
+          }
+        })
+      }
       function loadGroups() {
         state.groups = []
         var q = state.ns ? 'ns=' + encodeURIComponent(state.ns) : ''
@@ -8786,7 +8809,7 @@ try { ensureDockCss10() } catch (e) {}
         h.innerHTML = '<img src="data:image/png;base64,' + QQS_WHALE_B64 + '" alt="" style="width:22px;height:22px;border-radius:50%;object-fit:cover;flex:none;background:#e3f4ff"><span>小蓝 · 控制台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
           + '<span style="flex:1"></span>'
-          + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发 · v1101c4</span>'
+          + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发' + (state.pluginVersion ? ' · v' + esc(state.pluginVersion) : '') + '</span>'
           + '<button class="dk-btn" id="dk-full" title="全屏/还原">⛶</button>'
           + '<button class="dk-btn" id="dk-close" title="收回成球">➖</button>'
         var fb = h.querySelector('#dk-full')
@@ -11979,6 +12002,7 @@ try { ensureDockCss10() } catch (e) {}
         panel.innerHTML = '<div class="dk-h"></div><div class="dk-detect"></div><div class="dk-b"></div>'
         try { ensureDockGrip() } catch (eG) {}
         try { layoutPanel() } catch (eL) {}
+        loadVersion()
         paintHead(); paintDetect(); paintBody()
         if (state.tab === 'join') loadJoins()
         // 每次展开都重查当前 web 会话(跟随主人切换会话; 不打断已有手动选择)

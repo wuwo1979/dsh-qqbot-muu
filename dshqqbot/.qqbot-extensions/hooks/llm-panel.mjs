@@ -32,22 +32,35 @@ const MANUAL_PIN = 'manual';   // 浮窗手动钉住的 reason 名
  * 主人反馈"和实际无法匹配上"。nvidia-smi 拿整机视角，让 0 个也能看出显存去哪了。
  */
 // 2026-12-13：显存之外再加温度/功耗/利用率（主人要在浮窗里一眼看整机状态）。
-// CPU 温度走 LibreHardwareMonitor 的 WMI（装了才有），WMI 冷查 1~2s，结果缓存 20s 别拖慢轮询。
-let CPU_TEMP_CACHE = { at: 0, value: null };
-function cpuTempC() {
+// CPU 温度/功耗走 LibreHardwareMonitor 的 WMI（装了才有），WMI 冷查 1~2s，结果缓存 20s 别拖慢轮询。
+let CPU_INFO_CACHE = { at: 0, value: { tempC: null, powerW: null } };
+function cpuInfo() {
   const now = Date.now();
-  if (now - CPU_TEMP_CACHE.at < 20000) return CPU_TEMP_CACHE.value;
-  CPU_TEMP_CACHE.at = now;
-  let value = null;
+  if (now - CPU_INFO_CACHE.at < 20000) return CPU_INFO_CACHE.value;
+  CPU_INFO_CACHE.at = now;
+  let info = { tempC: null, powerW: null };
   try {
-    const ps = 'try { $s = Get-CimInstance -Namespace root/LibreHardwareMonitor -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq "Temperature" -and $_.Name -match "CPU" } | Sort-Object Value -Descending | Select-Object -First 1; if ($s) { [math]::Round([double]$s.Value, 1) } } catch {}';
+    const ps = 'try { $s = Get-CimInstance -Namespace root/LibreHardwareMonitor -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq "Temperature" -or $_.SensorType -eq "Power" } | Select-Object SensorType,Name,Value | ConvertTo-Json -Compress; if (-not $s) { "[]" } else { $s } } catch { "[]" }';
     const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 5000, encoding: 'utf8', windowsHide: true });
-    const v = parseFloat(String((r && r.stdout) || '').trim());
-    if (Number.isFinite(v) && v > 0 && v < 130) value = v;
-  } catch { value = null; }
-  CPU_TEMP_CACHE.value = value;
-  return value;
+    const raw = String((r && r.stdout) || '').trim();
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const rows = Array.isArray(parsed) ? parsed : [parsed];
+      const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+      const temps = rows
+        .filter((x) => String(x?.SensorType || '') === 'Temperature' && !/gpu/i.test(String(x?.Name || '')) && /(cpu|core|tctl|tdie|package)/i.test(String(x?.Name || '')))
+        .map((x) => num(x.Value)).filter((n) => n !== null && n > 0 && n < 130);
+      const powers = rows
+        .filter((x) => String(x?.SensorType || '') === 'Power' && !/gpu/i.test(String(x?.Name || '')) && /(cpu|package|system|total)/i.test(String(x?.Name || '')))
+        .map((x) => num(x.Value)).filter((n) => n !== null && n > 0 && n < 1500);
+      if (temps.length) info.tempC = Math.round(Math.max(...temps) * 10) / 10;
+      if (powers.length) info.powerW = Math.round(Math.max(...powers) * 10) / 10;
+    }
+  } catch { info = { tempC: null, powerW: null }; }
+  CPU_INFO_CACHE.value = info;
+  return info;
 }
+function cpuTempC() { return cpuInfo().tempC; }
 
 function gpuInfo() {
   try {
@@ -287,6 +300,10 @@ export async function run(env = {}) {
             const up = snap.loaded !== undefined;   // ps 失败时 loaded 是 []，但 ok 才可靠
             let ollamaUp = false;
             try { ollamaUp = (await ps(cfg.baseUrl)).ok; } catch { ollamaUp = false; }
+            const cpu = cpuInfo();
+            const gpu = gpuInfo();
+            const hasCpuPower = Number.isFinite(cpu.powerW) && Number.isFinite(gpu.powerW);
+            const totalPowerW = hasCpuPower ? Math.round((cpu.powerW + gpu.powerW) * 10) / 10 : null;
             send(200, {
               ok: true,
               ollamaUp,
@@ -299,8 +316,10 @@ export async function run(env = {}) {
                 pinnedKeepAlive: residency.pinnedKeepAlive || '10m',
               },
               ...snap,
-              gpu: gpuInfo(),   // [qqbot-mod] gpu-probe：整机显存视角
-              cpu: { tempC: cpuTempC() },   // 2026-12-13：CPU 温度（LibreHardwareMonitor 才有）
+              gpu,   // [qqbot-mod] gpu-probe：整机显存视角 + 温度/功耗/利用率
+              cpu,   // CPU 温度/功耗（LibreHardwareMonitor 才有）
+              totalPowerW,   // CPU Package + GPU 功耗之和；没有 CPU 传感器时为 null
+              totalPowerEstimated: totalPowerW !== null,
             });
           } catch (e) {
             send(500, { ok: false, error: String((e && e.message) || e) });

@@ -67,18 +67,31 @@ function doctor() {
     ok(`语法 ${f}`, r.status === 0, r.status === 0 ? '' : String(r.stderr || '').slice(0, 200))
   }
 
-  // 5) DSH 安装副本里的注册表不能是空表（旧版本 sync 漏了这一份）
-  const prof = join(process.env.APPDATA || '', 'dsh-desktop', 'harness', 'profiles', 'web', 'node_modules', '.pnpm')
+  // 5) DSH 所有 profile 的安装副本：版本必须等于仓库版本、模型注册表不能空
+  //    （2026-12-14 实测：运行的是 desktop，sync 却只覆盖了 web，副本停在 0.1.18）
+  const profilesRoot = join(process.env.APPDATA || '', 'dsh-desktop', 'harness', 'profiles')
+  const repoVersion = String(readJson(join(ROOT, 'package.json'))?.version || '')
+  const copies = []
   try {
-    const hit = readdirSync(prof).filter((x) => x.startsWith('dsh-qqbot-muu@')).sort().pop()
-    if (hit) {
-      const copyReg = join(prof, hit, 'node_modules', 'dsh-qqbot-muu', 'config', 'models.registry.json')
-      const st = existsSync(copyReg) ? statSync(copyReg) : null
-      const cj = st ? readJson(copyReg) : null
-      const cn = (cj && Array.isArray(cj.models)) ? cj.models.length : 0
-      ok('安装副本注册表', cn > 0, st ? `${cn} 个模型 · ${fmtMB(st.size)}` : '副本里没有 config/models.registry.json（跑 node scripts/flows.mjs sync）')
-    } else ok('安装副本注册表', true, '没检测到 DSH web profile（可能不是本机运行）')
-  } catch { ok('安装副本注册表', true, '跳过（读不到 profile 目录）') }
+    for (const name of readdirSync(profilesRoot)) {
+      const pnpm = join(profilesRoot, name, 'node_modules', '.pnpm')
+      if (!existsSync(pnpm)) continue
+      for (const hit of readdirSync(pnpm).filter((x) => x.startsWith('dsh-qqbot-muu@'))) {
+        copies.push({ profile: name, hit, dir: join(pnpm, hit, 'node_modules', 'dsh-qqbot-muu') })
+      }
+    }
+  } catch { /* 没有 profiles 就跳过 */ }
+  if (!copies.length) ok('安装副本', true, '没检测到 DSH 插件副本（可能不是本机运行）')
+  for (const c of copies) {
+    const copyVer = String(readJson(join(c.dir, 'package.json'))?.version || '')
+    const copyReg = join(c.dir, 'config', 'models.registry.json')
+    const st = existsSync(copyReg) ? statSync(copyReg) : null
+    const cj = st ? readJson(copyReg) : null
+    const cn = (cj && Array.isArray(cj.models)) ? cj.models.length : 0
+    ok(`安装副本 ${c.profile}/${c.hit.slice('dsh-qqbot-muu@'.length, 'dsh-qqbot-muu@'.length + 8)}`,
+      copyVer === repoVersion && cn > 0,
+      `v${copyVer || '?'}${copyVer === repoVersion ? '' : '（仓库 v' + repoVersion + '，跑 node scripts/sync-plugin-copies.mjs）'} · ${st ? cn + ' 个模型' : '缺 models.registry.json'}`)
+  }
 
   // 6) 产出目录约定
   for (const d of ['out/image', 'out/video', 'out/audio', 'out/pet-skins']) {

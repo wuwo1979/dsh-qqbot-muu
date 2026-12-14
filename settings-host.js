@@ -44,6 +44,21 @@ import { getStickerStore } from 'dsh-qqbot-muu/sticker-store';
 import { getScheduleStore } from 'dsh-qqbot-muu/schedule-store';
 
 export const name = 'qqbot-settings';
+/** 浮窗右上角版本戳：永远读包内 package.json，别在客户端写死构建号。 */
+const PLUGIN_VERSION = (() => {
+  try { return String(JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')).version || 'unknown'); }
+  catch { return 'unknown'; }
+})();
+function localPythonCandidates() {
+  const out = [];
+  for (const root of [__repoRoot(), process.cwd()]) {
+    try {
+      const j = JSON.parse(readFileSync(join(root, 'config', 'local-python.json'), 'utf8'));
+      if (Array.isArray(j?.candidates)) for (const c of j.candidates) if (typeof c === 'string' && c.trim()) out.push(c.trim());
+    } catch { /* 没配置 */ }
+  }
+  return out;
+}
 /**
  * 服务依赖(2026-09-10 排查修复): 只声明必备的 settings/webServer。
  * ⚠️ 曾声明 ['settings','webServer','agentPresets'] —— cordis 对 inject 声明的服务是
@@ -645,6 +660,9 @@ export function apply(ctx) {
     }
   } catch { /* 断言失败不影响装载 */ }
   // ── 临时诊断(排查"设置读取失败"): settings 服务可用性 + 已注册命名空间 ──
+  route(ctx, 'GET', '/api/qqbot-settings/version', async (_req, res) => {
+    writeJson(res, 200, { ok: true, version: PLUGIN_VERSION });
+  });
   route(ctx, 'GET', '/api/qqbot-settings/_debug', async (_req, res) => {
     try {
       const hasSettings = !!ctx.settings;
@@ -3485,6 +3503,7 @@ function editPrompt(id){
     const script = join(repoRootOf(), 'scripts', 'qq-whitelist.py');
     if (!existsSync(script)) return writeJson(res, 404, { ok: false, error: '找不到 scripts/qq-whitelist.py' });
     const py = String(process.env.QQBOT_PYTHON || process.env.QQBOT_PY || '').trim()
+      || localPythonCandidates().find((p) => existsSync(p))
       || (process.platform === 'win32' ? 'python' : 'python3');
     try {
       const child = spawn(py, [script, '--headless'], { windowsHide: true, stdio: 'ignore' });
@@ -4633,7 +4652,7 @@ function extCfgPath(root, which) {
     const script = modelsScriptPath();
     if (!existsSync(script)) return null;
     const envPy = String(process.env.QQBOT_PYTHON || process.env.QQBOT_PY || '').trim();
-    const cands = [envPy, 'python3', 'python'].filter((p, i, a) => p && a.indexOf(p) === i);
+    const cands = [envPy, ...localPythonCandidates(), 'python3', 'python'].filter((p, i, a) => p && a.indexOf(p) === i);
     const root = resolveModelsRoot();
     for (const py of cands) {
       try {

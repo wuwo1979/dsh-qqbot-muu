@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.1.29 — 2026-12-14
+
+### 修了什么（浮窗版本 / 本地模型硬件状态）
+- **浮窗右上角版本戳一直是写死的 `v1101c4`**：那是桌宠页的缓存号，跟插件版本无关。现在宿主新增 `GET /api/qqbot-settings/version`，直接读包内 `package.json`，浮窗 header 显示真实版本（如 `v0.1.29`）。
+- **本地模型页没有显示 CPU/GPU 温度、功耗**：`llm-status` 后端早已返回 `gpu.tempC/powerW/powerLimitW/utilPct` 和 `cpu.tempC`，但客户端只渲染了显存。现在浮窗本地模型页显示：
+  - CPU 温度、GPU 温度、GPU 功耗/功耗墙、GPU 利用率；
+  - 整机功耗≈（CPU Package + GPU 之和；没有 CPU 功耗传感器时明确标 `(GPU)`，不冒充整机）。
+- **CPU 功耗读取**：LibreHardwareMonitor WMI 一次查询同时取 Temperature/Power，20 秒缓存；读不到就返回 null，不拖慢轮询。
+- **桌面副本一直没同步到（本次最关键的环境问题）**：`sync-plugin-copies` 只跟 `node_modules/dsh-qqbot-muu` 的 realpath 走，desktop 的该入口指向 web 副本，于是 desktop 自己 `.pnpm` 里的副本一直停在 **0.1.18**；运行实例看到的旧界面、旧功能和错误版本都来自这里。现在同步脚本会更新所有 profile 的所有 `.pnpm` 副本；`npm run doctor` 也会逐个核对版本与模型注册表。
+- `/bot-help` 的页脚版本从写死 `v0.1.0` 改为真实 `PLUGIN_VERSION`。
+
+### 测试
+- 新增 `selftest-ui-contract.mjs`（6 项）：浮窗版本必须走 `/version`、不能再出现 `v1101c4`、本地模型 CPU/GPU 温度/功耗/总功耗链路必须接通、安装副本必须遍历全部 `.pnpm`。
+- 本地 CI 与 GitHub Actions 都接入这项契约测试；`npm run doctor` 会直接指出过期副本（本次实测 desktop 0.1.18 vs 仓库）。
+
 ## 0.1.28 — 2026-12-14
 
 ### 修了什么（静态审计 + 运行时回归）

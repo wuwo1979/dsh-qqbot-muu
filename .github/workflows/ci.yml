@@ -41,3 +41,6 @@ jobs:
 
       - name: 自测（网关生命周期 / timer 泄漏）
         run: node scripts/selftest-lifecycle.mjs
+
+      - name: 自测（浮窗版本 / 硬件状态契约）
+        run: node scripts/selftest-ui-contract.mjs

@@ -112,18 +112,24 @@ const PAIRS = [
  * 所以优先按软链真实指向定位目标；拿不到再退回 .pnpm 目录。
  */
 function packageTargets(PROF, prefix) {
+  const out = []
   if (prefix === 'dsh-qqbot-muu@') {
     const link = join(PROF, 'node_modules', 'dsh-qqbot-muu')
     try {
       const real = realpathSync(link)
-      return [dirname(real)]
+      out.push(dirname(real))
     } catch { /* 不是软链/不存在 */ }
   }
   const pnpm = join(PROF, 'node_modules', '.pnpm')
-  if (!existsSync(pnpm)) return []
-  const hit = readdirSync(pnpm).filter((x) => x.startsWith(prefix)).sort().pop()
-  if (!hit) return []
-  return [join(pnpm, hit, 'node_modules')]
+  if (existsSync(pnpm)) {
+    for (const hit of readdirSync(pnpm).filter((x) => x.startsWith(prefix))) {
+      out.push(join(pnpm, hit, 'node_modules'))
+    }
+  }
+  // 去重：desktop 的 node_modules 入口可能是指向 web/.pnpm 的 Junction，
+  // 但 desktop 自己的 .pnpm 还有一份旧副本（2026-12-14 实测 0.1.18），
+  // 只按 realpath 同步会漏掉它 → 重启后仍跑旧代码。两份都同步才稳。
+  return [...new Set(out.map((p) => p.replace(/\\/g, '/')))]
 }
 
 let bad = 0
