@@ -3846,8 +3846,24 @@ export function ensureExtToolsGlobal(globalCtx) {
                         extGlobDiag('SKIP illegal global name: ' + full);
                         continue;
                     }
-                    if (reg.has(full))
-                        continue;
+                    const prevGlobal = reg.get(full);
+                    if (prevGlobal) {
+                        // 旧版注册表里存的是 disposer 函数；新版存 { dispose, mtime }。
+                        // 文件没改（同 mtime）就跳过；改了就先注销旧工具再注册新的，
+                        // 这样 expose:all 的扩展工具也能热更新，不会被"先注册者赢"永久钉死。
+                        const prevMtime = typeof prevGlobal === 'object' && prevGlobal !== null
+                            ? Number(prevGlobal.mtime || 0)
+                            : -1;
+                        if (prevMtime === Number(def.mtime || 0))
+                            continue;
+                        try {
+                            const dispose = typeof prevGlobal === 'function' ? prevGlobal : prevGlobal.dispose;
+                            if (typeof dispose === 'function')
+                                dispose();
+                        }
+                        catch { /* 旧句柄已失效 */ }
+                        reg.delete(full);
+                    }
                     try {
                         const tool = defineTool({
                             name: full,
@@ -3924,7 +3940,7 @@ export function ensureExtToolsGlobal(globalCtx) {
                         });
                         const d = toolsObj.register.call(toolsObj, tool);
                         if (typeof d === 'function')
-                            reg.set(full, d);
+                            reg.set(full, { dispose: d, mtime: Number(def.mtime || 0) });
                         extGlobDiag('OK registered ' + full);
                         extDiag('[extglob] 全局注册 ' + full);
                         gctx.logger?.info?.('[channel-tools] 扩展工具已暴露给全部会话: ' + full);

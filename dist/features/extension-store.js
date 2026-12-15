@@ -173,6 +173,8 @@ export async function loadExtensionTools(cwd, logger) {
             const mod = await import(url);
             const def = normalizeToolModule(mod, f, logger);
             if (def) {
+                // 记录 mtime，供全局工具注册表判断是否需要热替换（同名工具不能永远命中旧缓存）。
+                def.mtime = Number(fileVersion(abs)) || 0;
                 out.push(def);
                 logger.info(`[ext-tool] 已加载扩展工具: ${f} → ${def.name}`);
             }
