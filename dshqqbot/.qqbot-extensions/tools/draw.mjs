@@ -66,7 +66,20 @@ const SIZES = {
 
 async function sendImage(env, path) {
   const caps = env?.caps;
-  if (!caps) return { sent: false, why: '没有 caps（宿主没给能力包）' };
+  if (!caps) {
+    // 全局 expose:'all' 工具的历史缺口：旧宿主只给 env.qq，不给 caps。
+    // 能用 QQ 账号包发就自己发，别让图白画了。
+    try {
+      const rt = env?.replyTarget;
+      const id = rt?.targetId ?? rt?.openid ?? rt?.peerId ?? rt?.id;
+      const scope = rt?.scope ?? 'group';
+      if (id && typeof env?.qq?.sendImage === 'function') {
+        const ok = await env.qq.sendImage(scope, id, path);
+        if (ok !== false) return { sent: true, how: 'qq.sendImage' };
+      }
+    } catch { /* 走下面的原错误 */ }
+    return { sent: false, why: '没有 caps（宿主没给能力包）' };
+  }
   try {
     if (typeof caps.image === 'function') {
       const r = await caps.image(path);
