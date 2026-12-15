@@ -3889,10 +3889,32 @@ export function ensureExtToolsGlobal(globalCtx) {
                                     }
                                 }
                                 catch { /* ignore */ }
+                                // 全局工具（expose:'all'）以前只给 env.qq，不给 caps，导致 draw 这类
+                                // 需要“直接发回当前会话”的扩展工具每次都报“没有 caps”。补齐能力包，
+                                // 仅在本次调用确实来自 QQ 会话（有 sender + replyTarget）时注入。
+                                try {
+                                    const capSender = env.sender ?? pack?.sender;
+                                    if (capSender && env.replyTarget) {
+                                        env.caps = makeExtCaps({
+                                            dataRoot: inst.dataRoot,
+                                            logger: gctx.logger,
+                                            appId: pack?.appId,
+                                            appSecret: pack?.appSecret,
+                                            owners: pack?.owners,
+                                            sender: capSender,
+                                            replyTarget: env.replyTarget,
+                                            actorOpenid: env.replyTarget?.openid,
+                                            selfName: def.name,
+                                            kind: 'tools',
+                                            kernel: globalCtx,
+                                        });
+                                    }
+                                }
+                                catch { /* 能力包失败不挡工具本体 */ }
                                 try {
                                     const r = await def.run(args, env);
                                     if (r && typeof r === 'object')
-                                        return { ok: r.ok === true, msg: String(r.msg ?? 'done') };
+                                        return { ok: r.ok === true, msg: String(r.msg ?? r.message ?? r.error ?? 'done') };
                                     return { ok: true, msg: r === undefined || r === null ? 'done' : String(r) };
                                 }
                                 catch (err) {

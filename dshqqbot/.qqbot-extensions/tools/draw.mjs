@@ -43,7 +43,8 @@ import { loadConfig, draw, translatePrompt, status, dataRootOf } from '../lib/dr
 export const name = 'draw';
 
 export const description =
-  '画一张图并发到当前会话（本地 SD1.5，512px，约 5 秒；有人明确要求画图/画画时才用）。' +
+  '画一张图并发到当前会话（本地 ComfyUI；默认用 flux-balanced 快速档，约 30~60 秒；' +
+  '有人明确要求画图/画画时才用。想要更高画质可传 profile=flux-hq，但冷启动可能较慢）。' +
   '画她自己的时候，prompt 里带上外形：圆脸、深蓝紫波浪长发、白色褶边头箍配蓝蝴蝶结、深蓝白女仆裙、身后鲸尾。';
 
 export const inputSchema = {
@@ -120,7 +121,9 @@ export async function run(args, env) {
   } catch { /* 翻译抛错就用原文 */ }
 
   // 档位：不填走 draw-config 的 activeProfile；填了就只切这一次（尺寸也交给该档，别用 512 覆盖 1024）
-  const useProfile = String(args?.profile || '').trim();
+  // 默认走快速档：旧默认 flux-hq 冷启动 + 二采经常超过工具调用时限，
+  // 群里会只看到“失败: done”。需要画质时显式传 profile=flux-hq。
+  const useProfile = String(args?.profile || '').trim() || 'flux-balanced';
   const drawOpts = {};
   if (useProfile) drawOpts.profile = useProfile;
   if (!useProfile || args?.size) {
