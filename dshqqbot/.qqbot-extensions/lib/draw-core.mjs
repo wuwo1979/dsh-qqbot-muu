@@ -42,7 +42,7 @@ const __repoRoot = (() => {
  *
  * 配置：`{dataRoot}/.qqbot-extensions/draw-config.json`
  */
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -567,6 +567,44 @@ async function drawComfy(text, opts, c, out) {
   }
 }
 
+/** 读一次本机 GPU 状态；读不到返回 null（不影响出图，只影响保护判断）。 */
+function gpuSnapshot() {
+  try {
+    const line = execFileSync('nvidia-smi', [
+      '--query-gpu=temperature.gpu,utilization.gpu,memory.used,memory.total',
+      '--format=csv,noheader,nounits',
+    ], { encoding: 'utf8', timeout: 5000, windowsHide: true }).trim().split(/\r?\n/)[0] || '';
+    const [temp, util, used, total] = line.split(',').map((x) => Number(String(x).trim()));
+    if (!Number.isFinite(temp)) return null;
+    return { temp, util: Number.isFinite(util) ? util : 0, used, total };
+  } catch { return null; }
+}
+
+/** 从 ComfyUI history 里取真正的执行错误；有错误就不要傻等到超时。 */
+function comfyHistoryError(hist) {
+  if (!hist) return '';
+  const st = hist.status || {};
+  if (st.status_str !== 'error' && st.status_str !== 'failed') return '';
+  const msgs = Array.isArray(st.messages) ? st.messages : [];
+  for (const m of msgs) {
+    if (!Array.isArray(m)) continue;
+    if (m[0] === 'execution_error' && m[1] && typeof m[1] === 'object') {
+      return String(m[1].exception_message || m[1].type || 'execution_error').slice(0, 300);
+    }
+  }
+  return 'execution_error';
+}
+
+/** 任务还在 ComfyUI 队列里吗？true/false；查询失败返回 null（不要据此误杀任务）。 */
+async function comfyQueueHas(base, pid) {
+  try {
+    const q = await fetch(base + '/queue', { signal: AbortSignal.timeout(4000) }).then((r) => r.json());
+    const all = [...(Array.isArray(q?.queue_running) ? q.queue_running : []),
+      ...(Array.isArray(q?.queue_pending) ? q.queue_pending : [])];
+    return all.some((row) => JSON.stringify(row).includes(pid));
+  } catch { return null; }
+}
+
 async function drawComfyOnce(text, opts, c, out, credit) {
   const base = comfyBase(c);
   const ready = await ensureComfy(c);
@@ -603,22 +641,75 @@ async function drawComfyOnce(text, opts, c, out, credit) {
     return { ok: false, reason: 'comfy-request-failed: ' + (e instanceof Error ? e.message : String(e)) };
   }
 
-  const deadline = t0 + num(c.timeoutMs, 180000);
+  // 高画质档（尤其 Qwen-Image）跑几分钟是正常的：不能按固定墙钟时间判死。
+  // 只要 ComfyUI 任务还在队列里、GPU 温度/负载正常，就继续等；
+  // 真正的失败只来自：ComfyUI 返回执行错误、任务从队列消失、GPU 持续过热/异常。
+  // hardTimeoutMs 只是防无限挂死的极端保护，默认 3 小时，远高于正常出图时间。
+  const hardDeadline = t0 + Math.max(600000, num(c.hardTimeoutMs, 10800000));
+  const warnTemp = num(c.gpuTempWarn, 80);
+  const abortTemp = num(c.gpuTempAbort, 88);
+  const hotAbortMs = Math.max(10000, num(c.gpuHotAbortMs, 30000));
   let img = null;
-  while (Date.now() < deadline && !img) {
+  let lastQueueAt = 0;
+  let inQueue = null;
+  let absentSince = 0;
+  let lastGpuAt = 0;
+  let lastGpu = null;
+  let hotSince = 0;
+  while (Date.now() < hardDeadline && !img) {
     await sleep(1200);
+    let hist = null;
     try {
       const r = await fetch(base + '/history/' + pid);
       const j = await r.json();
-      const hist = j?.[pid];
+      hist = j?.[pid] || null;
       const outs = (hist && hist.outputs) || {};
       for (const node of Object.keys(outs)) {
         const arr = outs[node]?.images;
         if (Array.isArray(arr) && arr[0]?.filename) { img = arr[0]; break; }
       }
-    } catch { /* 继续轮询 */ }
+      const err = comfyHistoryError(hist);
+      if (err && !img) return { ok: false, reason: 'comfy-error: ' + err };
+    } catch { /* 暂时读不到 history，继续轮询 */ }
+    if (img) break;
+
+    // 队列状态：任务还在 running/pending 就绝不能按“等了多久”判失败。
+    if (Date.now() - lastQueueAt >= 5000) {
+      lastQueueAt = Date.now();
+      inQueue = await comfyQueueHas(base, pid);
+      if (inQueue === false && !hist) {
+        if (!absentSince) absentSince = Date.now();
+        if (Date.now() - absentSince > 60000) {
+          return { ok: false, reason: 'comfy-lost: prompt not in queue and no history' };
+        }
+      } else {
+        absentSince = 0;
+      }
+    }
+
+    // GPU 负载 + 温度联合判断：温度高但负载低可能是刚跑完/缓存还没释放，不误杀；
+    // 持续高温且负载高才中止。读不到 GPU 状态时不因此判失败。
+    if (Date.now() - lastGpuAt >= 5000) {
+      lastGpuAt = Date.now();
+      lastGpu = gpuSnapshot();
+      if (lastGpu) {
+        const hot = lastGpu.temp >= abortTemp + 5
+          || (lastGpu.temp >= abortTemp && lastGpu.util >= 20)
+          || (lastGpu.temp >= warnTemp && lastGpu.util >= 95 && lastGpu.temp >= abortTemp - 2);
+        if (hot) {
+          if (!hotSince) hotSince = Date.now();
+          if (Date.now() - hotSince >= hotAbortMs) {
+            return { ok: false, reason: `gpu-hot: temp=${lastGpu.temp}C util=${lastGpu.util}%` };
+          }
+        } else {
+          hotSince = 0;
+        }
+      }
+    }
   }
-  if (!img) return { ok: false, reason: 'comfy-timeout(' + (Date.now() - t0) + 'ms)' };
+  if (!img) {
+    return { ok: false, reason: 'comfy-max-wait(' + (Date.now() - t0) + 'ms)' };
+  }
 
   try {
     const q = new URLSearchParams({ filename: img.filename, subfolder: img.subfolder || '', type: img.type || 'output' });

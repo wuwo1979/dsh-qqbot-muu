@@ -1,4 +1,6 @@
 import { existsSync as __existsSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 const __repoRoot = (() => {
   let cached = ''
   const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
@@ -43,17 +45,18 @@ import { loadConfig, draw, translatePrompt, status, dataRootOf } from '../lib/dr
 export const name = 'draw';
 
 export const description =
-  '画一张图并发到当前会话（本地 ComfyUI；默认用 flux-balanced 快速档，约 30~60 秒；' +
-  '有人明确要求画图/画画时才用。想要更高画质可传 profile=flux-hq，但冷启动可能较慢）。' +
+  '画一张图并发到当前会话（本地 ComfyUI，高质量档；默认按 draw-config 的档位，' +
+  '高画质任务会后台继续生成，画好自动发，不会因为耗时长就判定失败）。' +
+  '有人明确要求画图/画画时才用。' +
   '画她自己的时候，prompt 里带上外形：圆脸、深蓝紫波浪长发、白色褶边头箍配蓝蝴蝶结、深蓝白女仆裙、身后鲸尾。';
 
 export const inputSchema = {
-  prompt: { type: 'string', required: true, description: '想画什么（中文就行，会翻成英文）' },
+  prompt: { type: 'string', required: true, description: '想画什么（中文就行；Qwen 档直接用中文原词）' },
   size: { type: 'string', enum: ['square', 'wide', 'tall'], description: '画幅：square 方/wide 横/tall 竖（默认 square）' },
   profile: {
     type: 'string',
-    description: '档位（可选，只影响这一次）：不填=用配置里的默认档（krea≈90 秒）；'
-      + 'qwen-image=最强画质（Qwen-Image-2512，1024×1024，约 7~8 分钟，只有对方明确要"高质量/认真画"时才用）；'
+    description: '档位（可选，只影响这一次）：不填=用配置里的默认档（高画质）；'
+      + 'qwen-image=最强画质（Qwen-Image-2512，1024×1024，约 7~8 分钟；对方要高质量/认真画时用）；'
       + 'flux-hq=FLUX krea 画质档；flux-balanced=快档约 40~60 秒；flux-draft=草稿约 20 秒',
   },
 };
@@ -99,6 +102,25 @@ async function sendImage(env, path) {
   return { sent: false, why: 'caps.image 返回 false（sender/目标缺失或上传失败）' };
 }
 
+async function sendText(env, text) {
+  try {
+    if (env?.caps?.text) {
+      const r = await env.caps.text(text);
+      if (r !== false) return true;
+    }
+  } catch { /* 走 qq 账号包兜底 */ }
+  try {
+    const rt = env?.replyTarget;
+    const id = rt?.targetId ?? rt?.openid ?? rt?.peerId ?? rt?.id;
+    const scope = rt?.scope ?? 'group';
+    if (id && typeof env?.qq?.sendText === 'function') {
+      await env.qq.sendText(scope, id, text);
+      return true;
+    }
+  } catch { /* 通知失败不重试 */ }
+  return false;
+}
+
 export async function run(args, env) {
   const root = String(env?.caps?.dataRoot || process.env.QQBOT_MEMORY_DATA_ROOT || __repoRoot() + "/dshqqbot");
   const cfg = loadConfig(root);
@@ -114,34 +136,83 @@ export async function run(args, env) {
   const sizeKey = String(args?.size || 'square');
   const size = SIZES[sizeKey] || SIZES.square;
 
-  // 中文 → 英文（sd-turbo 的文本编码器只认英文）
+  // 档位：不填走 draw-config 的 activeProfile；填了只切这一次。
+  // Qwen-Image 原生懂中文，而且牌子上要写中文，绝不能先翻译成英文。
+  let useProfile = String(args?.profile || '').trim();
+  let effectiveProfile = useProfile || String(cfg.activeProfile || '');
+  let isQwen = /qwen/i.test(effectiveProfile);
+
+  // 中文 → 英文（FLUX 的文本编码器只认英文）；Qwen 原样保留中文
   let prompt = prompt0;
   let translated = false;
   const isZh = /[\u4e00-\u9fa5]/.test(prompt0);
-  try {
-    const tr = await translatePrompt(prompt0, cfg);
-    if (tr.ok && tr.prompt) {
-      prompt = tr.prompt;
-      translated = tr.translated === true;
-    } else if (isZh) {
-      // 翻译不出来就别硬画：中文喂给 sd-turbo 只会出一张糊图，白烧 2 秒 + 显存
-      return {
-        ok: false,
-        error: '中文描述没能翻成英文，画不出来（' + (tr.reason || '?') + '）',
-        hint: '让她换个更具体的说法（"画一个戴帽子的鲸鱼娘"），或者直接用英文短句描述；别硬画，硬画出来的图是糊的。',
-      };
+  if (!isQwen && isZh) {
+    let ok = false;
+    try {
+      const tr = await translatePrompt(prompt0, cfg);
+      if (tr.ok && tr.prompt) {
+        prompt = tr.prompt;
+        translated = tr.translated === true;
+        ok = true;
+      }
+    } catch { /* 下面走 Qwen 兜底 */ }
+    if (!ok) {
+      // 中文翻译器没拉起来时，不画糊图、也不判失败：直接切到原生中文的 Qwen 高质量档。
+      useProfile = 'qwen-image';
+      effectiveProfile = 'qwen-image';
+      isQwen = true;
+      prompt = prompt0;
+      translated = false;
     }
-  } catch { /* 翻译抛错就用原文 */ }
+  }
 
-  // 档位：不填走 draw-config 的 activeProfile；填了就只切这一次（尺寸也交给该档，别用 512 覆盖 1024）
-  // 默认走快速档：旧默认 flux-hq 冷启动 + 二采经常超过工具调用时限，
-  // 群里会只看到“失败: done”。需要画质时显式传 profile=flux-hq。
-  const useProfile = String(args?.profile || '').trim() || 'flux-balanced';
   const drawOpts = {};
   if (useProfile) drawOpts.profile = useProfile;
-  if (!useProfile || args?.size) {
+  const highQualityProfile = /qwen|flux-hq/i.test(effectiveProfile);
+  if (!effectiveProfile || (args?.size && !highQualityProfile)) {
     drawOpts.width = size.width;
     drawOpts.height = size.height;
+  }
+
+  // 高画质任务本来就要几分钟，不能因为工具调用等待上限把它判死。
+  // 放到后台继续跑，画完用同一个会话的 caps/qq 直接发图。
+  const longJob = /qwen-image|qwen|flux-hq|flux-dev8|dev8/i.test(effectiveProfile);
+  if (longJob) {
+    const jobId = 'draw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    const jobsDir = join(root, '.qqbot', 'draw-jobs');
+    const save = (rec) => {
+      try {
+        mkdirSync(jobsDir, { recursive: true });
+        writeFileSync(join(jobsDir, jobId + '.json'), JSON.stringify(rec, null, 2), 'utf8');
+      } catch { /* 状态文件失败不影响出图 */ }
+    };
+    save({ id: jobId, status: 'running', profile: effectiveProfile, startedAt: Date.now(), prompt: prompt0 });
+    const work = (async () => {
+      try {
+        const r = await draw(prompt, drawOpts, cfg);
+        if (!r.ok) {
+          save({ id: jobId, status: 'failed', profile: effectiveProfile, error: String(r.reason || '?'), finishedAt: Date.now() });
+          await sendText(env, '这张没画成，本鲸等下再试。');
+          return;
+        }
+        const sent = await sendImage(env, r.path);
+        save({
+          id: jobId, status: 'completed', profile: effectiveProfile, path: r.path,
+          ms: r.ms, seed: r.seed, bytes: r.bytes, sent: sent.sent,
+          finishedAt: Date.now(),
+        });
+      } catch (e) {
+        save({ id: jobId, status: 'failed', profile: effectiveProfile, error: e instanceof Error ? e.message : String(e), finishedAt: Date.now() });
+        await sendText(env, '这张没画成，本鲸等下再试。');
+      }
+    })();
+    work.catch(() => {});
+    return {
+      ok: true,
+      pending: true,
+      job_id: jobId,
+      msg: `开始画了（${effectiveProfile || cfg.activeProfile || '默认档'}），这张画质高、会跑得久一点，画好自动发到当前会话，不用催。`,
+    };
   }
   const r = await draw(prompt, drawOpts, cfg);
   if (!r.ok) {
