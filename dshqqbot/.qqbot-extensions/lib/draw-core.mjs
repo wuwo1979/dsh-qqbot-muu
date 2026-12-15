@@ -70,7 +70,7 @@ export const DEFAULTS = {
   comfyT5: 't5-v1_1-xxl-encoder-Q5_K_M.gguf',
   comfyVae: 'ae.safetensors',
   comfySteps: 4,
-  /** 架构：flux(默认，UnetLoaderGGUF+DualCLIPLoader) | qwen(Qwen-Image-2512，CLIPLoader type=qwen_image) */
+  /** 架构：flux(UnetLoaderGGUF+DualCLIPLoader) | qwen(Qwen-Image-2512，CLIPLoader type=qwen_image) | krea2(Krea 2 Turbo FP8，UNETLoader) */
   comfyArch: 'flux',
   /** qwen 档的文本塔与 CFG/Shift（flux 档不用这几个键） */
   comfyTe: '',
@@ -87,8 +87,10 @@ export const DEFAULTS = {
   steps: 24,
   /** CFG：SD1.5 用 7；turbo/lcm 类模型由服务端强制 0 */
   cfg: 7,
-  /** 画风后缀（拼在英文 prompt 后面） */
-  styleSuffix: ', anime illustration, best quality, clean line art, soft lighting, cute, highly detailed face',
+  /** 画风锚点：固定放在 prompt 最前面。默认对齐工作流样张的 Krea2 日系线稿+硬赛璐璐风格。 */
+  stylePrefix: 'Render everything in a highly atmospheric and cinematic anime style with delicate thin clean lineart, crisp cel shading, and fine linework on both the character and the background.',
+  /** 画风后缀（旧 SD 动漫档可按需补；默认不再加泛化质量词，避免把 Krea2 拉回厚涂/3D） */
+  styleSuffix: '',
   /** 负面词（SD1.5 动漫模型必须喂，否则十指/多手） */
   negative: 'lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry, ugly, deformed, extra limbs',
   /** 中文 → 英文 prompt 的本地模型（空 = 用 local-llm 的默认模型） */
@@ -421,7 +423,7 @@ export async function draw(prompt, opts = {}, cfg) {
   const negBase = String(c.negative || '');
   const negExtra = String(opts.negative || '');
   const body = {
-    prompt: text + String(c.styleSuffix || ''),
+    prompt: styledPrompt(c, text),
     negative: [negBase, negExtra].filter(Boolean).join(', '),
     width: num(opts.width, num(c.width, 512)),
     height: num(opts.height, num(c.height, 512)),
@@ -449,6 +451,13 @@ export async function draw(prompt, opts = {}, cfg) {
   } catch (e) {
     return { ok: false, reason: 'request-failed: ' + (e instanceof Error ? e.message : String(e)) };
   }
+}
+
+/** 统一拼提示词：画风锚点在前，场景/人物在后。Krea2 样张就是这种顺序。 */
+function styledPrompt(c, text) {
+  const prefix = String(c.stylePrefix || '').trim();
+  const suffix = String(c.styleSuffix || '').trim();
+  return [prefix, String(text || '').trim(), suffix].filter(Boolean).join(' ');
 }
 
 /** FLUX GGUF 工作流（ComfyUI 自带 GGUF 节点；cfg 固定 1）。
@@ -557,6 +566,34 @@ function comfyQwenWorkflow(c, prompt, negative, w, h, steps, seed, cfg = 2.5) {
   };
 }
 
+/** Krea 2 Turbo FP8 工作流（comfyArch=krea2 时用），与 config/workflows/krea2-t2i.json 保持一致。
+ *  和 FLUX/Qwen 的硬区别：UNETLoader 读 diffusion_models 下的 FP8 权重；CLIPLoader 必须写
+ *  type=krea2（Qwen3-VL 4B）；latent 也是 16 通道，继续用 EmptySD3LatentImage；Turbo 8 步、
+ *  cfg=1、负向留空。不要加 FluxGuidance，也不要把它当 Qwen 走 qwen_image 文本塔。
+ */
+function comfyKrea2Workflow(c, prompt, negative, w, h, steps, seed, cfg = 1) {
+  return {
+    '1': { class_type: 'UNETLoader', inputs: { unet_name: String(c.comfyUnet || 'krea2_turbo_fp8.safetensors'), weight_dtype: 'default' } },
+    '2': {
+      class_type: 'CLIPLoader',
+      inputs: { clip_name: String(c.comfyTe || 'qwen3vl_4b_fp8_scaled.safetensors'), type: 'krea2', device: 'default' },
+    },
+    '3': { class_type: 'VAELoader', inputs: { vae_name: String(c.comfyVae || 'qwen_image_vae.safetensors') } },
+    '4': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: prompt } },
+    '5': { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text: String(negative || '') } },
+    '6': { class_type: 'EmptySD3LatentImage', inputs: { width: w, height: h, batch_size: 1 } },
+    '7': {
+      class_type: 'KSampler',
+      inputs: {
+        model: ['1', 0], positive: ['4', 0], negative: ['5', 0], latent_image: ['6', 0],
+        seed, steps, cfg: num(cfg, 1), sampler_name: 'euler', scheduler: 'simple', denoise: 1,
+      },
+    },
+    '8': { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['3', 0] } },
+    '9': { class_type: 'SaveImage', inputs: { images: ['8', 0], filename_prefix: 'qqbot/krea2' } },
+  };
+}
+
 /** 走 ComfyUI 出图：抢 GPU 凭证 → 提交 → 轮询 /history → 取回 /view 落盘 → 还凭证 */
 async function drawComfy(text, opts, c, out) {
   const credit = await jobAcquire('image', c);
@@ -621,11 +658,15 @@ async function drawComfyOnce(text, opts, c, out, credit) {
   const steps = Math.max(1, Math.min(30, Math.round(num(opts.steps, num(c.comfySteps, 4)))));
   const seed = num(opts.seed, 0) > 0 ? Math.round(num(opts.seed, 0)) : Math.floor(Math.random() * 2 ** 31);
   const guidance = num(opts.guidance, num(c.comfyGuidance, 0));
-  // comfyArch: flux(默认) | qwen —— Qwen-Image 走独立工作流（真 CFG，不用 FluxGuidance）
-  const isQwen = String(c.comfyArch || 'flux').toLowerCase() === 'qwen';
-  const wf = isQwen
-    ? comfyQwenWorkflow(c, text + String(c.styleSuffix || ''), String(c.negative || ''), w, h, steps, seed, num(opts.cfg, num(c.comfyCfg, 2.5)))
-    : comfyFluxWorkflow(c, text + String(c.styleSuffix || ''), String(c.negative || ''), w, h, steps, seed, guidance);
+  // comfyArch: flux | qwen | krea2 —— 三条工作流不能互相硬套（文本塔/文本编码器/CFG 都不同）。
+  const arch = String(c.comfyArch || 'flux').toLowerCase();
+  const prompt = styledPrompt(c, text);
+  const neg = String(c.negative || '');
+  const wf = arch === 'qwen'
+    ? comfyQwenWorkflow(c, prompt, neg, w, h, steps, seed, num(opts.cfg, num(c.comfyCfg, 2.5)))
+    : arch === 'krea2'
+      ? comfyKrea2Workflow(c, prompt, neg, w, h, steps, seed, num(opts.cfg, num(c.comfyCfg, 1)))
+      : comfyFluxWorkflow(c, prompt, neg, w, h, steps, seed, guidance);
 
   const t0 = Date.now();
   let pid = '';

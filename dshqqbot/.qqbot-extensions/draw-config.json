@@ -1,5 +1,5 @@
 {
-  "_说明": "QQBot 出图配置。backend=comfyui 时直接打 ComfyUI 8191 的 FLUX（schnell 4 步 1024px 约 40~60 秒；krea Q8 28 步 1216x832 约 90 秒，实测写实/细节/审美最好）。activeProfile 决定用哪档，profiles 里可以整套换模型（comfyUnet/comfyT5/comfySteps/comfyGuidance/width/height）。完全本机、无内容过滤。",
+  "_说明": "QQBot 出图配置。默认档 = krea2：Krea 2 Turbo FP8 + Qwen3-VL 4B，1024x1024 / 8 步 / cfg 1，固定画风锚点与工作流样张一致（2D 日系细线稿+硬赛璐璐）。qwen-image 只作明确指定的备选，不再自动回退。activeProfile 决定用哪档，profiles 里可整套换模型（comfyArch/comfyUnet/comfyTe/comfyVae/comfySteps/comfyCfg/width/height）。完全本机、无内容过滤。",
   "enabled": true,
   "backend": "comfyui",
   "comfyUrl": "http://127.0.0.1:8191",
@@ -16,12 +16,29 @@
   "height": 1024,
   "steps": 4,
   "cfg": 1,
-  "styleSuffix": ", anime illustration, best quality, clean line art, soft lighting, cute, highly detailed face",
+  "stylePrefix": "Render everything in a highly atmospheric and cinematic anime style with delicate thin clean lineart, crisp cel shading, and fine linework on both the character and the background.",
+  "styleSuffix": "",
   "negative": "",
   "translateModel": "",
   "maxPromptChars": 300,
-  "activeProfile": "flux-hq",
+  "activeProfile": "krea2",
   "profiles": {
+    "krea2": {
+      "_说明": "默认档：Krea 2 Turbo FP8 + Qwen3-VL 4B，1024x1024 / 8 步 / cfg 1，约 30~60 秒；画风锚点在 prompt 最前，和 krea2 样张同一工作流。",
+      "comfyArch": "krea2",
+      "comfyUnet": "krea2_turbo_fp8.safetensors",
+      "comfyTe": "qwen3vl_4b_fp8_scaled.safetensors",
+      "comfyVae": "qwen_image_vae.safetensors",
+      "comfySteps": 8,
+      "comfyCfg": 1,
+      "comfyGuidance": 0,
+      "width": 1024,
+      "height": 1024,
+      "steps": 8,
+      "cfg": 1,
+      "negative": "",
+      "timeoutMs": 300000
+    },
     "flux-draft": {
       "_说明": "草稿档：schnell 768x768 / 4 步，约 20 秒，只用来试构图。单段，不开二采/超分。",
       "width": 768,
@@ -39,7 +56,7 @@
       "comfyUpscaler": ""
     },
     "flux-hq": {
-      "_说明": "画质档（当前默认）：krea Q8 + T5 Q8，1216x832 / 28 步 / guidance 4.5，再 latent 放大 1.2x + 6 步 0.42 denoise 二采，最后 4x-UltraSharp 缩到 2048。实测二采加到 1.35x/8 步会顶到 300s 超时，1.2x/6 步是 22G 卡上的时延上限。",
+      "_说明": "FLUX krea 备选档（非默认）：krea Q8 + T5 Q8，1216x832 / 28 步 / guidance 4.5，再 latent 放大 1.2x + 6 步 0.42 denoise 二采，最后 4x-UltraSharp 缩到 2048。",
       "comfyUnet": "flux1-krea-dev-Q8_0.gguf",
       "comfyT5": "t5-v1_1-xxl-encoder-Q8_0.gguf",
       "comfySteps": 28,
@@ -55,7 +72,7 @@
       "comfyFinalMax": 2048
     },
     "qwen-image": {
-      "_说明": "最强画质档：Qwen-Image-2512（20B DiT，Q4_K_M GGUF）+ qwen2.5-vl 文本塔 + qwen_image VAE，1024x1024 / 20 步 / cfg 2.5。中文提示词、画内文字、人物审美都明显强于 FLUX。实测 2080Ti 22G：1328x1328 是 39 秒/步（20 步≈13 分钟，太慢）；1024x1024 约 23 秒/步（≈8 分钟），首张另加 2 分钟加载。注意 comfyArch=qwen 才会走 Qwen 工作流。",
+      "_说明": "备选中文/画内文字档（非默认，只在明确指定时用）：Qwen-Image-2512 + qwen2.5-vl + qwen_image VAE，1024x1024 / 20 步 / cfg 2.5。风格偏厚涂/3D，不能当默认画风；实测约 8 分钟一张。注意 comfyArch=qwen 才会走 Qwen 工作流。",
       "comfyArch": "qwen",
       "comfyUnet": "qwen-image-2512-Q4_K_M.gguf",
       "comfyTe": "qwen_2.5_vl_7b_fp8_scaled.safetensors",

@@ -61,9 +61,9 @@ export const inputSchema = {
 };
 
 const SIZES = {
-  square: { width: 512, height: 512 },
-  wide: { width: 640, height: 384 },
-  tall: { width: 384, height: 640 },
+  square: { width: 1024, height: 1024 },
+  wide: { width: 1536, height: 864 },
+  tall: { width: 1024, height: 1536 },
 };
 
 /** 找 imageio-ffmpeg 自带的 ffmpeg.exe */

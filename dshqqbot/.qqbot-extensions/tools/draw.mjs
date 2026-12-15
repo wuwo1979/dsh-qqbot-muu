@@ -45,8 +45,8 @@ import { loadConfig, draw, translatePrompt, status, dataRootOf } from '../lib/dr
 export const name = 'draw';
 
 export const description =
-  '画一张图并发到当前会话（本地 ComfyUI，高质量档；默认按 draw-config 的档位，' +
-  '高画质任务会后台继续生成，画好自动发，不会因为耗时长就判定失败）。' +
+  '画一张图并发到当前会话（本地 ComfyUI；默认走 krea2 工作流，固定 2D 日系细线稿+硬赛璐璐画风，' +
+  '不要擅自换画风/换模型；只有对方明确要求换风格或画内中文牌时才传 profile）。' +
   '有人明确要求画图/画画时才用。' +
   '画她自己的时候，prompt 里带上外形：圆脸、深蓝紫波浪长发、白色褶边头箍配蓝蝴蝶结、深蓝白女仆裙、身后鲸尾。';
 
@@ -55,16 +55,16 @@ export const inputSchema = {
   size: { type: 'string', enum: ['square', 'wide', 'tall'], description: '画幅：square 方/wide 横/tall 竖（默认 square）' },
   profile: {
     type: 'string',
-    description: '档位（可选，只影响这一次）：不填=用配置里的默认档（高画质）；'
-      + 'qwen-image=最强画质（Qwen-Image-2512，1024×1024，约 7~8 分钟；对方要高质量/认真画时用）；'
-      + 'flux-hq=FLUX krea 画质档；flux-balanced=快档约 40~60 秒；flux-draft=草稿约 20 秒',
+    description: '档位（可选，只影响这一次）：不填=krea2 默认 2D 日系线稿风（必须保持与工作流样张一致）；'
+      + 'qwen-image=备选厚涂/画内中文文字档（约 7~8 分钟，仅在对方明确要求换风格/写中文牌时用）；'
+      + 'flux-hq=FLUX krea 备选；flux-balanced=快档约 40~60 秒；flux-draft=草稿约 20 秒',
   },
 };
 
 const SIZES = {
-  square: { width: 512, height: 512 },
-  wide: { width: 640, height: 384 },
-  tall: { width: 384, height: 640 },
+  square: { width: 1024, height: 1024 },
+  wide: { width: 1536, height: 864 },
+  tall: { width: 1024, height: 1536 },
 };
 
 async function sendImage(env, path) {
@@ -140,9 +140,9 @@ export async function run(args, env) {
   // Qwen-Image 原生懂中文，而且牌子上要写中文，绝不能先翻译成英文。
   let useProfile = String(args?.profile || '').trim();
   let effectiveProfile = useProfile || String(cfg.activeProfile || '');
-  let isQwen = /qwen/i.test(effectiveProfile);
+  const isQwen = /qwen/i.test(effectiveProfile);
 
-  // 中文 → 英文（FLUX 的文本编码器只认英文）；Qwen 原样保留中文
+  // 中文 → 英文（FLUX/Krea2 的提示词样张是英文）；Qwen 原样保留中文
   let prompt = prompt0;
   let translated = false;
   const isZh = /[\u4e00-\u9fa5]/.test(prompt0);
@@ -155,21 +155,15 @@ export async function run(args, env) {
         translated = tr.translated === true;
         ok = true;
       }
-    } catch { /* 下面走 Qwen 兜底 */ }
-    if (!ok) {
-      // 中文翻译器没拉起来时，不画糊图、也不判失败：直接切到原生中文的 Qwen 高质量档。
-      useProfile = 'qwen-image';
-      effectiveProfile = 'qwen-image';
-      isQwen = true;
-      prompt = prompt0;
-      translated = false;
-    }
+    } catch { /* 翻译异常就保留原中文，不换画风 */ }
+    // 翻译没起来时保持原中文，绝不偷偷切到 Qwen 换掉整条画风路线。
+    // 默认的 Krea2 文本塔是 Qwen3-VL，能直接吃中文；FLUX 档则由调用方明确重试。
+    if (!ok) prompt = prompt0;
   }
 
   const drawOpts = {};
   if (useProfile) drawOpts.profile = useProfile;
-  const highQualityProfile = /qwen|flux-hq/i.test(effectiveProfile);
-  if (!effectiveProfile || (args?.size && !highQualityProfile)) {
+  if (!effectiveProfile || args?.size) {
     drawOpts.width = size.width;
     drawOpts.height = size.height;
   }
