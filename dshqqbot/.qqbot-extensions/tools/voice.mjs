@@ -1,34 +1,6 @@
-import { existsSync as __existsSync } from 'node:fs'
-const __repoRoot = (() => {
-  let cached = ''
-  const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
-  return () => {
-    if (cached) return cached
-    const cands = []
-    const env = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim()
-    if (env) cands.push(norm(env))
-    try {
-      let here = decodeURIComponent(new URL('.', import.meta.url).pathname)
-      if (here[0] === '/' && here[2] === ':') here = here.slice(1)
-      here = norm(here).replace(/\/+$/, '')
-      let d = here
-      for (let i = 0; i < 6; i += 1) {
-        if (!d) break
-        cands.push(d)
-        const k = d.lastIndexOf('/')
-        d = k > 0 ? d.slice(0, k) : ''
-      }
-    } catch { /* noop */ }
-    try { cands.push(norm(process.cwd())) } catch { /* noop */ }
-    for (const c of cands) {
-      try {
-        if (c && (__existsSync(c + '/qqbot-mod/muu-shared.mjs') || __existsSync(c + '/dshqqbot'))) { cached = c; return cached }
-      } catch { /* noop */ }
-    }
-    cached = norm(cands.find(Boolean) || '.')
-    return cached
-  }
-})()
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// 保留 __repoRoot 这个名字，调用点不用改。
+const __repoRoot = repoRoot
 /**
  * voice.mjs — 让她"用嘴说话"（主动发语音条）
  *
@@ -51,9 +23,11 @@ const __repoRoot = (() => {
  */
 
 import { synthesize, listVoices } from '../lib/tts-core.mjs';
-import { enqueue, pending } from '../lib/voice-queue.mjs';
+import { enqueue, pending, pendingReport, scopeOf } from '../lib/voice-queue.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+import { repoRoot } from '../lib/repo-root.mjs'
 
 const DATA_ROOT_FALLBACK = __repoRoot() + "/dshqqbot";
 
@@ -116,8 +90,25 @@ export default {
         return { ok: true, voices: listVoices() };
       }
       if (action === 'status') {
-        const items = pending(root);
-        return { ok: true, count: items.length, items: items.map((i) => i.text) };
+        // ★ 2026-12-20 U2-VOICE 两处修复：
+        //  ① 旧版 `pending(root)` 不带 scope 恒返回 [] ⇒ 队列里明明有 3 条，status 永远显示 0 条。
+        //     现在按**当前会话身份**查；拿不到身份就如实说"看不到本会话"，绝不把"看不到"报成"没有"。
+        //  ② 旧版把 `i.text`（语音正文）原样吐出来 —— 那是**用户说的话**，会进模型上下文/日志。
+        //     只回可判定的元信息：条数、字节、年龄、归属是否已知。
+        const who = scopeOf(env?.caps) || scopeOf(env) || '';
+        const rep = pendingReport(root, who);
+        const brief = (arr) => arr.map((i) => ({
+          bytes: Number(i.bytes || 0),
+          ageSec: Math.max(0, Math.round((Date.now() - Number(i.ts || 0)) / 1000)),
+          claimed: !!i.claimAt,
+        }));
+        if (!rep.identified) {
+          return {
+            ok: true, count: rep.n, scopeKnown: false, items: brief(rep.items),
+            note: '拿不到当前会话身份：上面是全部会话的合计（管理视角）。要确认"本会话有没有待发"需要从消息回合里调用。',
+          };
+        }
+        return { ok: true, count: rep.n, scopeKnown: true, items: brief(rep.items) };
       }
 
       const text = String(args?.text || '').trim();
@@ -161,7 +152,13 @@ export default {
       }
 
       // ② 退回发件箱兜底
-      const q = enqueue(root, { path: r.path, text, voice: useVoice, bytes: r.bytes });
+      // ★ 入队必须带会话标识，否则出站那一跳会把这条发进**别人的**会话（U2 已实证）。
+      //   拿不到标识就干脆别排，直接如实告诉调用方没发出去。
+      const scope = scopeOf(env?.caps) || scopeOf(env);
+      if (!scope) {
+        return { ok: false, msg: `语音没发出去（直发失败：${direct.why}；也拿不到会话标识，不排队以免发错地方）` };
+      }
+      const q = enqueue(root, { path: r.path, text, voice: useVoice, bytes: r.bytes }, scope);
       if (!q.ok) return { ok: false, msg: `语音发不出去（直发失败：${direct.why}；排队也失败：${q.msg}）` };
       log?.warn?.(`[voice] 直发失败(${direct.why}) → 已排发件箱: ${text.slice(0, 20)}`);
       return {

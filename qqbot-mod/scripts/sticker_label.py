@@ -78,9 +78,24 @@ def parse_tags(raw):
     return out[:8]
 
 
+def _default_root():
+    """表情库根目录（dataRoot）。
+
+    P1-d（2026-12-21）：以前默认写死了打包机的绝对路径（<旧盘符>:/qqbot/dshqqbot），
+    别人机器上跑这个脚本会去那个盘找 index.json，找不到就报"没有表情库"——明明库就在他自己那儿。
+    现在按和 Node 侧一样的顺序：QQBOT_MEMORY_DATA_ROOT > QQBOT_DATA_ROOT > 仓库根/dshqqbot。
+    """
+    for k in ('QQBOT_MEMORY_DATA_ROOT', 'QQBOT_DATA_ROOT'):
+        v = (os.environ.get(k) or '').strip()
+        if v:
+            return v
+    here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.join(here, 'dshqqbot')
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--root', default=r'F:/qqbot/dshqqbot')
+    ap.add_argument('--root', default='', help='数据根（默认按 QQBOT_MEMORY_DATA_ROOT > 仓库根/dshqqbot）')
     ap.add_argument('--base', default='http://127.0.0.1:11434')
     ap.add_argument('--model', default='qwen2.5vl:3b')
     ap.add_argument('--limit', type=int, default=3, help='0=全部未打标')
@@ -89,7 +104,7 @@ def main():
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args()
 
-    root = args.root.replace('\\', '/')
+    root = (args.root or _default_root()).replace('\\', '/')
     idx_path = os.path.join(root, '表情包', 'index.json')
     idx = json.load(open(idx_path, encoding='utf-8'))
     items = idx.get('items') or []

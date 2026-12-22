@@ -18,11 +18,13 @@ param(
   [switch]$DryRun,
   [switch]$Force
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 
 $ErrorActionPreference = 'Stop'
 
 $AppRoot = Join-Path $env:APPDATA 'dsh-desktop\harness'
-$DstRoot = 'F:\qqbot\data\harness'
+$DstRoot = "$QQBOT_ROOT\data\harness"
 $Items = @('sessions', 'attachments', 'qqbot-settings')
 
 function Get-DirSizeMB($path) {

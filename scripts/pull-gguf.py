@@ -9,15 +9,17 @@ HTTP Range 续传（镜像支持 206），失败退避重试，进度写日志�
   python scripts/pull-gguf.py --list
   python scripts/pull-gguf.py --only krea
 """
+from pathlib import Path
 import argparse
 import os
 import sys
 import time
 import urllib.request
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 BASE = "https://hf-mirror.com"
-DEST = r"F:\qqbot\.models"
-LOG = r"F:\qqbot\logs\pull-gguf.log"
+DEST = str(REPO / ".models")
+LOG = str(REPO / "logs" / "pull-gguf.log")
 
 # (repo, 文件名, 完整体积, 落到哪个子目录)
 # 注意：文本编码器必须落在 flux-schnell-gguf（ComfyUI 的 clip/text_encoders 搜索路径里只有它和 wan），

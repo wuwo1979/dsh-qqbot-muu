@@ -7,7 +7,7 @@
  * 这里用静态契约测试钉住：版本必须从包读取，硬件字段必须一路传到浮窗。
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 let pass = 0;
 async function ok(name, fn) {
@@ -57,6 +57,41 @@ await ok('sync-plugin-copies 遍历 .pnpm 全部副本且不只按 realpath 返�
   const src = read('../scripts/sync-plugin-copies.mjs');
   assert.match(src, /for \(const hit of readdirSync\(pnpm\)/);
   assert.match(src, /return \[\.\.\.new Set\(out/);
+});
+
+console.log('[4] 浮窗聊天页回归');
+await ok('图片兜底传的是 URL 字符串，不是 media 对象', () => {
+  const src = read('../client/qqbot-settings.js');
+  assert.match(src, /var sf = chatStickerFallback\(u\)/);
+  assert.equal(/chatStickerFallback\(m,\s*u\)/.test(src), false, '还在把对象传给只接受字符串的兜底函数');
+});
+await ok('私聊气泡的「群友」/openid 发送者会回落到对端昵称', () => {
+  const src = read('../client/qqbot-settings.js');
+  assert.match(src, /rawWho === '群友'/);
+  assert.match(src, /c2cSelName\(\)/);
+});
+await ok('回收站「清空」不再是 404 死路由', () => {
+  const src = read('../settings-host.js');
+  assert.match(src, /'\/api\/qqbot-settings\/stickers\/trash-purge'/);
+  assert.match(src, /cleanupTrash\(0\)/);
+  assert.equal(existsSync(new URL('../dshqqbot/.qqbot-extensions/hooks/sticker-trash.mjs', import.meta.url)), false, '旧 hook 会抢注同一路由');
+});
+await ok('私聊消息号 / 群尾部时间头 / #短号昵称 都会被清掉', () => {
+  const src = read('../settings-host.js');
+  assert.match(src, /RE_MSGNO_HEAD/);
+  assert.match(src, /RE_TIME_TAIL/);
+  assert.match(src, /function cleanSenderName\(/);
+  assert.match(src, /group-members|readGroupMembers/);
+});
+await ok('聊天页：切目标防旧响应、上滑游标不用 seq=0', () => {
+  const src = read('../client/qqbot-settings.js');
+  assert.match(src, /state\._chatReq/);
+  assert.match(src, /var _firstSeq = 0/);
+  assert.match(src, /renderChatList\(mode === 'more' \? keep : null\)/);
+  // 2026-12-20 U2-UI：发送链改成"批次"后不再有 onDone 回调（这正是修跨目标误发的关键），
+  // 换成等价契约：媒体+文字由一个批次统一执行，且每一步只认批次里的目标。
+  assert.match(src, /function chatRunBatch\(/, '发送链必须按批次执行');
+  assert.match(src, /function makeChatBatch\(/, '提交时必须冻结批次');
 });
 
 console.log(`\n通过 ${pass} 项`);

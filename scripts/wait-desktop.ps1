@@ -41,14 +41,21 @@ param(
     [int]$PollSec = 5,
     [int]$SettleSec = 8,
     [int]$MinIntervalMin = 180,
-    [string]$BootCmd = 'F:\qqbot\scripts\boot-tasks.cmd',
-    [string]$WorkDir = 'F:\qqbot\scripts',
-    [string]$LogPath = 'F:\qqbot\logs\wait-desktop.log',
-    [string]$StateFile = 'F:\qqbot\data\boot\last-run.txt',
+    [string]$BootCmd = "",
+    [string]$WorkDir = "",
+    [string]$LogPath = "",
+    [string]$StateFile = "",
     [switch]$Force,
     [switch]$DryRun
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 
+# param() 里拿不到 $QQBOT_ROOT，默认值在这里补
+if (-not $BootCmd) { $BootCmd = "$QQBOT_ROOT\scripts\boot-tasks.cmd" }
+if (-not $WorkDir) { $WorkDir = "$QQBOT_ROOT\scripts" }
+if (-not $LogPath) { $LogPath = "$QQBOT_ROOT\logs\wait-desktop.log" }
+if (-not $StateFile) { $StateFile = "$QQBOT_ROOT\data\boot\last-run.txt" }
 $ErrorActionPreference = 'Continue'
 $script:Utf8 = New-Object System.Text.UTF8Encoding($false)
 

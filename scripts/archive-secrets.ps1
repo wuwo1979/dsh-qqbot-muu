@@ -1,10 +1,12 @@
-﻿# 归档 secrets 内的大体积备份（需在普通/管理员 PowerShell 中运行，不要放沙箱里跑）
+# 归档 secrets 内的大体积备份（需在普通/管理员 PowerShell 中运行，不要放沙箱里跑）
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File F:\qqbot\scripts\archive-secrets.ps1 -WhatIf   # 只检查
 #   powershell -ExecutionPolicy Bypass -File F:\qqbot\scripts\archive-secrets.ps1           # 真归档并删除原散文件
 param([switch]$WhatIf)
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference = 'Stop'
-$root = 'F:\qqbot\secrets'
+$root = "$QQBOT_ROOT\secrets"
 $stamp = Get-Date -Format 'yyyyMMdd'
 $targets = @(
   @{ dir = 'qq_history';                archive = "qq_history-$stamp.tar.gz" },
@@ -31,4 +33,4 @@ foreach ($t in $targets) {
   Remove-Item -LiteralPath $src -Recurse -Force
   Write-Host "removed original: $src"
 }
-Write-Host 'done. restore: tar -xzf <archive>.tar.gz -C F:\qqbot\secrets'
+Write-Host "done. restore: tar -xzf <archive>.tar.gz -C $(Join-Path $QQBOT_ROOT 'secrets')"

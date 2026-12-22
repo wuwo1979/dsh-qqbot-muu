@@ -30,6 +30,8 @@ param(
   [string]$PcHost = '',
   [string]$Serial = ''
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 
 $ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $PSScriptRoot

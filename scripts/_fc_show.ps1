@@ -1,5 +1,7 @@
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference='Continue'
-$out = 'F:\qqbot\logs\fc-show.log'
+$out = "$QQBOT_ROOT\logs\fc-show.log"
 function L($m){ Add-Content -LiteralPath $out -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + $m) -Encoding UTF8 }
 $p = Get-Process FanControl -ErrorAction SilentlyContinue
 if (-not $p) { L "no FanControl"; exit }

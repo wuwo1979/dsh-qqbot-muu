@@ -17,7 +17,7 @@
 param(
     [string] $Root = 'F:\qqbot\.models\gpt-sovits',
     [string] $Repo = 'https://github.com/RVC-Boss/GPT-SoVITS.git',
-    [string] $Python = 'E:\Anaconda\python.exe',
+    [string] $Python = '$QQBOT_PY',
     [ValidateSet('auto', 'cu118', 'cu124', 'cu128', 'cpu')]
     [string] $Cuda = 'auto',
     [string] $HfMirror = '',

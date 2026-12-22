@@ -22,13 +22,14 @@ from __future__ import annotations
 import io
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 import urllib.request
 
-ROOT = r"F:\qqbot"
+ROOT = str(Path(__file__).resolve().parent.parent)  # 2026-12-19: 从脚本位置推仓库根，换盘也不会断
 BAT = os.path.join(ROOT, "services", "localai", "start_localai.bat")
 STRATA_BAT = os.path.join(ROOT, "services", "strata", "start_strata.bat")
 STATE = os.path.join(ROOT, ".ai-mode.json")
@@ -44,7 +45,25 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 COMPUTE_DIR = os.path.join(ROOT, "services", "compute")
 COMPUTE_PANEL = "http://127.0.0.1:8199"
 COMPUTE_VBS = os.path.join(COMPUTE_DIR, "start_hidden.vbs")
-PYTHONW = r"E:\Anaconda\envs\ai25\pythonw.exe"
+# 2026-12-19: interpreter is discovered, not pinned to the author's Anaconda env
+def _pick_python(want_window: bool = False) -> str:
+    """本进程解释器 → .venv-draw → PATH。want_window 时优先 pythonw。"""
+    import sys as _s, os as _o
+    name = "pythonw.exe" if want_window else "python.exe"
+    here = _o.path.dirname(_o.path.dirname(_o.path.abspath(__file__)))
+    for cand in (
+        _o.path.join(here, ".venv-draw", "Scripts", name),
+        _o.path.join(here, ".venv-draw", "bin", "python"),
+    ):
+        if _o.path.isfile(cand):
+            return cand
+    if want_window and _s.executable:
+        pw = _o.path.join(_o.path.dirname(_s.executable), "pythonw.exe")
+        if _o.path.isfile(pw):
+            return pw
+    return _s.executable or "python"
+
+PYTHONW = _pick_python(want_window=True)
 
 CREATE_NO_WINDOW = 0x08000000
 

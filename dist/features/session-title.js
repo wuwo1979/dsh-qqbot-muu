@@ -11,13 +11,21 @@
  *
  * 名字来源（只读本地台账，不联网）：
  *   · 群名：{dataRoot}/.qqbot/groups.json（群注册表，和 AI 寻址共用同一份）
- *   · 私聊昵称：{dataRoot}/.qqbot/known-chats.jsonl（chat-ledger 写的台账，取最近一次昵称）
+ *   · 私聊昵称：三路兜底（2026-12-19 修）
+ *       ① known-chats.jsonl —— ⚠️ 它实际写在 **{dataRoot}/表情包/** 下
+ *          （middleware-setup 里 `ledgerDataDir = stickerDirOf(config)`）。
+ *          本文件早期只找 {dataRoot}/.qqbot/ 那份，**永远读不到**，私聊于是全退化成尾号。
+ *          现在两处都找，优先采用带 name 的记录。
+ *       ② group-members.jsonl —— QQ 私聊接口**根本不返回 senderName**，c2c 台账 name 恒为空；
+ *          但同一个人在群里说过话，那里就记着昵称，可按 openid 反查。
+ *       ③ msg-history 明细 —— 最后兜底，同样按 openid 反查 n 字段。
  *
  * 兼容：
  *   · 宿主没有 sessionTitle 服务 / 会话不是 live / 标题非法 → 全程 try/catch，绝不影响入站；
- *   · 只在**新建会话**时命名；resume 的旧会话只在标题为空时补一次，不覆盖人手动改过的标题。
+ *   · 新建会话递增「会话N」；已存在的会话（含进程内 live）每次入站会校正一次：
+ *     空标题、宿主自动标题、本插件旧格式标题都更新；人手动改的标题保持不动。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const SEQ_VERSION = 1;
@@ -117,7 +125,78 @@ function cleanName(raw) {
     return s.length > NAME_MAX ? s.slice(0, NAME_MAX - 1) + '…' : s;
 }
 
-/** 这个 peer 显示名（群名 / 私聊昵称）；找不到给 id 尾号 */
+/** 群成员台账 group-members.jsonl → openid → 昵称（按文件 mtime+size 缓存） */
+function readMemberNames(file) {
+    let key = 'missing';
+    try {
+        const st = statSync(file);
+        key = `${st.mtimeMs}:${st.size}`;
+    }
+    catch { /* 还没有台账 */ }
+    const hit = _namesCache.get(file);
+    if (hit && hit.key === key) return hit.map;
+    const map = new Map();
+    try {
+        const raw = readFileSync(file, 'utf8');
+        for (const line of raw.split('\n')) {
+            const t = line.trim();
+            if (!t) continue;
+            try {
+                const o = JSON.parse(t);
+                const mid = typeof o.mid === 'string' ? o.mid.trim() : '';
+                const name = typeof o.name === 'string' ? o.name.trim() : '';
+                if (!mid || !name) continue;
+                if (/^[0-9A-Fa-f]{32}$/.test(name) || name === mid) continue; // 昵称位塞了 openid，不算
+                map.set(mid, name);
+            }
+            catch { /* 坏行跳过 */ }
+        }
+    }
+    catch { /* 读不出就当空 */ }
+    _namesCache.set(file, { key, map });
+    return map;
+}
+
+/** msg-history/<dir>/*.jsonl → openid → 昵称（逐目录、取最近两个文件） */
+function readHistoryNames(msgHistoryRoot, peerId) {
+    const map = new Map();
+    const id = String(peerId || '');
+    if (!id) return map;
+    const dirs = ['c2c_' + id, 'group_' + id];
+    for (const d of dirs) {
+        const base = join(msgHistoryRoot, d);
+        let files = [];
+        try { files = readdirSync(base).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).sort().slice(-2); }
+        catch { continue; }
+        for (const f of files) {
+            let lines = [];
+            try {
+                const st = statSync(join(base, f));
+                if (st.size > 4 * 1024 * 1024) continue;
+                lines = readFileSync(join(base, f), 'utf8').split('\n');
+            }
+            catch { continue; }
+            for (const ln of lines) {
+                if (!ln || ln.charCodeAt(0) !== 123) continue;
+                try {
+                    const o = JSON.parse(ln);
+                    const sid = String(o.s || '');
+                    const nm = String(o.n || '').trim();
+                    if (sid && nm && !/^[0-9A-Fa-f]{32}$/.test(nm) && nm !== sid && nm !== '机器人') {
+                        map.set(sid, nm);
+                    }
+                }
+                catch { /* 跳过坏行 */ }
+            }
+        }
+    }
+    return map;
+}
+
+/**
+ * 这个 peer 的显示名（群名 / 私聊昵称）；实在找不到才给 id 尾号。
+ * 2026-12-19：私聊昵称走三路兜底，修掉"私聊永远显示尾号"。
+ */
 export function peerDisplayName(dataRoot, scope, peerId) {
     const id = String(peerId || '');
     const root = String(dataRoot || '');
@@ -128,14 +207,28 @@ export function peerDisplayName(dataRoot, scope, peerId) {
             const nm = cleanName(reg.get(id));
             if (nm) return nm;
         }
-        const ledger = readLedgerNames(join(root, '.qqbot', 'known-chats.jsonl'));
-        const nm2 = cleanName(ledger.get(String(scope || '') + ':' + id));
-        if (nm2) return nm2;
+        // ① 聊天台账：真实落点是 {dataRoot}/表情包/，老位置 {dataRoot}/.qqbot/ 也认
+        for (const dir of ['表情包', '.qqbot']) {
+            const ledger = readLedgerNames(join(root, dir, 'known-chats.jsonl'));
+            const nm = cleanName(ledger.get(String(scope || '') + ':' + id));
+            if (nm) return nm;
+        }
+        // ② 群成员台账：私聊接口不给昵称，靠"这个人平时在群里叫什么"反查
+        for (const dir of ['表情包', '.qqbot']) {
+            const members = readMemberNames(join(root, dir, 'group-members.jsonl'));
+            const nm = cleanName(members.get(id));
+            if (nm) return nm;
+        }
+        // ③ 消息历史明细兜底
+        for (const dir of ['', '.qqbot']) {
+            const hist = readHistoryNames(join(root, dir, 'msg-history'), id);
+            const nm = cleanName(hist.get(id));
+            if (nm) return nm;
+        }
     }
     catch { /* 名字读不到就走尾号 */ }
     return '…' + id.slice(-4);
 }
-
 /** 标题前缀：群 / 私聊 */
 export function titlePrefixOf(scope) {
     return scope === 'group' ? '群' : '私聊';
@@ -181,13 +274,32 @@ export function nameSession({ ctx, session, dataRoot, scope, peerId, fresh = fal
         if (!session) return '';
         const svc = titleServiceOf(ctx);
         if (!svc) return '';
-        let current = '';
-        try { current = String(svc.get?.(session)?.title || ''); }
-        catch { current = ''; }
-        if (!fresh && current) return '';       // 旧会话已有标题（人改的 / 上次命名的）→ 不动
+        let snap = null;
+        try { snap = svc.get?.(session) || null; }
+        catch { snap = null; }
+        const current = String(snap?.title || '');
+        const sourceKind = String(snap?.source?.kind || '');
+        // 我们生成的固定格式（也是 rename() 的产物，source.kind 会变成 user）。
+        // 旧版只按「非空」判断，导致带尾号的旧标题永远是 user 源、resume/live 时再也不更新。
+        const isOurs = /^(群|私聊)·[\s\S]* 会话\d+$/.test(current);
+        if (!fresh) {
+            // 人手动改过的名字不动；空标题、自动标题（fallback/provider）、
+            // 以及我们自己的旧格式标题都允许校正（后者可把「…尾号」补成真昵称）。
+            if (current && sourceKind === 'user' && !isOurs) return '';
+            if (current && !sourceKind && !isOurs) return '';
+        }
+        // 旧会话保留它自己的「会话N」：peekSessionTitle 取的是该 peer 的最新序号，
+        // 直接用它会把老会话改成新会话的编号（甚至和当前会话撞号）。
+        const curN = (() => {
+            const m = current.match(/ 会话(\d+)$/);
+            return m ? Number(m[1]) : 0;
+        })();
         const title = fresh
             ? nextSessionTitle({ dataRoot, scope, peerId })
-            : peekSessionTitle({ dataRoot, scope, peerId });
+            : (isOurs && curN > 0
+                ? `${titlePrefixOf(scope)}·${peerDisplayName(dataRoot, scope, peerId)} 会话${curN}`
+                : peekSessionTitle({ dataRoot, scope, peerId }));
+        if (!fresh && title === current) return '';
         svc.rename(session, title);
         logger?.debug?.(`[title] 会话命名: ${title}`);
         return title;

@@ -2,26 +2,28 @@
 
 Usage:  python dl_models.py {video|image|small}
 """
+from pathlib import Path
 import sys, time
 from modelscope import snapshot_download
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 JOBS = {
     "video": [
         ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
          ["split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
           "split_files/text_encoders/umt5_xxl_fp16.safetensors"],
-         r"F:\qqbot\.models\wan22-ti2v-5b"),
+         str(REPO / ".models" / "wan22-ti2v-5b")),
     ],
     "image": [
         ("city96/FLUX.1-schnell-gguf",
          ["flux1-schnell-Q6_K.gguf"],
-         r"F:\qqbot\.models\flux-schnell-gguf"),
+         str(REPO / ".models" / "flux-schnell-gguf")),
         ("city96/t5-v1_1-xxl-encoder-gguf",
          ["t5-v1_1-xxl-encoder-Q5_K_M.gguf"],
-         r"F:\qqbot\.models\flux-schnell-gguf"),
+         str(REPO / ".models" / "flux-schnell-gguf")),
         ("black-forest-labs/FLUX.1-schnell",
          ["ae.safetensors", "text_encoder/model.safetensors"],
-         r"F:\qqbot\.models\flux-schnell-gguf"),
+         str(REPO / ".models" / "flux-schnell-gguf")),
     ],
 }
 

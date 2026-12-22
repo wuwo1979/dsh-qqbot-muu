@@ -14,6 +14,7 @@
 
 每次写入前都会备份到 F:\\qqbot\\backups\\fancontrol\\userConfig.json.bak-<ts>。
 """
+from pathlib import Path
 import glob
 import io
 import json
@@ -21,9 +22,10 @@ import os
 import shutil
 import sys
 import time
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 CFG = r"C:\Program Files (x86)\FanControl\Configurations\userConfig.json"
-BAKDIR = r"F:\qqbot\backups\fancontrol"
+BAKDIR = str(REPO / "backups" / "fancontrol")
 
 # NCT6797D 的温度通道（LibreHardwareMonitor 标识 /lpc/nct6797d/temperature/<n>）
 CPU_SENSOR = "/lpc/nct6797d/temperature/1"      # 通常为 CPU / CPU Socket

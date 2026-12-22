@@ -22,6 +22,7 @@
   python scripts/voice-unify.py --voice luomi --force      # 已有也重做
   python scripts/voice-unify.py --list                     # 看有哪些 RVC 音色
 """
+from pathlib import Path
 import argparse
 import json
 import os
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -47,8 +49,8 @@ REF_TEXT = ("今天风不大，我把桌子挪到了窗边，先把显示器接�
 # RVC 音色注册表（和 skills/voice-sing/scripts/sing.py 的 VOICES 保持一致）
 VOICES = {
     "luomi": {
-        "pth": r"F:\qqbot\.models\rvc-voices\sucrose-luomi\sucrose_e100_s5400.pth",
-        "index": r"F:\qqbot\.models\rvc-voices\sucrose-luomi\added_IVF902_Flat_nprobe_1_sucrose_v2.index",
+        "pth": str(REPO / ".models" / "rvc-voices" / "sucrose-luomi" / "sucrose_e100_s5400.pth"),
+        "index": str(REPO / ".models" / "rvc-voices" / "sucrose-luomi" / "added_IVF902_Flat_nprobe_1_sucrose_v2.index"),
     },
 }
 

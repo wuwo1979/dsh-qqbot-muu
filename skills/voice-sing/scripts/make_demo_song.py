@@ -3,14 +3,14 @@
 """造一条**完全自产**的试听歌（不碰任何版权素材）：人声轨 + 伴奏轨 → song.wav。
 
 为什么要有这个脚本：
-  `F:\\qqbot` 里没有任何可拆的现成歌曲（只有 TTS 参考音 ref_zh.wav / ref_zh_cute4.wav），
+本仓库里没有任何可拆的现成歌曲（只有 TTS 参考音 ref_zh.wav / ref_zh_cute4.wav），
   所以试听链路的人声轨用「GSV 念的台词 + 变调排成旋律」，伴奏用 numpy 现场合成
   C-Am-F-G 的铺底 pad + 轻鼓。全流程零版权风险，且 melody/伴奏都是真音高，
   demucs 能正常拆出 vocals / instrumental —— 这样才能验"拆轨→换声→混音"整条链。
 
 用法:
-  python make_demo_song.py --vocal F:\\qqbot\\.models\\tts-ref\\ref_zh_cute4.wav \\
-      --outdir F:\\qqbot\\tmp\\sing-demo2 --notes-melody
+python make_demo_song.py --vocal <REPO>\\.models\\tts-ref\\ref_zh_cute4.wav \\
+--outdir <REPO>\\tmp\\sing-demo2 --notes-melody
   # 只造伴奏（人声已有）:
   python make_demo_song.py --outdir ... --inst-only
 """
@@ -28,11 +28,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from common import find_ffmpeg, log, probe_duration, reconfigure_io, run  # noqa: E402
 
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
+
 SR = 44100
 NOTE_S = 0.62          # 每个音 0.62s ≈ 96BPM 的八分音符
 NOTE_HZ = {"C4": 261.63, "D4": 293.66, "E4": 329.63, "G4": 392.00,
            "A4": 440.00, "C5": 523.25, "D5": 587.33, "G3": 196.00}
-
 
 def read_wav(path: Path) -> tuple[list[float], int]:
     with wave.open(str(path), "rb") as w:
@@ -47,7 +54,6 @@ def read_wav(path: Path) -> tuple[list[float], int]:
         a = array.array("h", [a[i] for i in range(0, len(a), 2)])
     return a.tolist(), sr
 
-
 def write_wav(path: Path, samples, sr: int = SR, channels: int = 1) -> None:
     import array
     a = array.array("h", (max(-32768, min(32767, int(v))) for v in samples))
@@ -57,7 +63,6 @@ def write_wav(path: Path, samples, sr: int = SR, channels: int = 1) -> None:
         w.setsampwidth(2)
         w.setframerate(sr)
         w.writeframes(a.tobytes())
-
 
 def med_f0(samples, sr: int) -> float:
     """粗估基频（自相关）。够用就行 —— 只是用来把段"掰"到目标音高，RVC 后面还会重算 f0。"""
@@ -76,7 +81,6 @@ def med_f0(samples, sr: int) -> float:
         return 0.0
     lag = lo + int(seg.argmax())
     return sr / lag if lag else 0.0
-
 
 def build_melody_voice(ffmpeg: str, vocal: Path, outdir: Path, notes: list[str],
                        workdir: Path) -> Path:
@@ -128,10 +132,8 @@ def build_melody_voice(ffmpeg: str, vocal: Path, outdir: Path, notes: list[str],
     log(f"人声轨: {melody} ({probe_duration(melody):.2f}s)")
     return melody
 
-
 def midi_hz(m: int) -> float:
     return 440.0 * 2 ** ((m - 69) / 12.0)
-
 
 def build_instrumental(ffmpeg: str, outdir: Path, seconds: float, bars: int = 2) -> Path:
     """C-Am-F-G 铺底 pad（三和弦叠加 + 慢包络）+ 每拍一个软 kick / 反拍 hi-hat。"""
@@ -192,7 +194,6 @@ def build_instrumental(ffmpeg: str, outdir: Path, seconds: float, bars: int = 2)
     log(f"伴奏轨: {inst} ({seconds:.2f}s, C-Am-F-G)")
     return inst
 
-
 def mix_song(ffmpeg: str, vocal: Path, inst: Path, out: Path) -> Path:
     cp = run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
               "-i", str(vocal), "-i", str(inst),
@@ -205,12 +206,11 @@ def mix_song(ffmpeg: str, vocal: Path, inst: Path, out: Path) -> Path:
     log(f"成品: {out} ({probe_duration(out):.2f}s)")
     return out
 
-
 def main(argv: list[str] | None = None) -> int:
     reconfigure_io()
     ap = argparse.ArgumentParser(description="自产试听歌：人声轨 + 伴奏轨 → song.wav")
     ap.add_argument("--vocal", default=None, help="TTS 人声 wav（不给则只用 --sine 造静音人声）")
-    ap.add_argument("--outdir", default=r"F:\qqbot\tmp\sing-demo2")
+    ap.add_argument("--outdir", default=_ROOT + "/" + 'tmp/sing-demo2')
     ap.add_argument("--notes", default="C4,D4,E4,G4,A4,G4,E4,D4,C4,A4,G4,E4",
                     help="逗号分隔旋律音（每个 0.62s）")
     ap.add_argument("--extra-seconds", type=float, default=0.0)
@@ -242,7 +242,6 @@ def main(argv: list[str] | None = None) -> int:
     song = mix_song(ffmpeg, melody, inst, outdir / "song.wav")
     print(str(song))
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

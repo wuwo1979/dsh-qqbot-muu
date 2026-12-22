@@ -50,6 +50,9 @@ export const PAGE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset=
  .fam .bar{flex:1;height:7px;background:#eef2f8;border-radius:99px;overflow:hidden}
  .fam .bar i{display:block;height:100%;background:linear-gradient(90deg,#f9a8d4,#f472b6);border-radius:99px}
  .fam .fl{width:76px;text-align:right;color:#99a;font-size:11px;flex:none}
+ .stage{position:relative;width:min(78vw,340px);height:min(78vw,340px);margin:10px 0 6px}
+ .stage #v,.stage #ch{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:linear-gradient(160deg,#f6f9ff,#eaf2ff);border-radius:24px;box-shadow:0 8px 28px rgba(90,130,220,.14);transition:transform .18s ease-out;will-change:transform}
+ .stage #ch{display:none}
  video{width:min(78vw,340px);height:min(78vw,340px);object-fit:contain;background:linear-gradient(160deg,#f6f9ff,#eaf2ff);border-radius:24px;margin:10px 0 6px;box-shadow:0 8px 28px rgba(90,130,220,.14);transition:transform .18s ease-out;will-change:transform}
  .row{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin:4px 10px;max-width:520px}
  button{border:1px solid #bcd;border-radius:99px;background:#fff;padding:6px 14px;font-size:13px;cursor:pointer}
@@ -58,7 +61,7 @@ export const PAGE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset=
  footer{font-size:11px;color:#aab;margin:10px 16px 18px;text-align:center;line-height:1.7}
 </style></head><body>
 <h1 id="title">🐋 桌宠·实时</h1><span class="pill" id="pill">零模型 · 纯动作</span> <span class="pill unk" id="botpill">QQ状态 查询中…</span>
-<video id="v" autoplay loop muted playsinline x5-playsinline webkit-playsinline preload="auto"></video>
+<div class="stage"><video id="v" autoplay loop muted playsinline x5-playsinline webkit-playsinline preload="auto"></video><img id="ch" alt=""></div>
 <div class="row" id="forms"></div><div class="row" id="anims"></div><div class="row" id="pool"></div>
 <div class="row"><button id="rnd">🎲 逗逗TA</button></div>
 <div id="st">连接中…</div>
@@ -70,9 +73,44 @@ var F=null;var V=document.getElementById('v');
 function dirId(){if(F&&F.forms){for(var i=0;i<F.forms.length;i++){if(F.forms[i].active)return F.forms[i].id}}return (F&&F.form&&F.form.id)||'xiaolan'}
 var DRAG={muu:'被鼠标拖拽悬空反馈',xiaolan:'小蓝-被拎起',classic:'小蓝-被拎起'};
 function allAnims(){return (F.anims||[]).concat(F.pool||[])}
-function randPlay(tag){var a=allAnims();if(!a.length)return;var x=a[Math.floor(Math.random()*a.length)];useMedia(dirId(),x.name);try{V.currentTime=0}catch(e){}V.play&&V.play();post({name:x.name}).then(function(r){st(r.ok?((tag||'桌面已做')+'『'+(x.label||x.name)+'』'):(r.message||'触发失败'))})}
+function randPlay(tag){var a=allAnims();if(!a.length)return;var x=a[Math.floor(Math.random()*a.length)];if(poseByAnimName(dirId(),x.name)){post({name:x.name}).then(function(r){st(r.ok?((tag||'桌面已做')+'『'+(x.label||x.name)+'』'):(r.message||'触发失败'))});return}useMedia(dirId(),x.name);try{V.currentTime=0}catch(e){}V.play&&V.play();post({name:x.name}).then(function(r){st(r.ok?((tag||'桌面已做')+'『'+(x.label||x.name)+'』'):(r.message||'触发失败'))})}
 function media(f,n){var ok=false;try{ok=!!(V&&V.canPlayType&&String(V.canPlayType('video/webm; codecs="vp9"')).replace(/no/g,''))}catch(e){};var ext=ok?'webm':'mp4';return '/media/'+encodeURIComponent(f)+'/'+encodeURIComponent(n)+'.'+ext}
 function relayMedia(f,n){return '/api/qqbot-settings/pet-media?form='+encodeURIComponent(f)+'&name='+encodeURIComponent(n)}
+// ── 2D 表情层：语义动作视频压在经典素材上面，播完淡出，回到老动画 ──
+var POSE={screen:'caught',hold:'caught',grab:'caught',reach:'caught',scan:'look',look:'look',alert:'look',point:'look',wait:'idle',think:'idle',warn:'idle',nod:'nod',hm:'nod',wake:'nod',call:'wave',greet:'wave',say:'talk',talk:'talk'};
+var MOOD={'idle_01':1,look:1,nod:1,wave:1,caught:1,talk_01:1};
+var CH=document.getElementById('ch'),POSEBOX=document.getElementById('v');
+// 兜底立绘：桌面那台没开时，至少还有一张会呼吸的静态图
+if(CH){CH.onerror=function(){CH.style.display='none'};}
+// 动画名 → 语义 cue（网页按钮与桌面 cue 同一套词）
+var CUE={'被鼠标拖拽悬空反馈':'screen','小蓝-被拎起':'screen',待机:'wait','待机呼吸休闲':'think','小蓝-待机':'wait','MuU-待机':'wait',挥手:'call','小蓝-挥手':'call','MuU-挥手':'call',点头:'nod',说话:'say','小蓝-说话':'say','MuU-说话':'say',看:'scan','小蓝-看看':'scan',指向:'point','小蓝-指':'point',开心:'greet','小蓝-开心':'greet','MuU-开心':'greet'};
+var POOL_CUES=['恰个零食','看看你','甩甩头','伸个懒腰','打个盹','翻个身','深呼吸','站稳','整理裙摆','抖抖尾巴','揉揉眼睛'];
+function posesHot(f){if(l2d[f]&&l2d[f].poses)POSES_sync()}
+function poseByAnimName(f,name){
+  var cue=CUE[name];if(!cue)return false;var d=l2d[f];if(!d||!d.poses||!d.poses[cue])return false;
+  POSES_sync();return posePlay(d.poses[cue].anim);
+}
+var poseEl=null,poseOn=false,posing=0,l2d={};
+function poseUrl(form,motion){return '/ll2d-pose/'+encodeURIComponent(motion)+'.webm?form='+encodeURIComponent(form)}
+function poseIdle(){clearTimeout(posing);if(!poseEl)return false;try{poseEl.pause()}catch(e){}poseEl.style.display='none';poseOn=false;POSEBOX.style.visibility='';return true}
+function posePlay(motion){
+  var f=dirId();
+  if(!l2d[f]||!l2d[f].enabled)return false;
+  if(!poseEl){
+    poseEl=document.createElement('video');
+    poseEl.muted=true;poseEl.playsInline=true;poseEl.setAttribute('playsinline','');
+    poseEl.style.cssText='position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;transition:opacity .16s ease';
+    POSEBOX.parentNode.appendChild(poseEl);
+    poseEl.addEventListener('ended',function(){if(!poseOn)return;poseOn=false;poseEl.style.display='none';POSEBOX.style.visibility='';if(POSEBOX.dataset.n)POSEBOX.play&&POSEBOX.play()});
+  }
+  var src=poseUrl(f,motion);
+  if(poseEl.dataset.src!==src){poseEl.dataset.src=src;poseEl.dataset.m=motion;poseEl.src=src}
+  poseEl.style.display='block';POSEBOX.style.visibility='hidden';poseOn=true;clearTimeout(posing);
+  var dur=8.0;for(var i=0;i<POSES.length;i++){if(POSES[i].anim===motion)dur=POSES[i].duration||dur}
+  posing=setTimeout(function(){poseIdle()},(dur+0.5)*1000);
+  poseEl.currentTime=0;poseEl.play&&poseEl.play().catch(function(){poseIdle()});
+  return true;
+}
 function useMedia(f,n){var u=media(f,n);if(V.dataset.src===u)return;V.dataset.src=u;V.dataset.n=n;
  V.onerror=function(){V.onerror=null;V.dataset.src='';st('⚠ 画面加载失败：'+u+(u.indexOf('.webm')>0?'（尝试 MP4 兑底）':'（中继也不行？）'));
   if(u.indexOf('.webm')>0){V.src=media(f,n).replace('.webm','.mp4')}else{V.src=relayMedia(f,n)}};V.src=u}
@@ -88,18 +126,22 @@ function render(){var f=F.form||'xiaolan';document.getElementById('title').textC
  document.getElementById('pool').innerHTML=ph;
  if(!V.dataset.src)useMedia(dirId(),F.anims[0].name);
  Array.prototype.forEach.call(document.getElementById('forms').children,function(b){b.onclick=function(){st('切换中…');post({action:'switch-form',target:b.dataset.f}).then(function(r){st(r.ok?('已切换为『'+(r.label||b.dataset.f)+'』'):(r.message||'切换失败'));load()})}});
- Array.prototype.forEach.call(document.getElementById('anims').children,function(b){b.onclick=function(){st('做了动作：'+b.textContent);useMedia(dirId(),b.dataset.n);try{V.currentTime=0}catch(e){}V.play&&V.play();post({name:b.dataset.n}).then(function(r){st(r.ok?('桌面已做『'+b.textContent+'』'):(r.message||'触发失败'))})}});
- Array.prototype.forEach.call(document.getElementById('pool').children,function(b){b.onclick=function(){var lb=b.textContent.replace('✨ ','');st('做了动作：'+lb);useMedia(dirId(),b.dataset.n);try{V.currentTime=0}catch(e){}V.play&&V.play();post({name:b.dataset.n}).then(function(r){st(r.ok?('桌面已做『'+lb+'』'):(r.message||'触发失败'))})}});
+ Array.prototype.forEach.call(document.getElementById('anims').children,function(b){b.onclick=function(){st('做了动作：'+b.textContent);var cue=CUE[b.dataset.n];if(cue&&l2d[dirId()]&&l2d[dirId()].poses){POSES_sync();if(posePlay(l2d[dirId()].poses[cue].anim)){post({name:b.dataset.n}).then(function(){})}}useMedia(dirId(),b.dataset.n);try{V.currentTime=0}catch(e){}V.play&&V.play();post({name:b.dataset.n}).then(function(r){st(r.ok?('桌面已做『'+b.textContent+'』'):(r.message||'触发失败'))})}});
+ Array.prototype.forEach.call(document.getElementById('pool').children,function(b){b.onclick=function(){var lb=b.textContent.replace('✨ ','');st('做了动作：'+lb);posesHot(dirId());useMedia(dirId(),b.dataset.n);try{V.currentTime=0}catch(e){}V.play&&V.play();post({name:b.dataset.n}).then(function(r){st(r.ok?('桌面已做『'+lb+'』'):(r.message||'触发失败'))})}});
 }
 function st(t){document.getElementById('st').textContent=t}
-function load(){fetch('/api/qqbot-settings/pet-anim').then(function(r){if(r.status===401){location.href='/';throw new Error('relogin')}return r.json()}).then(function(j){if(!j.ok)return st(j.message||'桌宠接口没就绪（她可能关机了）');var changed=!F||F.form.id!==j.form.id;if(changed){F={form:j.form,formLabel:j.form.label,formEmoji:j.form.emoji,forms:j.forms,anims:j.anims,pool:j.pool||[]};V.dataset.src='';V.dataset.n='';V.removeAttribute('src');V.load&&V.load();render();}var base='当前形态：'+j.form.label+' · 每5秒自动同步';
+function loadL2d(f){if(!f||l2d[f])return;l2d[f]='loading';fetch('/api/qqbot-settings/pet-live2d?form='+encodeURIComponent(f)).then(function(r){return r.json()}).then(function(j){l2d[f]=(j&&j.poses&&Object.keys(j.poses).length)?j:{enabled:false};POSES_sync()}).catch(function(){l2d[f]={enabled:false}})}
+var POSES=[];function POSES_sync(){if(!poseEl)return;var d=l2d[dirId()];if(d&&d.poses){var out=[];for(var k in d.poses){if(Object.prototype.hasOwnProperty.call(d.poses,k))out.push({anim:d.poses[k].anim,cue:k,duration:d.poses[k].duration})}POSES=out;return}POSES=[]}
+function POSES_old(){returnl2d[dirId()]&&l2d[dirId()].poses?Object.keys(l2d[dirId()].poses).map(function(k){return {anim:l2d[dirId()].poses[k].anim,cue:k,duration:l2d[dirId()].poses[k].duration}}):[]}
+function load(){fetch('/api/qqbot-settings/pet-anim').then(function(r){if(r.status===401){location.href='/';throw new Error('relogin')}return r.json()}).then(function(j){if(!j.ok)return st(j.message||'桌宠接口没就绪（她可能关机了）');var changed=!F||F.form.id!==j.form.id;if(changed){F={form:j.form,formLabel:j.form.label,formEmoji:j.form.emoji,forms:j.forms,anims:j.anims,pool:j.pool||[]};V.dataset.src='';V.dataset.n='';V.removeAttribute('src');V.load&&V.load();render();}loadL2d(dirId());var base='当前形态：'+j.form.label+' · 每5秒自动同步';
   // 画面诊断（2026-11-01）：截图就能定位视频问题
   if(V.error&&V.error.code){st(base+'｜⚠ 视频解码失败 code='+V.error.code+' src='+V.dataset.src)}
   else if(V.dataset.src&&V.readyState>=2){st(base+'｜画面 OK（'+(V.dataset.src.split('.').pop())+'）')}
   else if(V.dataset.src){st(base+'｜画面加载中… '+V.dataset.src+'（超过 15 秒还空白就刷新重进）')}
   else{st(base)}
+  if(CH&&!CH.getAttribute('src')){CH.src='/ll2d-char/idle.png';CH.style.display='block'}
  }).catch(function(e){if(e.message!=='relogin')st('连不上桌宠服务（主人电脑没开？）')})}
-document.getElementById('rnd').onclick=function(){st('随机来一个…');post({action:'random'}).then(function(r){st(r.ok?'桌面已随机做动作':(r.message||'触发失败'))})};
+document.getElementById('rnd').onclick=function(){st('随机来一个…');var f=dirId();if(l2d[f]&&l2d[f].poses){var pool=['look','nod','wave','caught','idle'].filter(function(c){return l2d[f].poses[c]});if(pool.length){POSES_sync();posePlay(l2d[f].poses[pool[Math.floor(Math.random()*pool.length)]].anim)}}post({action:'random'}).then(function(r){st(r.ok?'桌面已随机做动作':(r.message||'触发失败'))})};
 (function(){var v=document.getElementById('v');if(!v||!window.matchMedia||!window.matchMedia('(pointer:fine)').matches)return;
  document.addEventListener('mousemove',function(e){var r=v.getBoundingClientRect();if(!r.width)return;
   var dx=(e.clientX-(r.left+r.width/2))/Math.max(160,window.innerWidth/2),dy=(e.clientY-(r.top+r.height/2))/Math.max(160,window.innerHeight/2);

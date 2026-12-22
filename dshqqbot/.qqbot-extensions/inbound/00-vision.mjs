@@ -9,10 +9,18 @@
  * 配置：local-llm-config.json 里 `visionBridge: false` 可整关；`visionModel` /
  *       `visionEndpoint` 可换模型和端点。
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { dataRootOf, loadConfig } from '../lib/local-llm.mjs';
-import { describeImage, imageRefsOf } from '../lib/vision.mjs';
+// 2026-12-17：入站扩展自身会被宿主加 ?v=<mtime> 重新 import，但它**静态 import 的 lib 不会**，
+//   于是改了 lib/vision.mjs 也不生效（这次视觉修复就卡在这）。
+//   做法：按 lib 的 mtime 拼 ?v=，lib 一改就是新 URL → 必然拿到新代码，不用手动改版本号。
+const VISION_MTIME = (() => {
+  try { return String(Math.round(statSync(fileURLToPath(new URL('../lib/vision.mjs', import.meta.url))).mtimeMs)); }
+  catch { return '0'; }
+})();
+const { describeImage, imageRefsOf } = await import(`../lib/vision.mjs?v=${VISION_MTIME}`);
 
 export const name = 'vision-bridge';
 

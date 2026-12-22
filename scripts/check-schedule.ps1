@@ -16,10 +16,14 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$OutFile = 'F:\qqbot\logs\check-schedule.log',
+    [string]$OutFile = "",
     [int]$TailLines = 20
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 
+# param() 里拿不到 $QQBOT_ROOT，默认值在这里补
+if (-not $OutFile) { $OutFile = "$QQBOT_ROOT\logs\check-schedule.log" }
 $ErrorActionPreference = 'Continue'
 
 $buf = New-Object System.Collections.Generic.List[string]
@@ -134,7 +138,7 @@ if ($isAdmin) {
     }
 } else {
     Add-Line '  [非管理员] 本进程跑不了 powercfg /waketimers，改读 install 时导出的快照：'
-    $wf = 'F:\qqbot\logs\waketimers.log'
+    $wf = "$QQBOT_ROOT\logs\waketimers.log"
     if (Test-Path -LiteralPath $wf) {
         $stamp = (Get-Item -LiteralPath $wf).LastWriteTime
         Add-Line ('  文件: ' + $wf + '  导出时间: ' + $stamp)
@@ -150,7 +154,7 @@ if ($isAdmin) {
 # ---------------------------------------------------------------------------
 Add-Section ('5. boot.log 最近 ' + $TailLines + ' 行')
 # ---------------------------------------------------------------------------
-$blog = 'F:\qqbot\logs\boot.log'
+$blog = "$QQBOT_ROOT\logs\boot.log"
 if (Test-Path -LiteralPath $blog) {
     $tail = Get-Content -LiteralPath $blog -Tail $TailLines -ErrorAction SilentlyContinue
     foreach ($ln in $tail) { Add-Line ('  ' + $ln) }

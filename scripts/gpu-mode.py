@@ -135,11 +135,16 @@ def set_fan(restore=False):
     背景：Windows 下 NVIDIA 不开放 fan control，nvidia-smi 只能读不能写；用户的风扇
     由 FanControl 统一管理（GPU 日常 22%、CPU 55%）。fan-mode.py 生成两份 FanControl
     配置，任务开始切「任务档」（GPU 80%），结束切回「日常档」。
+
+    2026-12-19 改：任务开始不再「切」任务档，只**申请**（--task），
+    实际升不升由看门狗按 GPU 温度 + 持续负载决定 —— 原来这里一压，
+    连跑个检测脚本都把风扇顶到 56%，主人嫌吵。结束（restore）才真回 daily。
     """
     if not os.path.exists(FANMODE):
         print("[gpu-mode] 缺少 scripts/fan-mode.py，无法切风扇档")
         return 3
-    args = [sys.executable, FANMODE, "--daily" if restore else "--task"]
+    args = ([sys.executable, FANMODE, "--daily"] if restore
+            else [sys.executable, FANMODE, "--task", "--minutes", "20", "--job", "gpu-mode"])
     try:
         p = subprocess.run(args, timeout=90, creationflags=CREATE_NO_WINDOW)
         return 0 if p.returncode == 0 else 4

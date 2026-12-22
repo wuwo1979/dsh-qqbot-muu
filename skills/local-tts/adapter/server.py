@@ -1097,6 +1097,41 @@ class IndexBackend:
         return body, "wav"
 
 
+class VoxCpmBackend:
+    """VoxCPM2（localai :8188 /tts，代理到 :8189 worker）。
+
+    和 gsv/breeze/index 不同：不是参考音克隆，而是「文字描述音色」——
+    profile 里用 voice 字段写英文/中文描述（或直接写 localai 的音色 id）。
+    进程由 localai 自己管（8188 常驻，worker 懒启动），适配层只转发。
+    """
+    name = "voxcpm"
+    supports_speed = True          # worker 内部用 ffmpeg atempo 变速
+
+    def __init__(self, base: str, timeout: float) -> None:
+        self.base, self.timeout = base, timeout
+
+    def health(self) -> Dict[str, Any]:
+        return {"base": self.base, "reachable": probe(self.base)}
+
+    def synth(self, text: str, prof: Dict[str, Any], speed: float) -> Tuple[bytes, str]:
+        payload: Dict[str, Any] = {
+            "text": text,
+            "voice": prof.get("voice") or prof.get("voice_desc") or prof.get("instruction") or "",
+            "speed": float(speed),
+            "format": "wav",
+        }
+        for k in ("cfg_value", "timesteps", "normalize"):
+            if prof.get(k) is not None:
+                payload[k] = prof[k]
+        st, body, ctype = http_post_json(self.base.rstrip("/") + "/tts", payload, self.timeout)
+        if st != 200:
+            raise UpstreamError(st, body, ctype, self.name)
+        if not (body[:4] == b"RIFF" and body[8:12] == b"WAVE"):
+            raise UpstreamError(502, b'{"message":"voxcpm did not return wav"}',
+                                "application/json", self.name)
+        return body, "wav"
+
+
 # ─────────────────────────── 路由 ───────────────────────────
 class Adapter:
     def __init__(self, backends: Dict[str, Any], profiles: Dict[str, Any],
@@ -1189,6 +1224,9 @@ class Adapter:
         has_ref = bool(ref) and os.path.isfile(ref)
         if backend == "breeze":
             return has_ref or bool(prof.get("instruction"))
+        if backend == "voxcpm":
+            # VoxCPM2 不吃参考音，靠文字描述音色（voice/instruction 字段）
+            return bool(prof.get("voice") or prof.get("instruction") or prof.get("voice_desc"))
         return has_ref
 
     def _engine_default_prof(self, backend: str) -> Optional[Dict[str, Any]]:
@@ -1666,6 +1704,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--breeze", default=os.environ.get("TTS_BREEZE", DEFAULT_BREEZE))
     ap.add_argument("--index", default=os.environ.get("TTS_INDEX", DEFAULT_INDEX),
                     help="IndexTTS-2.5 服务地址（indextts_server.py :9890）")
+    ap.add_argument("--voxcpm", default=os.environ.get("TTS_VOXCPM", "http://127.0.0.1:8188"),
+                    help="VoxCPM2 服务地址（localai :8188 /tts → :8189 worker）")
     ap.add_argument("--backend", default="", help="默认后端 gsv|breeze")
     ap.add_argument("--profiles", default=os.path.join(here, "profiles.json"))
     ap.add_argument("--no-pid-file", action="store_true", default=False,
@@ -1706,6 +1746,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gsv": GsvBackend(a.gsv, a.timeout),
         "breeze": BreezeBackend(a.breeze, a.timeout, a.breeze_pcm_rate),
         "index": IndexBackend(a.index, a.timeout),
+        "voxcpm": VoxCpmBackend(a.voxcpm, a.timeout),
     }
     root = os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.abspath(__file__)))))   # server.py 在 <root>/skills/local-tts/adapter/

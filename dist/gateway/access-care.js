@@ -9,29 +9,35 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const CARE_CACHE_TTL = 5000;
-let _cache = { at: 0, people: [], groups: [] };
+// 2026-12-17（P0 级鉴权）：缓存原来只按时间、不区分 dataRoot——同进程多账号时，
+// 第一个被查的账号的名单会被另一个账号复用 5 秒（私密媒体闸门同样读这里）。
+// 改成按 dataRoot 分桶，语义不变（仍是 5s TTL、改名单最多 5s 生效）。
+let _cache = new Map();
 
 const norm = (v) => (Array.isArray(v) ? v.map((x) => String(x ?? '').trim()).filter(Boolean) : []);
 
 /** 读特别关心名单（people=特别关心的人 / groups=特别关心群），带 5s 缓存 */
 export function readCareLists(dataRoot) {
+    const key = String(dataRoot || '');
     const now = Date.now();
-    if (now - _cache.at < CARE_CACHE_TTL) return _cache;
+    const hit = _cache.get(key);
+    if (hit && now - hit.at < CARE_CACHE_TTL) return hit;
     let people = [];
     let groups = [];
     try {
-        const j = JSON.parse(readFileSync(join(dataRoot, '.qqbot-extensions', 'data', 'group-tiers.json'), 'utf8'));
+        const j = JSON.parse(readFileSync(join(key, '.qqbot-extensions', 'data', 'group-tiers.json'), 'utf8'));
         people = norm(j?.priorityPeople);
         groups = norm(j?.priority).map((s) => String(s).replace(/^group:/, ''));
     }
     catch { /* 文件不存在 = 名单为空 = care 模式下全拒 */ }
-    _cache = { at: now, people, groups };
-    return _cache;
+    const rec = { at: now, people, groups };
+    _cache.set(key, rec);
+    return rec;
 }
 
 /** 测试用：清缓存 */
 export function resetCareCache() {
-    _cache = { at: 0, people: [], groups: [] };
+    _cache.clear();
 }
 
 /**

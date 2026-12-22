@@ -48,6 +48,7 @@ const QQBOT_ROOT = (() => {
  *  与 config.js / features/local-models.js 共用同一套语义，避免三处各算一遍。 */
 const QQBOT_SCRIPTS_ROOT = SCRIPTS_ROOT;
 import { SCRIPTS_ROOT } from '../shared/paths.js';
+import { readCareLists } from './access-care.js';
 
 /** 允许出站的本地媒体根目录（P0-4）：[MEDIA]/send_media 只能引用这些目录内的文件
  *  2026-11-28 加 'out'：统一产出目录（图/视频/音频/文本）在 out/ 下，不再走 media/。
@@ -99,6 +100,47 @@ function assertMediaPath(localPath, config) {
     try { if (!qqStatSync(real).isFile()) throw new Error('not file'); }
     catch { throw new Error(`媒体路径不是文件：${basename(raw)}`); }
     return real;
+}
+
+/**
+ * 私密媒体可见性闸门（2026-12-17）—— 与扩展侧 lib/privacy-media.mjs 同口径。
+ *
+ * 数据面：`<dataRoot>/.qqbot/private/**` 下的文件一律视为私密（出图隐私档就落在这里）。
+ * 规则：只允许私聊（c2c）发给 主人（config.owners）或「特别关心的人」（group-tiers.json 的
+ *       priorityPeople）；群聊（group）和非特别关心的 c2c 一律拒绝。
+ * 为什么放在 sendMedia 这个唯一咽喉：模型可能绕开 draw 工具，用 [MEDIA]、qq_send、
+ *       botplay 卡片等任何路径去发；只要走 sender.sendMedia 就逃不掉这一层。
+ */
+function assertPrivateMediaTarget(localPath, target, config) {
+    let dr = '';
+    try { dr = dataRootOf(config); } catch { /* config 不全时放行（没有数据根就没有私密目录） */ }
+    if (!dr)
+        return;
+    let isPriv = false;
+    try {
+        const privRoot = resolve(dr, '.qqbot', 'private');
+        const rel = relative(privRoot, resolve(String(localPath)));
+        isPriv = !!rel && !rel.startsWith('..') && !isAbsolute(rel);
+    }
+    catch { /* 路径解析失败按非私密处理（assertMediaPath 已保证是文件） */ }
+    if (!isPriv)
+        return;
+    const scope = String(target?.scope ?? '');
+    const tid = String(target?.targetId ?? target?.peerId ?? target?.openid ?? '');
+    if (scope !== 'c2c' || !tid)
+        throw new Error('私密图像/数据只能私聊发给特别关心的人，不会发到群里');
+    let owners = [];
+    // 2026-12-22：schema 里 owners 在 groupAdmin.owners（顶层 owners 只有老配置/部分 profile 有）。
+    // 只读顶层会让"群管 owner"被自己的隐私图闸门拒掉 —— 两处都认。
+    try {
+        const a = Array.isArray(config?.owners) ? config.owners : [];
+        const b = Array.isArray(config?.groupAdmin?.owners) ? config.groupAdmin.owners : [];
+        owners = [...new Set([...a, ...b].map(String).filter(Boolean))];
+    } catch { /* ignore */ }
+    let people = [];
+    try { people = readCareLists(dr).people.slice(); } catch { /* 名单读不到=空名单 */ }
+    if (!owners.includes(tid) && !people.includes(tid))
+        throw new Error('私密图像/数据只允许主人或特别关心的人查看');
 }
 // [qqbot-mod] host-lock —— 同一机器人只许一个 DSH 实例连 QQ（防双答案/会话两开）
 function qqbotHostLock(dataRoot, logger) {
@@ -835,6 +877,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         sendMedia: async (target, kind, source) => {
             // ── P0-4 本地媒体路径闸门：任意绝对路径 → 只允许项目内媒体/表情包目录 ──
             if (source?.localPath) source = { ...source, localPath: assertMediaPath(source.localPath, config) };
+            // ── 私密媒体闸门（2026-12-17）：.qqbot/private 下只允许私聊发给主人/特别关心的人 ──
+            if (source?.localPath) assertPrivateMediaTarget(source.localPath, target, config);
             // ── P1 表情包闸门(唯一咽喉, [MEDIA]标记 与 send_media 工具都汇于此) ──
             // 只对"库内图片的主动发送"生效; URL/非库路径/语音视频文件放行。
             let gateHit = false;
@@ -851,21 +895,38 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 : source.localPath
                     ? { localPath: source.localPath }
                     : {};
+            const sendOnce = async (t) => {
+                if (kind === 'image')
+                    return await bot.sendImage(t, srcOpt);
+                if (kind === 'video')
+                    return await bot.sendVideo(t, srcOpt);
+                if (kind === 'voice')
+                    return await bot.sendVoice(t, srcOpt);
+                return await bot.sendFile(t, srcOpt);
+            };
+            let usedTarget = target;
             let out;
-            if (kind === 'image')
-                out = await bot.sendImage(target, srcOpt);
-            else if (kind === 'video')
-                out = await bot.sendVideo(target, srcOpt);
-            else if (kind === 'voice')
-                out = await bot.sendVoice(target, srcOpt);
-            else
-                out = await bot.sendFile(target, srcOpt);
+            try {
+                out = await sendOnce(target);
+            }
+            catch (err) {
+                // 2026-12-17：长任务（高清出图/小剧场）画完时原被动 msgId 往往已经过期，
+                // 原来 sendMedia 直接抛错 ⇒ 图白画。这里和 sendMarkdown 一样：去掉 msgId 主动重试一次。
+                if (!target?.msgId)
+                    throw err;
+                const act = { ...target };
+                for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId'])
+                    delete act[k];
+                logger.warn(`sendMedia 被动回复失败，去 msgId 转主动重试: ${err instanceof Error ? err.message : String(err)}`);
+                out = await sendOnce(act);
+                usedTarget = act;
+            }
             const id = out?.message?.id;
-            pushSent(target, id);
+            pushSent(usedTarget, id);
             // 发送成功后才记录(失败不占预算/去重); 库内图且群内才算表情包发送
             if (gateHit && id !== undefined && source.localPath) {
                 try {
-                    stickerGate.noteSent(target.scope === 'group' ? target.targetId : undefined, source.localPath);
+                    stickerGate.noteSent(usedTarget.scope === 'group' ? usedTarget.targetId : undefined, source.localPath);
                 }
                 catch { /* 记录失败不影响发送 */ }
             }

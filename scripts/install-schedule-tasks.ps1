@@ -19,9 +19,13 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$LogPath = 'F:\qqbot\logs\install-schedule.log'
+    [string]$LogPath = ""
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 
+# param() 里拿不到 $QQBOT_ROOT，默认值在这里补
+if (-not $LogPath) { $LogPath = "$QQBOT_ROOT\logs\install-schedule.log" }
 $ErrorActionPreference = 'Continue'
 
 $script:LogOk = $true
@@ -36,7 +40,7 @@ function Log {
     } catch { $script:LogOk = $false }
 }
 
-$LOG = 'F:\qqbot\logs\install-schedule.log'
+$LOG = "$QQBOT_ROOT\logs\install-schedule.log"
 # 每跑一次用一个分隔头，别把历史冲掉
 Log '============================================================'
 Log 'install-schedule-tasks.ps1  START'
@@ -210,21 +214,21 @@ $script:account = $account
 # ---- 3. QQBootWake：07:30 唤醒 + AtLogOn ----
 Log '--- [3] QQBootWake (daily 07:30, WakeToRun=true, + AtLogOn) ---'
 $xmlBoot = New-TaskXml -StartBoundary '2026-11-26T07:30:00' -WakeToRun $true `
-    -Exec 'cmd.exe' -Args '/c "F:\qqbot\scripts\boot-tasks.cmd"' -WorkDir 'F:\qqbot\scripts' `
+    -Exec 'cmd.exe' -Args '/c "$QQBOT_ROOT\scripts\boot-tasks.cmd"' -WorkDir "$QQBOT_ROOT\scripts" `
     -WithLogonTrigger $true -ExecLimit 'PT30M'
 if (-not (Set-TaskFromXml -Name 'QQBootWake' -Xml $xmlBoot)) { $fail++ }
 
 # ---- 4a. QQSleepReminder：23:20 ----
 Log '--- [4a] QQSleepReminder (daily 23:20 -> sleep-reminder.ps1) ---'
 $xmlRemind = New-TaskXml -StartBoundary '2026-11-25T23:20:00' -WakeToRun $false `
-    -Exec 'powershell.exe' -Args '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "F:\qqbot\scripts\sleep-reminder.ps1"' -WorkDir 'F:\qqbot\scripts' `
+    -Exec 'powershell.exe' -Args '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$QQBOT_ROOT\scripts\sleep-reminder.ps1"' -WorkDir "$QQBOT_ROOT\scripts" `
     -WithLogonTrigger $false -ExecLimit 'PT10M'
 if (-not (Set-TaskFromXml -Name 'QQSleepReminder' -Xml $xmlRemind)) { $fail++ }
 
 # ---- 4b. QQSleep2325：23:25 休眠 ----
 Log '--- [4b] QQSleep2325 (daily 23:25 -> sleep-2325.cmd = shutdown /h /f) ---'
 $xmlSleep = New-TaskXml -StartBoundary '2026-11-25T23:25:00' -WakeToRun $false `
-    -Exec 'cmd.exe' -Args '/c "F:\qqbot\scripts\sleep-2325.cmd"' -WorkDir 'F:\qqbot\scripts' `
+    -Exec 'cmd.exe' -Args '/c "$QQBOT_ROOT\scripts\sleep-2325.cmd"' -WorkDir "$QQBOT_ROOT\scripts" `
     -WithLogonTrigger $false -ExecLimit 'PT5M'
 if (-not (Set-TaskFromXml -Name 'QQSleep2325' -Xml $xmlSleep)) { $fail++ }
 
@@ -249,8 +253,8 @@ foreach ($old in @('DSH_Shutdown_2325', 'DSH_Remind_2320')) {
 # 6. 导出 powercfg 证据 + 校验
 # ---------------------------------------------------------------------------
 Log '--- [6] export powercfg evidence ---'
-$wtFile = 'F:\qqbot\logs\waketimers.log'
-$paFile = 'F:\qqbot\logs\powercfg-a.log'
+$wtFile = "$QQBOT_ROOT\logs\waketimers.log"
+$paFile = "$QQBOT_ROOT\logs\powercfg-a.log"
 
 $wt = (& powercfg.exe /waketimers 2>&1 | Out-String)
 Log ('powercfg /waketimers => ' + ($wt.Trim() -replace "`r?`n", ' / '))

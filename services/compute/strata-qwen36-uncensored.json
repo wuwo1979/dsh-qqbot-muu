@@ -1,0 +1,27 @@
+{
+  "_说明": "Qwen3.6-35B-A3B 无审查版（HauhauCS Aggressive，社区下载量最高）运行配置。Q4_K_M 21.17GB，与现有 UD-Q4_K_XL 同一底座与架构（qwen35moe），所以 tokenizer 直接复用 packs\\qwen36-ud-q4_k_xl；参数沿用实测过的 kv int8 + kv-resident 20480。",
+  "_mtp": "该仓库发布的是 imatrix 重制的标准 GGUF，README 未提 MTP 草稿头，所以先不给 --mtp（给了引擎可能因缺张量起不来）。如果之后确认带 MTP，可改成 \"--mtp\",\"2\"。",
+  "exe": "component:strata-engine",
+  "args": [
+    "--native",
+    "F:/Ollama/strata-model/models/qwen36-uncensored/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+    "--max-context",
+    "131072",
+    "--prefill",
+    "auto",
+    "--kv",
+    "int8",
+    "--kv-resident",
+    "20480"
+  ],
+  "cwd": "<STRATA:control>",
+  "tokenizer": "F:/Ollama/strata-model/packs/qwen36-ud-q4_k_xl/tokenizer",
+  "model_name": "qwen3.6-35b-a3b-uncensored",
+  "arch": "qwen35moe",
+  "log": "<REPO>/logs/strata-qwen36-uncensored.log",
+  "lib_dirs": [],
+  "port": 8180,
+  "gpu": 0,
+  "gpus_asked": true,
+  "open_browser": false
+}

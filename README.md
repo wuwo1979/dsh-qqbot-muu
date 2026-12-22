@@ -293,6 +293,19 @@ access:
 **自己的 openid 在哪看**：对方发一条消息后，`harness.log` 里那条入站记录会带完整 openid；
 浮窗「任务管理」新建任务时也要求填同一串完整 openid（不是尾号）。
 
+### 出图 / 媒体隐私（只给特别关心的人看）
+
+人给命令（聊天里说「画一张…」或 `/画 描述`）→ 它出图 → 能发出来，但**涉及隐私的图只给主人和
+「特别关心的人」（`priorityPeople`）看**：
+
+- 私密图（prompt 命中 `draw-config.json` 的 `privacy.keywords`，或显式 `privacy:"private"`）
+  **只私聊发给请求者本人，绝不发到群里**；普通用户要私密图会被直接拒绝（不画、不发）。
+- 私密图落 `<dataRoot>/.qqbot/private/`，任务记录也走私密目录；工具结果不回传私密图本地路径。
+- 第二道闸门在宿主所有出站媒体的唯一咽喉 `sender.sendMedia`：就算绕过 draw 工具用
+  `[MEDIA]` / `qq_send` 硬发 `.qqbot/private/**`，只要目标不是主人/特别关心的人的私聊，一律发不出去。
+- 默认关键词与配置示例在 `draw-config.json` 的 `privacy` 段（不写即用默认）；自测
+  `node scripts/selftest-draw-privacy.mjs`。
+
 ## 🚀 新装即用（v0.1.7 · 只缺省才写入的默认值）
 
 下载插件后**不用手工调**：启动时做一次"补丁式迁移"，只往**空位**里补默认值。

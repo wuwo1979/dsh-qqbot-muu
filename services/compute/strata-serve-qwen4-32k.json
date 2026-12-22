@@ -1,0 +1,24 @@
+{
+  "exe": "component:strata-q4-lite",
+  "args": [
+    "--native",
+    "<REPO>/.models/llm/strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact.strata",
+    "--ple-gguf",
+    "<REPO>/.models/llm/strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf",
+    "--max-context",
+    "32768",
+    "--prefill",
+    "auto"
+  ],
+  "cwd": "<STRATA:control>",
+  "tokenizer": "<REPO>/.models/llm/strata/models/qwen4-35b-a3b/tokenizer",
+  "model_name": "qwen4-35b-a3b-compact",
+  "arch": "qwen4exp",
+  "log": "<REPO>/logs/strata-qwen4-32k.engine.log",
+  "lib_dirs": [],
+  "port": 8080,
+  "gpu": 0,
+  "gpus_asked": true,
+  "host": "127.0.0.1",
+  "open_browser": false
+}

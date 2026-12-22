@@ -1,4 +1,6 @@
-$log = 'F:\qqbot\logs\localgpu.log'
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+$log = "$QQBOT_ROOT\logs\localgpu.log"
 "start $(Get-Date -Format o)" | Out-File -Encoding utf8 $log
 function Log($m) { $m | Out-File -Append -Encoding utf8 $log }
 

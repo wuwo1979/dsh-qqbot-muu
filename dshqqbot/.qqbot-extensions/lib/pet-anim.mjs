@@ -22,6 +22,7 @@
 import { openSync, readSync, closeSync, statSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { repoRoot } from './repo-root.mjs';
 
 // ── 形态注册表 ─────────────────────────────────────────────────────────
 // anims：语义动作表（浮窗按钮直接映射；旧「群口令+固定文案」链路已废弃，2026-10-31 主人拍板）。
@@ -138,6 +139,13 @@ const MENU_LABELS = [
   { label: '🐟 变大肥鱼', target: 'muu' },
 ];
 let _menuLoopStarted = false;
+let _menuLoopStopped = false;
+
+/** 停掉右键菜单消费循环（插件卸载/自检用）。重挂时 ensurePetMenu 会重新拉起。 */
+export function stopPetMenu() {
+  _menuLoopStopped = true;
+  _menuLoopStarted = false;
+}
 
 async function registerPetMenu() {
   try {
@@ -178,7 +186,10 @@ async function petMenuLoop() {
         }
       }
     } catch { waitMs = 30000; }
-    await new Promise((r2) => setTimeout(r2, waitMs));
+    // 2026-12-20 U1-PET：卸载后不许再醒 —— 否则长轮询会一直挂着，重载还会叠出第二个循环。
+    if (_menuLoopStopped) return;
+    await new Promise((r2) => setTimeout(r2, Math.min(waitMs, 30000)));
+    if (_menuLoopStopped) return;
   }
 }
 
@@ -186,6 +197,7 @@ async function petMenuLoop() {
 export function ensurePetMenu() {
   if (_menuLoopStarted) return;
   _menuLoopStarted = true;
+  _menuLoopStopped = false;
   petMenuLoop().catch(() => { _menuLoopStarted = false; });
 }
 
@@ -199,7 +211,7 @@ function harnessLogPath() {
 let _ep = null; // {port, token, mtimeMs, at}
 
 /** 从日志尾部惰性解析最新一次启动的端口+token；force=true 无视 mtime 缓存 */
-function readWebEndpoint(force = false) {
+export function readWebEndpoint(force = false) {
   try {
     const p = harnessLogPath();
     let st;
@@ -433,12 +445,74 @@ export async function petAnim(name, { form = null, surface = 'any' } = {}) {
     if (!ep) return { ok: false, reason: 'no-endpoint', message: 'token 刷新失败' };
     res = await call(ep);
   }
-  if (res.status === 200 && res.body && res.body.ok) return { ok: true, playbackId: res.body.playbackId };
+  if (res.status === 200 && res.body && res.body.ok) {
+    // 顺手把语义 cue 推给 2D 表情层（前端 /ll2d-pose 用）；失败不影响原动作。
+    // petId 用当前真实形态（切形态有过渡期，不能拿目标形态的 id 冒充）。
+    pushCue(name, _lastForm || f.id);
+    return { ok: true, playbackId: res.body.playbackId };
+  }
   return {
     ok: false,
     reason: (res.body && res.body.reason) || `http-${res.status}`,
     message: (res.body && res.body.message) || String(res.status),
   };
+}
+
+// ── 2D 表情层桥（可选） ────────────────────────────────────────────────
+/**
+ * 动作名 → 语义 cue，交给桌宿注入的前端脚本去切动作。
+ * 不做就什么都不发生：桌宠照常播原动画。
+ */
+const ANIM_CUE = {
+  '被鼠标拖拽悬空反馈': 'screen', '小蓝-被拎起': 'screen',
+  '小蓝-待机': 'wait', 'MuU-待机': 'wait', '待机呼吸休闲': 'think',
+  '小蓝-挥手': 'call', 'MuU-挥手': 'call',
+  '小蓝-说话': 'say', 'MuU-说话': 'say',
+  '小蓝-看看': 'scan', '小蓝-指': 'point',
+  '小蓝-开心': 'greet', 'MuU-开心': 'greet',
+};
+
+function cueOf(name) {
+  return ANIM_CUE[name] || String(name || '').replace(/^(小蓝|MuU|de娘)-/, '');
+}
+
+let _lastCue = { cue: "", at: 0 };
+
+/** 最近一次推出去的 cue（排查「表情没跟动作」用） */
+export function lastCuePushed() { return { ..._lastCue }; }
+
+/**
+ * cue 送给 dsh-pet 注入的客户端脚本。
+ * 走子进程 + 加载器垫片：harness 进程的模块解析根不是 F:\qqbot，直接 import 会炸。
+ * 失败全静默——桌面照常播老动画。
+ */
+function pushCue(name, petId) {
+  try {
+    if (_hidden) return; // 桌宠藏着就别发
+    const cue = cueOf(name);
+    if (!cue) return;
+    const ep = readWebEndpoint();
+    if (!ep) return;
+    _lastCue = { cue, at: Date.now() };
+    // 2026-12-22：回退值不再写死作者盘符，和别的扩展一样从 repo-root 推。
+    const root = (process.env.QQBOT_ROOT || process.env.DSH_QQBOT_ROOT || repoRoot()).replace(/\\/g, "/");
+    // 2026-12-21：默认关。真浏览器验过「注入脚本接得住 SSE + /ll2d-pose 能播」再打开，
+    // 否则每次动作都白跑一个节点进程（还会让钩子测出 ECONNREFUSED）。
+    if (process.env.QQBOT_PET_CUE !== "1") return;
+    const script = root + "/qqbot-mod/scripts/pet-cue-send.mjs";
+    if (!existsSync(script)) return;
+    const shim = "file:///" + root + "/qqbot-mod/scripts/pet-cue-shim.mjs";
+    const spawn = process.getBuiltinModule("node:child_process").spawn;
+    const cp = spawn(process.execPath, ["--import", shim, script, cue, petId], {
+      cwd: root,
+      env: { ...process.env, QQBOT_ROOT: root, QQBOT_DSH_PORT: String(ep.port), QQBOT_DSH_TOKEN: ep.token },
+      stdio: "ignore",
+      windowsHide: true,
+      detached: false,
+    });
+    cp.on("error", () => {});
+    cp.unref();
+  } catch { /* 没装/没端点/平台不支持都算了 */ }
 }
 
 /** 随机挑一个动作（当前形态；不含待机语义） */

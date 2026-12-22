@@ -1,0 +1,68 @@
+{
+  "_说明": "语音（TTS）配置。keepText=true 表示语音条之外正文照常发（推荐：听不清还能看字）。rateJitter/pitchJitter 每次合成随机抖一…",
+  "_本地TTS说明": "provider=edge 用 edge-tts（微软网页接口，在线）；provider=http 走本地模型：skills/local-tts/adapter…",
+  "_音色建议": "本地档默认=xiaolan_vox（VoxCPM2 文字描述的小女孩音色，爸爸 2026-12-18 定下）；其余可选：xiaolan=GSV 少女风、xiao…",
+  "provider": "http",
+  "endpoint": "http://127.0.0.1:9881/v1/audio/speech",
+  "_model说明": "留空=每个音色用它自己的原生引擎（xiaolan 系→gsv，breeze 系→breeze，emo 系→index）。之前写死 index，导致所有音色都被强…",
+  "enabled": true,
+  "mode": "sometimes",
+  "prob": 0.1,
+  "voice": "xiaolan_vox",
+  "speed": 1,
+  "_speed说明": "本地模型档的语速（1.0 正常）。注意 rate/pitch 只在 edge 档生效，本地档的可爱感靠音高（换参考音）+ speed，实测抬语速并不抬音高，只是…",
+  "voiceProfiles": {
+    "gentle": {
+      "voice": "",
+      "type": "edge-neural · 在线",
+      "size": "在线合成（本地无模型；音频落 .qqbot/tts/，每条 10~60KB）",
+      "quality": "高",
+      "rate": "+2%",
+      "pitch": "+2Hz"
+    },
+    "lively": {
+      "voice": "",
+      "type": "edge-neural · 在线",
+      "size": "在线合成（本地无模型；音频落 .qqbot/tts/，每条 10~60KB）",
+      "quality": "高",
+      "rate": "+6%",
+      "pitch": "+6Hz"
+    },
+    "lazy": {
+      "voice": "",
+      "type": "edge-neural · 在线",
+      "size": "在线合成（本地无模型；音频落 .qqbot/tts/，每条 10~60KB）",
+      "quality": "中高",
+      "rate": "+1%",
+      "pitch": "+0Hz"
+    },
+    "toughMale": {
+      "voice": "",
+      "type": "edge-neural · 在线",
+      "size": "在线合成（本地无模型；音频落 .qqbot/tts/，每条 10~60KB）",
+      "quality": "高",
+      "rate": "+2%",
+      "pitch": "-2Hz"
+    }
+  },
+  "rate": "+2%",
+  "pitch": "+0Hz",
+  "rateJitter": 1,
+  "pitchJitter": 1,
+  "tailProb": 0.1,
+  "maxChars": 70,
+  "minChars": 2,
+  "cooldownMs": 45000,
+  "keepText": true,
+  "timeoutMs": 300000,
+  "model": "",
+  "vramSoft": true,
+  "_vramSoft说明": "显存不够也强启本地引擎（适配层 --vram-policy soft）：超出显存的部分走 Windows 共享显存（CUDA Sysmem Fallback），…",
+  "wslIndex": {
+    "_说明": "主人专属：用 WSL Linux 跑 IndexTTS2（默认关闭，不影响他人）。enabled=true 时本地语音只允许 index 引擎、完全拒绝 gsv…",
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:9891",
+    "refAudio": "./"
+  },
+  "warm": false
+}

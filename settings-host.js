@@ -34,7 +34,7 @@ const __repoRoot = (() => {
  * ②表情包图库管理 API(列表/缩略图/批量/导入), 与 dsh-qqbot 共享同进程 store 单例。
  * 仅 web profile 装配; 同源 fence 抄 modsearch。
  */
-import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, copyFileSync, renameSync, openSync, readSync, closeSync, createWriteStream } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, copyFileSync, renameSync, unlinkSync, openSync, readSync, closeSync, createWriteStream } from 'node:fs';
 import { basename, extname, join, resolve, dirname, normalize, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
@@ -1404,7 +1404,26 @@ export function apply(ctx) {
       let up = false
       try { const r = await fetch('http://127.0.0.1:9222/json/version'); up = r.ok } catch {}
       if (!up) {
-        const chrome = ['C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'].find((x) => existsSync(x))
+        // 2026-12-19 修：原来写死 C:\Program Files 两个路径，装到别的盘（或只用 Edge）就找不到。
+        // 改成 环境变量 → 注册表 → 默认目录 三级探测，和 qun-login.js 里的浏览器探测同源。
+        const chrome = (() => {
+            const c = [];
+            const env = String(process.env['CHROME_PATH'] ?? '').trim();
+            if (env) c.push(env);
+            for (const k of ['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA']) {
+                const base = String(process.env[k] ?? '').trim();
+                if (base) c.push(join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+            }
+            try {
+                const rel = execFileSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe', '/ve'], { encoding: 'utf8', windowsHide: true });
+                const m = rel.match(/REG_SZ\\s+(.+?)\\s*$/m);
+                if (m) c.push(m[1].trim());
+            }
+            catch { /* 注册表没这项就跳过 */ }
+            return c.find((x) => x && existsSync(x));
+        })();
+        /** 2026-12-19：Chrome 探测抽成函数，避免多处各写一份死路径（抖音发送那处就漏改过）。 */
+        const findChrome = () => chrome;
         if (!chrome) return writeJson(res, 200, { ok: false, error: '没找到 Chrome，没法走浏览器发送' })
         try {
           const c = spawn(chrome, ['--remote-debugging-port=9222', '--user-data-dir=' + __repoRoot() + '/tmp/chrome-dy', '--no-first-run', 'about:blank'], { detached: true, stdio: 'ignore', windowsHide: true })
@@ -1533,7 +1552,7 @@ export function apply(ctx) {
       let up = false
       try { const r = await fetch('http://127.0.0.1:9222/json/version'); up = r.ok } catch {}
       if (!up) {
-        const chrome = ['C:\Program Files\Google\Chrome\Application\chrome.exe', 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'].find((x) => existsSync(x))
+        const chrome = findChrome()
         if (!chrome) return writeJson(res, 200, { ok: false, error: '没找到 Chrome' })
         try {
           const c = spawn(chrome, ['--remote-debugging-port=9222', '--user-data-dir=' + __repoRoot() + '/tmp/chrome-dy', '--no-first-run', 'about:blank'], { detached: true, stdio: 'ignore', windowsHide: true })
@@ -3679,6 +3698,19 @@ function editPrompt(id){
     writeJson(res, 200, { ok: okN, total: ids.length });
   });
 
+  // 清空回收站（client/qqbot-settings.js 的「🧹 清空回收站」调用；0 = 全部物理删除）
+  route(ctx, 'POST', '/api/qqbot-settings/stickers/trash-purge', async (req, res) => {
+    try {
+      const body = await readJsonBody(req);
+      const store = (body && typeof body.dataDir === 'string' && body.dataDir) ? getStickerStore(body.dataDir) : getStickerStore();
+      const purged = store.cleanupTrash(0);
+      try { store.flush && store.flush(); } catch { /* ignore */ }
+      writeJson(res, 200, { ok: true, purged });
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+    }
+  });
+
   // 导入: {paths?: string[], urls?: string[], files?: [{name,dataBase64}]} → 逐项导入
   route(ctx, 'POST', '/api/qqbot-settings/stickers/import', async (req, res) => {
     const body = await readJsonBody(req);
@@ -4496,12 +4528,27 @@ function extCfgPath(root, which) {
     return join(root, '.qqbot-extensions', f);
   }
 
-  function readExtCfg(p) {
+  /**
+   * 带原因码地读扩展配置。
+   * 旧 readExtCfg 把"文件不在""JSON 坏了""不是对象"全压成 {} ——
+   * 调用方拿 {} 加一个字段再整份写回，就把别的设置抹平了（v4 第 53 行点名）。
+   * 返回 { value, corrupt, missing }：
+   *   corrupt=true → 文件在但读不出来，调用方**必须拒绝写入**并让人去修
+   */
+  function readExtCfgDetailed(p) {
+    if (!p) return { value: {}, corrupt: false, missing: true };
+    if (!existsSync(p)) return { value: {}, corrupt: false, missing: true };
     try {
-      if (!p || !existsSync(p)) return {};
       const o = JSON.parse(readFileSync(p, 'utf8'));
-      return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
-    } catch { return {}; }
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return { value: {}, corrupt: true, missing: false };
+      return { value: o, corrupt: false, missing: false };
+    } catch { return { value: {}, corrupt: true, missing: false }; }
+  }
+  function readExtCfg(p) {
+    const r = readExtCfgDetailed(p);
+    // 兼容旧调用方：仍然返回对象，但坏文件会带上 __readError 让上层能察觉
+    if (r.corrupt) { try { Object.defineProperty(r.value, '__readError', { value: true, enumerable: false }); } catch { /* ignore */ } }
+    return r.value;
   }
 
   // 探一下本地推理服务（1.5 秒超时，探不到不算错，只是前端显示"离线"）
@@ -5013,8 +5060,11 @@ function extCfgPath(root, which) {
   //  开启状态仍然落在各扩展自己的 enabled 字段（扩展每次调用都重读配置 ⇒ 改完立刻生效，
   //  不破坏已有行为）；没有扩展配置文件的模块（视频创作台 / 陪玩）落在
   //  `config/modules.state.json`（只记 id → bool，缺项按注册表 default）。
-  const MODULE_FALLBACK = [
-    { id: 'chat', name: '聊天与群管理', icon: '💬', group: 'core', order: 10, default: true, toggleable: false, config: null, surfaces: { dock: ['roster', 'chat', 'out', 'session'] }, desc: '收发消息 / 群组管理 / 审批（基础能力，不可关闭）', effect: '关掉就没有 qqbot 了' },
+  /** 非法 enabled 的哨兵值。用 Symbol 而不是 false —— false 是"明确的关"，两者绝不能混。 */
+  const INVALID_ENABLED = Symbol('invalid-enabled');
+  /** 判定来源不明时仍然放行的模块（没有它 qqbot 就跑不起来，拒绝属于故障扩大） */
+  const MR_CORE_SAFE = new Set(['chat', 'memory', 'localLlm']);
+  const MODULE_FALLBACK = [    { id: 'chat', name: '聊天与群管理', icon: '💬', group: 'core', order: 10, default: true, toggleable: false, config: null, surfaces: { dock: ['roster', 'chat', 'out', 'session'] }, desc: '收发消息 / 群组管理 / 审批（基础能力，不可关闭）', effect: '关掉就没有 qqbot 了' },
     { id: 'memory', name: '长期记忆', icon: '🧠', group: 'core', order: 20, default: true, config: 'memory-config.json', surfaces: { dock: ['memory'] }, desc: '记人 / 记群 / 记偏好', effect: '关掉后不再写入也不再召回' },
     { id: 'localLlm', name: '本地代答 / 本地模型', icon: '🖥', group: 'core', order: 30, default: true, config: 'local-llm-config.json', surfaces: { dock: ['llm'] }, desc: '零 token 本地小模型代答', effect: '关掉后全走云端模型' },
     { id: 'draw', name: '画图', icon: '🎨', group: 'content', order: 10, default: true, config: 'draw-config.json', surfaces: { dock: [] }, desc: '本地出图', effect: '关掉后不加载模型、不占显存' },
@@ -5055,43 +5105,143 @@ function extCfgPath(root, which) {
   function readModulesState(root) {
     const f = modulesStateFile(root);
     if (!f) return {};
+    return readModulesStateDetailed(root).value;
+  }
+  /**
+   * 带原因码的读 modules.state.json。
+   * v4 第 53 行：**读失败不要退成空对象再覆盖其他项**。
+   * 旧实现 catch 里 return {}，上层拿 {} 加一个键再整份写回 → 其他模块的开关全被抹掉。
+   * 现在返回 { ok, missing, corrupt, value }，调用方据此拒绝整份覆盖。
+   */
+  function readModulesStateDetailed(root) {
+    const f = modulesStateFile(root);
+    if (!f) return { ok: false, missing: true, corrupt: false, value: {} };
+    if (!existsSync(f)) return { ok: true, missing: true, corrupt: false, value: {} };
     try {
       const j = JSON.parse(readFileSync(f, 'utf8'));
-      return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
-    } catch { return {}; }
+      if (!j || typeof j !== 'object' || Array.isArray(j)) return { ok: false, missing: false, corrupt: true, value: {} };
+      return { ok: true, missing: false, corrupt: false, value: j };
+    } catch { return { ok: false, missing: false, corrupt: true, value: {} }; }
   }
+  /** 最近一次写 modules.state.json 失败的真实原因（给前端显示用，不暴露绝对路径） */
+  let lastModulesStateError = '';
+  /**
+   * 写 modules.state.json：**同目录临时文件 + 原子替换**，失败保留旧值。
+   * v4 第 53 行要求「写入使用同目录临时文件、并发保护与原子替换，失败保留旧值」。
+   * 旧实现直接 writeFileSync 覆盖 —— 写到一半断电/被占就留下半截 JSON，下次读直接当空。
+   */
   function writeModulesState(root, obj) {
     const f = modulesStateFile(root);
     if (!f) return false;
-    mkdirSync(dirname(f), { recursive: true });
-    writeFileSync(f, JSON.stringify(obj, null, 2), 'utf8');
-    return true;
+    lastModulesStateError = '';
+    const tmp = f + '.' + process.pid + '.' + Date.now() + '.tmp';
+    try {
+      mkdirSync(dirname(f), { recursive: true });
+      writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+      // rename 在同目录下是原子的：要么还是旧文件，要么已经是完整新文件。
+      renameSync(tmp, f);
+      return true;
+    } catch (e) {
+      // 只读盘 / 目录被占 / 磁盘满 —— 务必返回 false 并说清原因，
+      // 不能抛出去让上层 500 一句"找不到数据根"（那会误导成账号没配）。
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch (_e) { /* 残留临时文件不影响旧值 */ }
+      // ★ 脱敏：异常原文里带本机绝对路径（EACCES: … open 'F:\qqbot\...'），
+      //   v4 要求「向 UI 返回脱敏错误码，勿直传含绝对路径的异常」。
+      lastModulesStateError = saneErrorCode(e, 'write-failed');
+      return false;
+    }
+  }
+  /**
+   * 把异常压成脱敏的短码（没有路径、没有用户目录、没有盘符）。
+   * 例：EACCES: permission denied, open 'F:\qqbot\secrets\x.json' → 'EACCES'
+   */
+  function saneErrorCode(e, fallback) {
+    const code = String((e && (e.code || e.name)) || '').trim();
+    if (code && /^[A-Z_]{2,24}$/.test(code)) return code;
+    const msg = String((e && e.message) || e || '');
+    const m = msg.match(/^[A-Z_]{2,24}/);
+    if (m) return m[0];
+    return fallback || 'error';
+  }
+  /** 对外错误文案统一走这里：给用户看的句子 + 机器码，**不夹带路径** */
+  function safeErrText(e, text) {
+    return { error: text || '操作失败', code: saneErrorCode(e, 'error') };
   }
   function featurePath(root, file) {
     return root ? join(root, '.qqbot-extensions', file) : '';
   }
-  /** 单个模块的生效状态：扩展配置文件里的显式 enabled > modules.state.json > 注册表默认 */
-  function moduleStateOf(root, m, st) {
+  /**
+   * 把前端传来的 enabled 归一成 boolean。
+   *  以前是 `body.enabled === true` —— 字符串 "true" / 数字 1 全被当成「关」，
+   *  用户点了"开启"结果被关掉，且返回还是 ok:true。现在认常见写法。
+   *
+   * ★ 2026-12-20 U1-STORE（v4 第 53 行）：**非法值不再当成"关"**。
+   *   旧实现把 null / 漏传 / 2 / "乱码" 一律 return false —— 用户传个 `enabled: 2`
+   *   本意大概率是"开"，结果被静默关掉，还回 ok:true。现在返回三态：
+   *      true / false  → 明确的开 / 明确的关
+   *      INVALID_ENABLED（Symbol）→ 非法，调用方必须回 400 且**不碰任何文件**
+   *   兼容的合法输入照旧：true/false、1/0、"true"/"false"、"on"/"off"、"yes"/"no"（大小写不敏感）。
+   */
+  function parseEnabled(v) {
+    if (v === true) return true;
+    if (v === false) return false;
+    if (typeof v === 'number') {
+      if (v === 1) return true;
+      if (v === 0) return false;
+      return INVALID_ENABLED;
+    }
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (s === 'true' || s === '1' || s === 'on' || s === 'yes') return true;
+      if (s === 'false' || s === '0' || s === 'off' || s === 'no') return false;
+      return INVALID_ENABLED;
+    }
+    return INVALID_ENABLED;
+  }
+  /**
+   * 单个模块的生效状态：扩展配置文件里的显式 enabled > modules.state.json > 注册表默认
+   * ★ 2026-12-20 U1-STORE：与 lib/module-gate.mjs 的 moduleStateOf **保持同一套语义**，
+   *   否则设置页显示的和运行时实际生效的会不一致（v4 第 55 行第 20 条要求零漂移，
+   *   但那种"复制算法再对比"不算证据 —— 真正的证据是本文件与 gate 在同一份坏数据上给出同一结论）。
+   *   新增：配置文件损坏 → from='unknown' + reason='ext-corrupt'，不退成注册表默认（那会悄悄弹开）。
+   */
+  function moduleStateOf(root, m, st, stCorrupt) {
+    const defOn = m.default !== false;
     if (m.config) {
       const p = featurePath(root, m.config);
-      const cfg = readExtCfg(p);
-      if (typeof cfg.enabled === 'boolean') return { enabled: cfg.enabled, exists: existsSync(p), from: 'ext', file: m.config };
-      return { enabled: m.default !== false, exists: existsSync(p), from: 'default', file: m.config };
+      const r = readExtCfgDetailed(p);
+      if (!r.corrupt && typeof r.value.enabled === 'boolean') {
+        return { enabled: r.value.enabled, exists: true, from: 'ext', file: m.config };
+      }
+      if (r.corrupt) {
+        // 不知道用户上次设的是开还是关 → 按"来源不明"分级：核心放行，其余拒绝
+        return { enabled: MR_CORE_SAFE.has(m.id), exists: true, from: 'unknown', file: m.config, reason: 'ext-corrupt' };
+      }
+      return { enabled: defOn, exists: r.missing === false, from: 'default', file: m.config };
     }
-    if (Object.prototype.hasOwnProperty.call(st, m.id)) return { enabled: st[m.id] === true, exists: true, from: 'state', file: 'modules.state.json' };
-    return { enabled: m.default !== false, exists: false, from: 'default', file: 'modules.state.json' };
+    if (st && Object.prototype.hasOwnProperty.call(st, m.id)) {
+      return { enabled: st[m.id] === true, exists: true, from: 'state', file: 'modules.state.json' };
+    }
+    if (stCorrupt) {
+      return { enabled: MR_CORE_SAFE.has(m.id), exists: true, from: 'unknown', file: 'modules.state.json', reason: 'state-corrupt' };
+    }
+    return { enabled: defOn, exists: false, from: 'default', file: 'modules.state.json' };
   }
   /** 组装给前端的模块列表（不返回绝对路径，少暴露本机目录结构）
    *  v2 清单字段：surfaces.dock（浮窗标签）/ effect（关掉的实际后果）/ order（同组内顺序）/ managed（external=外部插件） */
   function buildModules(req) {
-    const bot = nsBot(NSQ(new URL(req.url ?? '/', 'http://x')));
+    // ★ 与其他路由统一：无 ?ns= 时回落 NS（设置页当前账号）。旧实现用 NSQ 会给 undefined，
+    //   导致列表按"默认账号"算 → 显示的是别的号的开关状态。
+    const bot = nsBot(__qqNsOf(req));
     const root = resolveMemoryRoot(bot);
     const reg = readModulesRegistry();
-    const st = readModulesState(root);
+    const stRead = readModulesStateDetailed(root);
+    const st = stRead.value;
+    const stCorrupt = !stRead.ok && stRead.corrupt;
     const gOrder = {};
     (reg.groups || []).forEach((g, i) => { gOrder[g.id] = Number(g.order) || (i + 1) * 10; });
     const modules = reg.modules.map((m) => {
-      const s = moduleStateOf(root, m, st);
+      const s = moduleStateOf(root, m, st, stCorrupt);
       const dock = m.surfaces && Array.isArray(m.surfaces.dock) ? m.surfaces.dock : (Array.isArray(m.dock) ? m.dock : []);
       const external = m.managed === 'external';
       return {
@@ -5102,6 +5252,8 @@ function extCfgPath(root, which) {
         managed: external ? 'external' : 'internal',
         dock, default: m.default !== false,
         enabled: s.enabled, exists: s.exists, source: s.from, file: s.file,
+        // 判定来源不明时把原因带出去，让 UI 能显示"保守拒绝/配置损坏"而不是干巴巴一个关
+        ...(s.reason ? { reason: s.reason } : {}),
       };
     }).sort((a, b) => ((gOrder[a.group] || 999) - (gOrder[b.group] || 999)) || (a.order - b.order) || a.id.localeCompare(b.id));
     const groups = (reg.groups || []).map((g, i) => ({
@@ -5110,45 +5262,137 @@ function extCfgPath(root, which) {
     })).sort((a, b) => a.order - b.order);
     return { version: reg.version, groups, modules, paths: reg.paths || [], root };
   }
+  /**
+   * 两个 POST（/modules 与 /features）的共用实现 —— 2026-12-20 U1-STORE 合并。
+   * 之前两份代码各写一遍，修一处漏一处（ns 用错、回读用 !want、配置文件非原子写…全是同一份 bug 抄了两遍）。
+   *
+   * 契约（v4 第 53 行）：
+   *   · 非法 enabled → 400，且**原文件逐字节不变**
+   *   · 读失败 → 不拿空对象整份覆盖（会抹掉别的模块的开关）
+   *   · 写入 → 同目录临时文件 + 原子替换；失败保留旧值
+   *   · 报错 → 只给脱敏码，不带绝对路径
+   *   · 失败时回给前端的 enabled 必须是**磁盘上的真实值**，不是 !want（那会显示成相反状态）
+   *   · 回读确认只是"落盘成功"，不等于"运行时已生效"—— 后者要重启/重连才知道，由 UI 标"等待重启"
+   */
+  async function applyModuleSwitch(req, res, body, idKey) {
+    const id = String(body[idKey] || body.id || body.key || '').trim();
+    if (!id) return writeJson(res, 400, { ok: false, code: 'missing-id', error: '缺 ' + idKey });
+    let reg;
+    try { reg = readModulesRegistry(); }
+    catch (e) { return writeJson(res, 500, { ok: false, code: saneErrorCode(e, 'registry-read-failed'), error: '模块清单读不到，开关没动' }); }
+    const m = reg.modules.find((x) => x.id === id);
+    if (!m) return writeJson(res, 400, { ok: false, code: 'unknown-module', error: '注册表里没有这个模块: ' + id });
+    if (m.managed === 'external') return writeJson(res, 400, { ok: false, code: 'external-plugin', error: '「' + (m.name || id) + '」是独立插件，请到宿主插件页启停' });
+    if (m.toggleable === false) return writeJson(res, 400, { ok: false, code: 'not-toggleable', error: '「' + (m.name || id) + '」是基础模块，不能关闭' });
+
+    // ★ 非法值：400 且一个字节都不写。绝不能像旧实现那样静默当成"关"。
+    const want = parseEnabled(body.enabled);
+    if (want === INVALID_ENABLED) {
+      return writeJson(res, 400, {
+        ok: false, code: 'invalid-enabled', id, key: id,
+        error: 'enabled 只能是 true/false（也认 1/0、"on"/"off"），收到的是 ' + (
+          body.enabled === null ? 'null' : body.enabled === undefined ? '缺失' : JSON.stringify(body.enabled)),
+      });
+    }
+
+    // ★ ns 归属：必须和别的路由用同一个解析器（__qqNsOf 会回落到 NS = 设置页当前账号）。
+    //   旧实现用 NSQ(u)，没有 ?ns= 时给 undefined → nsBot(undefined) 落到"默认账号"，
+    //   于是"给 B 账号关视频"实际关到了别的账号上。
+    //   2026-12-22：客户端（两处模块开关）是把 ns 放在 **body** 里 POST 的、URL 不带 ?ns=，
+    //   只读 __qqNsOf(req) 仍会落到默认账号 —— 优先取 body.ns，没有才看 query。
+    const wantNs = String((body && (body.ns ?? body._ns)) ?? '').trim() || __qqNsOf(req);
+    const bot = nsBot(wantNs);
+    const root = resolveMemoryRoot(bot);
+    if (!root) return writeJson(res, 400, { ok: false, code: 'no-data-root', error: '找不到数据根（先配置机器人账号）' });
+
+    let wrotePath = '';
+    if (m.config) {
+      const p = featurePath(root, m.config);
+      if (!p) return writeJson(res, 400, { ok: false, code: 'no-data-root', error: '找不到数据根（先配置机器人账号）' });
+      // ★ 读失败不许退成空对象 —— 否则整份写回会把 draw-config.json 里的 privacy/steps/seed
+      //   这些无关字段全抹掉（v4 第 53 行点名）。
+      const read = readExtCfgDetailed(p);
+      if (read.corrupt) {
+        return writeJson(res, 500, {
+          ok: false, code: 'ext-config-corrupt', id, key: id,
+          error: '「' + (m.name || id) + '」的配置文件损坏，为免抹掉其他设置，这次没有写入。请先修好或删掉它再开关。',
+        });
+      }
+      const cur = read.value;
+      cur.enabled = want;
+      mkdirSync(dirname(p), { recursive: true });
+      const tmp = p + '.' + process.pid + '.' + Date.now() + '.tmp';
+      try {
+        writeFileSync(tmp, JSON.stringify(cur, null, 2), 'utf8');
+        renameSync(tmp, p);   // 同目录原子替换：要么旧值完整，要么新值完整
+      } catch (e) {
+        try { if (existsSync(tmp)) unlinkSync(tmp); } catch (_e) { /* 残留不影响旧值 */ }
+        const after0 = moduleStateOf(root, m, readModulesState(root));
+        return writeJson(res, 500, {
+          ok: false, code: saneErrorCode(e, 'write-failed'), id, key: id,
+          enabled: after0.enabled, source: after0.from,
+          error: '保存失败，开关未生效（磁盘上仍是' + (after0.enabled ? '开' : '关') + '）',
+        });
+      }
+      wrotePath = p;
+    } else {
+      // ★ 读失败不许整份覆盖：state 文件坏了就拒绝，让人去修，而不是悄悄清空别人的开关。
+      const stRead = readModulesStateDetailed(root);
+      if (!stRead.ok) {
+        return writeJson(res, 500, {
+          ok: false, code: stRead.corrupt ? 'state-corrupt' : 'state-unreadable', id, key: id,
+          error: '开关状态文件读不出来，为免抹掉其他模块的开关，这次没有写入。',
+        });
+      }
+      const st = stRead.value;
+      st[id] = want;
+      if (!writeModulesState(root, st)) {
+        const after0 = moduleStateOf(root, m, readModulesState(root));
+        return writeJson(res, 500, {
+          ok: false, code: lastModulesStateError || 'write-failed', id, key: id,
+          enabled: after0.enabled, source: after0.from,
+          error: '保存失败，开关未生效（磁盘上仍是' + (after0.enabled ? '开' : '关') + '）',
+        });
+      }
+      wrotePath = modulesStateFile(root);
+    }
+    // ★ 写完必须回读一次再报成功 —— 只认磁盘上的结果，不认我们自己的意图。
+    const after = moduleStateOf(root, m, readModulesState(root));
+    if (after.enabled !== want) {
+      return writeJson(res, 500, {
+        ok: false, code: 'readback-mismatch', id, key: id,
+        enabled: after.enabled, source: after.from,
+        error: '保存后回读不一致（磁盘上是' + (after.enabled ? '开' : '关') + '，期望' + (want ? '开' : '关') + '），开关未生效',
+      });
+    }
+    // ★ 有效值来自磁盘回读，避免"恰好等于默认值"造成假成功：
+    //   source='default' 说明根本没写进去、判定还是注册表默认，这时要如实标注。
+    writeJson(res, 200, {
+      ok: true, id, key: id, enabled: after.enabled, source: after.from,
+      // 落盘 ≠ 运行时生效。扩展每次现读配置，所以绝大多数情况下"已应用"；
+      // 但需要重启才重建的（占显存的模型、常驻进程）由前端按 module 的 nature 标"等待重启"。
+      applied: after.from !== 'default',
+      pending: after.from === 'default',
+      wrote: wrotePath ? basename(wrotePath) : '',
+    });
+  }
   route(ctx, 'GET', '/api/qqbot-settings/modules', async (req, res) => {
     try {
       const r = buildModules(req);
       // root 只留给旧接口回显；新接口不带本机绝对路径
       writeJson(res, 200, { ok: true, version: r.version, groups: r.groups, modules: r.modules, paths: r.paths });
     } catch (e) {
-      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+      writeJson(res, 500, { ok: false, ...safeErrText(e, '模块清单读不到') });
     }
   });
   /** 开关一个模块：扩展配置型写 {dataRoot}/.qqbot-extensions/<file> 的 enabled；其余写 modules.state.json */
   route(ctx, 'POST', '/api/qqbot-settings/modules', async (req, res) => {
     try {
       const body = await readJsonBody(req);
-      if (!body || typeof body !== 'object') return writeJson(res, 400, { ok: false, error: 'body 必须是 JSON 对象' });
-      const id = String(body.id || body.key || '').trim();
-      if (!id) return writeJson(res, 400, { ok: false, error: '缺 id' });
-      const reg = readModulesRegistry();
-      const m = reg.modules.find((x) => x.id === id);
-      if (!m) return writeJson(res, 400, { ok: false, error: '注册表里没有这个模块: ' + id });
-      if (m.managed === 'external') return writeJson(res, 400, { ok: false, error: '「' + (m.name || id) + '」是独立插件，请到宿主插件页启停' });
-      if (m.toggleable === false) return writeJson(res, 400, { ok: false, error: '「' + (m.name || id) + '」是基础模块，不能关闭' });
-      const want = body.enabled === true;
-      const bot = nsBot(NSQ(new URL(req.url ?? '/', 'http://x')));
-      const root = resolveMemoryRoot(bot);
-      if (m.config) {
-        const p = featurePath(root, m.config);
-        if (!p) return writeJson(res, 400, { ok: false, error: '找不到数据根（先配置机器人账号）' });
-        const cur = readExtCfg(p);
-        cur.enabled = want;
-        mkdirSync(dirname(p), { recursive: true });
-        writeFileSync(p, JSON.stringify(cur, null, 2), 'utf8');
-      } else {
-        const st = readModulesState(root);
-        st[id] = want;
-        if (!writeModulesState(root, st)) return writeJson(res, 400, { ok: false, error: '找不到数据根（先配置机器人账号）' });
-      }
-      writeJson(res, 200, { ok: true, id, key: id, enabled: want });
+      if (!body || typeof body !== 'object') return writeJson(res, 400, { ok: false, code: 'bad-body', error: 'body 必须是 JSON 对象' });
+      return await applyModuleSwitch(req, res, body, 'id');
     } catch (e) {
-      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+      writeJson(res, 500, { ok: false, ...safeErrText(e, '开关没生效') });
     }
   });
   // 旧接口（2026-11-28 之前的前端/脚本还在用）：同一份注册表，只是换了外形 key/label/features
@@ -5163,38 +5407,16 @@ function extCfgPath(root, which) {
       }));
       writeJson(res, 200, { ok: true, root: r.root, groups: r.groups, features, modules: r.modules });
     } catch (e) {
-      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+      writeJson(res, 500, { ok: false, ...safeErrText(e, '功能清单读不到') });
     }
   });
   route(ctx, 'POST', '/api/qqbot-settings/features', async (req, res) => {
     try {
       const body = await readJsonBody(req);
-      if (!body || typeof body !== 'object') return writeJson(res, 400, { ok: false, error: 'body 必须是 JSON 对象' });
-      const id = String(body.key || body.id || '').trim();
-      if (!id) return writeJson(res, 400, { ok: false, error: '缺 key' });
-      const reg = readModulesRegistry();
-      const m = reg.modules.find((x) => x.id === id);
-      if (!m) return writeJson(res, 400, { ok: false, error: '没有这个功能: ' + id });
-      if (m.managed === 'external') return writeJson(res, 400, { ok: false, error: '「' + (m.name || id) + '」是独立插件，请到宿主插件页启停' });
-      if (m.toggleable === false) return writeJson(res, 400, { ok: false, error: '「' + (m.name || id) + '」是基础模块，不能关闭' });
-      const want = body.enabled === true;
-      const bot = nsBot(NSQ(new URL(req.url ?? '/', 'http://x')));
-      const root = resolveMemoryRoot(bot);
-      if (m.config) {
-        const p = featurePath(root, m.config);
-        if (!p) return writeJson(res, 400, { ok: false, error: '找不到数据根' });
-        const cur = readExtCfg(p);
-        cur.enabled = want;
-        mkdirSync(dirname(p), { recursive: true });
-        writeFileSync(p, JSON.stringify(cur, null, 2), 'utf8');
-      } else {
-        const st = readModulesState(root);
-        st[id] = want;
-        if (!writeModulesState(root, st)) return writeJson(res, 400, { ok: false, error: '找不到数据根' });
-      }
-      writeJson(res, 200, { ok: true, key: id, id, enabled: want });
+      if (!body || typeof body !== 'object') return writeJson(res, 400, { ok: false, code: 'bad-body', error: 'body 必须是 JSON 对象' });
+      return await applyModuleSwitch(req, res, body, 'key');
     } catch (e) {
-      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+      writeJson(res, 500, { ok: false, ...safeErrText(e, '开关没生效') });
     }
   });
 
@@ -6486,7 +6708,7 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       audit(gc.bot.cwd, { ev: 'group.send', ns: gc.bot.id, gid, text: text.slice(0, 120), ok: r.ok, code: r.ok ? undefined : (r.err && r.err.code) });
       let ctxNote = '';
       if (r.ok && body.insertContext === true) {
-        const why = await appendUserRelayToPeer(String(body.ns || 'im-qqbot'), 'group', gid, text).catch((e) => { audit(gc.bot.cwd, { ev: 'group.send.insertContext-failed', ns: gc.bot.id, error: String((e && e.message) || e) }); return 'failed'; });
+        const why = await appendUserRelayToPeer(gc.bot.id, 'group', gid, text).catch((e) => { audit(gc.bot.cwd, { ev: 'group.send.insertContext-failed', ns: gc.bot.id, error: String((e && e.message) || e) }); return 'failed'; });
         if (why) audit(gc.bot.cwd, { ev: 'group.send.insertContext-skipped', ns: gc.bot.id, gid, reason: why });
         ctxNote = why ? '(' + (WHY_MAP[why] || why) + ')' : '(已写入上下文: 用户代你发送)';
       }
@@ -6509,7 +6731,7 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       audit(gc.bot.cwd, { ev: 'chat.send', ns: gc.bot.id, openid, text: text.slice(0, 120), ok: r.ok, code: r.ok ? undefined : (r.err && r.err.code) });
       let ctxNote = '';
       if (r.ok && body.insertContext === true) {
-        const why = await appendUserRelayToPeer(String(body.ns || 'im-qqbot'), 'c2c', openid, text).catch((e) => { audit(gc.bot.cwd, { ev: 'chat.send.insertContext-failed', ns: gc.bot.id, error: String((e && e.message) || e) }); return 'failed'; });
+        const why = await appendUserRelayToPeer(gc.bot.id, 'c2c', openid, text).catch((e) => { audit(gc.bot.cwd, { ev: 'chat.send.insertContext-failed', ns: gc.bot.id, error: String((e && e.message) || e) }); return 'failed'; });
         if (why) audit(gc.bot.cwd, { ev: 'chat.send.insertContext-skipped', ns: gc.bot.id, openid, reason: why });
         ctxNote = why ? '(' + (WHY_MAP[why] || why) + ')' : '(已写入上下文: 用户代你发送)';
       }
@@ -7233,9 +7455,20 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
     const t = line.trim();
     return RE_HIST_BEGIN_LINE.test(t) || /\[Chat history begins\]/i.test(t);
   });
+  // 时间头现在也会追加在消息末尾（群聊），另有私聊的 [消息号: xxxxx] 前置；两边都剥。
+  const RE_TIME_TAIL = /\n?\s*\[(?:\d{4}-\d{2}-\d{2}\s[^\]]*|当前时间[^\]]*)\]\s*$/;
+  const RE_MSGNO_HEAD = /^\s*\[消息号:[^\]]*\]\s*\r?\n?/;
+  const RE_MSGNO_ANY = /\[消息号:[^\]]*\][ \t]*/g;
   function chatPeelTimeHead(text) {
     // QQ 入站文本头形如 "[2026-09-15 周二 11:06]\n\n"（老版是 "[当前时间 2026-09-05 周六 19:08]"）, 整体剥掉
-    return String(text || '').replace(RE_TIME_HEAD, '');
+    return String(text || '').replace(RE_MSGNO_HEAD, '').replace(RE_MSGNO_ANY, '').replace(RE_TIME_HEAD, '').replace(RE_TIME_TAIL, '');
+  }
+  // 发送者标签：[昵称] / [昵称 #0913a] / [昵称 (openid) #0913a] → 昵称
+  function cleanSenderName(raw) {
+    return String(raw || '')
+      .replace(/\s+#[A-Za-z0-9_-]+\s*$/, '')
+      .replace(/\s*\([A-Za-z0-9_-]{6,}\)\s*$/, '')
+      .trim();
   }
   function chatDisplayClean(text, nameByMid) {
     let s = String(text || '');
@@ -7581,7 +7814,7 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       cur = null;
     };
     for (const line of String(body || '').split('\n')) {
-      const s = line.trim();
+      let s = line.trim();
       if (!s) continue;
       // ⚠️ 2026-10-01 修（主人实测："当前消息引用的消息显示给上一个人了"）：
       //   `[当前]` 是**分段点** —— 它之前属于历史（该收尾结算），之后的"引用块 + 正文"才是当前消息。
@@ -7593,6 +7826,10 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       // 媒体元数据行: 暂存, 等归属给下面那条带昵称的消息
       // (Layer 4 现输出 `- Image:/- Video:/- Voice:/- File:` 单数前缀, 此处一并覆盖)
       if (/^-\s*(Attachment URLs|Files?|Images?|ASR|Voices?|Videos?)\s*[:：]/i.test(s)) { pendingMeta.push(s); continue; }
+      // 2026-12-19: 历史打包改成编号行（`1. [昵称] 正文`）并带一行「（群友近况 N 条…）」
+      if (/^[（(]群友近况[^）)]*[）)]\s*$/.test(s)) continue;
+      const numbered = /^(\d+)\.\s+(.*)$/.exec(s);
+      if (numbered) s = numbered[2];
       // 2026-09-12 适配(token 瘦身后历史行变成 "[昵称]"): id 段设为**可选**, 老格式 "[昵称 (openid)]" 仍认;
       // 同时排除含冒号的方括号(如 "[图片: url]"), 免得把附件标记当成发送者。
       const m = s.match(/^\[([^\]\n:]*?)(?:\s*\([A-Za-z0-9_-]{6,}\))?\](.*)$/);
@@ -7600,16 +7837,17 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       //   `[引]` / `[/引]` / `[引用]` 是**块标记**而不是昵称壳 —— 命中它们时不能开新气泡，
       //   要当普通行并入当前段（真昵称在后面几行，交给 chatPolishOne 去找）。
       //   与 chatPolishOne 的 RE_MARKER_WORD 同款防御，此处之前漏了。
-      const isNick = m && m[1].trim() && !RE_MARKER_WORD.test(m[1].trim());
+      const tagNm = m ? cleanSenderName(m[1]) : '';
+      const isNick = m && tagNm && !RE_MARKER_WORD.test(tagNm);
       if (isNick) {
         // ⚠️ 2026-10-01：当前消息的引用块会先形成一个 sender 为空的段 —— 紧随的 [昵称] 行要**接管**它
         //   （引用块 + 正文同属一条消息），否则引用块会独立成一个没有名字的气泡。
         if (cur && !cur.sender) {
-          cur.sender = m[1].trim();
+          cur.sender = tagNm;
           cur.lines.push(...[m[2].trim(), ...pendingMeta].filter(Boolean));
         } else {
           flush();
-          cur = { sender: m[1].trim(), lines: [m[2].trim(), ...pendingMeta].filter(Boolean) };
+          cur = { sender: tagNm, lines: [m[2].trim(), ...pendingMeta].filter(Boolean) };
         }
         pendingMeta = [];
       }
@@ -7642,7 +7880,7 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
     const reTag = /\[([^\]\n:]*?)(?:\s*\([A-Za-z0-9_-]{6,}\))?\]/g;
     let tmm;
     while ((tmm = reTag.exec(b)) !== null) {
-      const nm = tmm[1].trim();
+      const nm = cleanSenderName(tmm[1]);
       if (!nm || RE_MARKER_WORD.test(nm)) continue;
       sender = nm;
       b = b.replace(tmm[0], '');
@@ -7892,6 +8130,30 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       let bot = nsBot(ns);
       const _chatLogOf = function () { try { return chatLogItems(bot, scope, peerId, 200) } catch { return [] } }
       if (!bot) return writeJson(res, 400, { error: '找不到该账号实例(请先在账号页配置 appId/appSecret)' });
+      // 会话记录不在时仍要把旧台账里的 <@openid>/占位 sender 洗成人话（与主路径同一口径）
+      const cleanLocalItems = async (list) => {
+        const arr = Array.isArray(list) ? list : [];
+        try {
+          const dd = join(resolveMemoryRoot(bot) || bot.cwd, '表情包');
+          const lm = await import('./dist/features/chat-ledger.js');
+          const mm = new Map();
+          let fb = '';
+          if (scope === 'group' && typeof lm.readGroupMembers === 'function') {
+            for (const m of (lm.readGroupMembers(dd, peerId) || [])) if (m && m.mid && m.name) mm.set(m.mid, m.name);
+          } else if (scope === 'c2c' && typeof lm.lookupNickByOpenid === 'function') {
+            fb = lm.lookupNickByOpenid(dd, peerId) || '';
+          }
+          for (const it of arr) {
+            if (!it) continue;
+            if (typeof it.text === 'string' && it.text.indexOf('<@') >= 0) it.text = chatDisplayClean(it.text, mm);
+            if (scope === 'c2c' && it.dir !== 'out') {
+              const s = String(it.sender || '');
+              if (!s || s === '群友' || s === '对方' || /^[0-9A-Fa-f]{32}$/.test(s)) it.sender = fb || '';
+            }
+          }
+        } catch { /* 清洗失败保持原样 */ }
+        return arr;
+      };
       const reg = await import('./dist/features/session-registry.js');
       let rec = typeof reg.findRecordByPeerWeb === 'function'
         ? reg.findRecordByPeerWeb(String(ns || ''), scope, peerId) : undefined;
@@ -7913,9 +8175,9 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       if (!rec || !rec.agent) {
         // [qqbot-mod] chat-local-only：会话记录没了，但"她说过的话"还在日志里
       {
-        const _lg1 = _chatLogOf()
+        const _lg1 = await cleanLocalItems(_chatLogOf())
         if (_lg1.length) return writeJson(res, 200, { ok: true, code: 'log-only', items: mergeChatLog([], _lg1, limit), hasMore: false, tailSeq: 0, msg: '会话记录已换/未就绪，已用本地消息台账补齐' })
-        const only = chatLocalOnlyItems(bot, scope, peerId, limit)
+        const only = await cleanLocalItems(chatLocalOnlyItems(bot, scope, peerId, limit))
         if (only.length) return writeJson(res, 200, { ok: true, code: 'local-only', items: mergeChatLog(only, _lg1 || [], limit), hasMore: false, msg: '只找到本地代答记录（会话记录已换/未就绪）' })
       }
       return writeJson(res, 200, { ok: true, code: 'no-session', items: [], hasMore: false, msg: '该目标暂无活跃会话' });
@@ -7924,16 +8186,19 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       const sess = agent && (agent.session || (agent.ctx && agent.ctx.session));
       if (!sess || typeof sess.seq !== 'number') {
         {
-        const _lg2 = _chatLogOf()
+        const _lg2 = await cleanLocalItems(_chatLogOf())
         if (_lg2.length) return writeJson(res, 200, { ok: true, code: 'log-only', items: mergeChatLog([], _lg2, limit), hasMore: false, tailSeq: 0, msg: '会话未就绪，已用本地消息台账补齐' })
-        const only2 = chatLocalOnlyItems(bot, scope, peerId, limit)
+        const only2 = await cleanLocalItems(chatLocalOnlyItems(bot, scope, peerId, limit))
         if (only2.length) return writeJson(res, 200, { ok: true, code: 'local-only', items: mergeChatLog(only2, _lg2 || [], limit), hasMore: false, msg: '只找到本地代答记录（会话未就绪）' })
       }
       return writeJson(res, 200, { ok: true, code: 'no-session', items: [], hasMore: false, msg: '会话未就绪' });
       }
       const snap = typeof sess.snapshotEvents === 'function' ? sess.snapshotEvents.bind(sess) : undefined;
       // 名字映射: c2c 用台账兜底 sender; group 读群成员表把 <@openid> 换成昵称
-      const dataDir = join(bot.cwd, '表情包');
+      // ⚠️ 数据根是 F:\qqbot\dshqqbot，不是会话工作目录 F:\qqbot。
+      //   以前写 join(bot.cwd,'表情包') 读不到台账/群成员表 ⇒ 私聊 sender 空、
+      //   群聊 <@openid> 换成 @短id、聊天气泡里的人名也跟着丢。
+      const dataDir = join(resolveMemoryRoot(bot) || bot.cwd, '表情包');
       const ledger = chatLedgerNames(dataDir);
       const nameByMid = new Map();
       if (scope === 'group') {
@@ -7943,7 +8208,13 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
           for (const m of mems) if (m && m.mid && m.name) nameByMid.set(m.mid, m.name);
         } catch { /* 无成员表不阻断 */ }
       }
-      const fallbackSender = scope === 'c2c' ? ((ledger.get('c2c:' + peerId) || {}).name || '') : '';
+      let fallbackSender = scope === 'c2c' ? ((ledger.get('c2c:' + peerId) || {}).name || '') : '';
+      if (scope === 'c2c' && !fallbackSender) {
+        try {
+          const lm = await import('./dist/features/chat-ledger.js');
+          fallbackSender = (lm.lookupNickByOpenid && lm.lookupNickByOpenid(dataDir, peerId)) || '';
+        } catch { /* 群成员表和台账都没有就只能用尾号/占位 */ }
+      }
       // 尾部倒扫: 默认从最新一条事件 seq 往前; beforeSeq=加载更早(beforeSeq 之前的)
       let items = [];
       const STEP = 200;   // 2026-10-04: 500 → 200（主人实测大跨度区间取不到数据，小步更容易落进有效区）
@@ -8011,6 +8282,12 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
         items.length = 0;
         for (const b of blocks) for (const one of b.arr) items.push(one);
       }
+      // 加载更早（beforeSeq）时，后面补进来的台账/db 只能比这一页更旧，
+      // 否则「最新台账」会被再次并进来挤掉旧页，上滑分页永远原地踏步。
+      const _olderCutoff = beforeSeq !== undefined
+        ? (items.length ? Math.min.apply(null, items.map((it) => Number(it.time) || Infinity)) : 0)
+        : undefined;
+      const _keepOlderExtra = (it) => _olderCutoff === undefined || (Number(it && it.time) || 0) < _olderCutoff;
       // QQ 媒体域的语音 URL → 经 /chat/voice-play 转 mp3 播放(浏览器解不了 SILK)
       for (const it of items) {
         if (!Array.isArray(it.images)) continue;
@@ -8088,6 +8365,7 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
                 var _cmSc = String(_cmO.scope || "")
                 if (_cmSc && _cmSc !== _cmWant && _cmSc.indexOf(peerId) < 0) continue
                 var _cmT = Number(_cmO.ts) || 0
+                if (!_keepOlderExtra({ time: _cmT })) continue
                 var _cmK = String(_cmT) + "|" + String(_cmO.reply).slice(0, 24)
                 if (_cmSeen[_cmK]) continue
                 _cmSeen[_cmK] = 1
@@ -8120,6 +8398,7 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
                 var _cmOne = _cmArr[_cmY]
                 if (!_cmOne) continue
                 var _cmT2 = Number(_cmOne.time) || 0
+                if (!_keepOlderExtra(_cmOne)) continue
                 var _cmK2 = String(_cmT2) + "|" + String(_cmOne.text || "").slice(0, 24)
                 if (_cmSeen[_cmK2]) continue
                 _cmSeen[_cmK2] = 1
@@ -8171,6 +8450,7 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
             const text = _stripInj(o.t);
             const imgs = Array.isArray(o.imgs) ? o.imgs.filter(Boolean) : [];
             if (!text && !imgs.length) continue;
+            if (!_keepOlderExtra({ time: Number(o.at) || 0 })) continue;
             _in.push({
               seq: 0,
               time: Number(o.at) || 0,
@@ -8197,13 +8477,45 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
         }
       } catch { /* 台账读失败不影响主路径 */ }
       // [qqbot-mod] chat-log-source：补上 msg-history 里的最新消息（按 秒+方向+前24字 去重）
-      try { items = mergeChatLog(items, _chatLogOf(), limit) } catch (eM) {}
+      try { items = mergeChatLog(items, _chatLogOf().filter(_keepOlderExtra), limit) } catch (eM) {}
       // [qqbot-mod] chat-db-source：会话快照不够长时，用记忆库的 chat 表补更早的历史
       try {
-        const _dbItems = await chatDbItems(bot, scope, peerId, limit)
+        const _dbItems = (await chatDbItems(bot, scope, peerId, limit)).filter(_keepOlderExtra)
         if (_dbItems.length) items = mergeChatLog(items, _dbItems, limit)
         if (diag && typeof diag === 'object') diag.dbFilled = _dbItems.length
       } catch { /* 补历史失败不影响主路径 */ }
+      // ── 最终统一清洗（2026-12-19）──
+      // 台账/msg-content 补进来的旧消息没走过 chatPolishOne：<@openid> 会原样露在气泡里，
+      // 私聊 sender 常是 openid/占位词。清洗后再按「秒+方向+前24字」去重，避免同一句
+      // 同时以「@某人…」和「<@…> …」两种形态出现两次。
+      try {
+        for (const it of items) {
+          if (!it) continue;
+          if (typeof it.text === 'string' && it.text.indexOf('<@') >= 0) {
+            it.text = chatDisplayClean(it.text, nameByMid);
+          }
+          if (scope === 'c2c' && it.dir !== 'out') {
+            const s = String(it.sender || '');
+            if (!s || s === '群友' || s === '对方' || /^[0-9A-Fa-f]{32}$/.test(s)) it.sender = fallbackSender || '';
+          }
+        }
+        const _keep = new Map();
+        const _score = (x) => {
+          const imgs = Array.isArray(x.images) ? x.images.length : 0;
+          const seq = Number(x.seq) > 0 ? 5 : 0;
+          const nm = (x.sender && x.sender !== '群友') ? 2 : 0;
+          return imgs * 10 + seq + nm + (x.by ? 0 : 1);
+        };
+        for (const it of items) {
+          if (!it) continue;
+          const k = Math.floor((Number(it.time) || 0) / 1000) + '|' + String(it.dir || '') + '|' + String(it.text || '').slice(0, 24);
+          const prev = _keep.get(k);
+          if (!prev || _score(it) > _score(prev)) _keep.set(k, it);
+        }
+        items = [..._keep.values()].sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+        while (items.length > limit) items.shift();
+        if (diag && typeof diag === 'object') diag.cleaned = items.length;
+      } catch { /* 清洗失败不阻断 */ }
       writeJson(res, 200, { ok: true, items, hasMore: !reachedEnd, tailSeq: sess.seq, debug: diag });
 
     } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }

@@ -1,0 +1,29 @@
+' Compute panel hidden launcher
+Option Explicit
+On Error Resume Next
+Dim fso, QQBOT_ROOT
+On Error GoTo 0
+Set fso = CreateObject("Scripting.FileSystemObject")
+QQBOT_ROOT = fso.GetParentFolderName(WScript.ScriptFullName)
+Do While Len(QQBOT_ROOT) > 3
+  If fso.FolderExists(QQBOT_ROOT & "\scripts") And fso.FolderExists(QQBOT_ROOT & "\config") Then Exit Do
+  QQBOT_ROOT = fso.GetParentFolderName(QQBOT_ROOT)
+Loop
+
+Function GetPy()
+  Dim p
+  GetPy = "python"
+  p = QQBOT_ROOT & "\.venv-draw\Scripts\python.exe"
+  If fso.FileExists(p) Then GetPy = p
+End Function
+Function GetPyw()
+  Dim q
+  GetPyw = "pythonw"
+  q = QQBOT_ROOT & "\.venv-draw\Scripts\pythonw.exe"
+  If fso.FileExists(q) Then GetPyw = q
+End Function
+Dim sh, cmd
+Set sh = CreateObject("WScript.Shell")
+sh.CurrentDirectory = "" & QQBOT_ROOT & "\\services\\compute"
+cmd = "cmd /c start """" /b """ & GetPyw() & """ """ & QQBOT_ROOT & "\\services\\compute\\panel.py"""
+sh.Run cmd, 0, False

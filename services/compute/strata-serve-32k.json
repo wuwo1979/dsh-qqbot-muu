@@ -1,0 +1,52 @@
+{
+  "exe": "component:strata-engine",
+  "args": [
+    "--native",
+    "<REPO>/.models/llm/strata/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+    "--max-context",
+    "32768",
+    "--prefill",
+    "auto",
+    "--mtp",
+    "2"
+  ],
+  "cwd": "<STRATA:control>",
+  "tokenizer": "<REPO>/.models/llm/strata/packs/qwen36-ud-q4_k_xl/tokenizer",
+  "model_name": "qwen3.6-35b-a3b-ud-q4_k_xl",
+  "arch": "qwen35moe",
+  "log": "<REPO>/logs/strata-32k.engine.log",
+  "lib_dirs": [],
+  "port": 8080,
+  "gpu": 0,
+  "gpus_asked": true,
+  "vision": {
+    "exe": "<STRATA:engine>/strata-vision.exe",
+    "mmproj": "<REPO>/.models/llm/strata/models/qwen36-UD-Q4_K_XL/mmproj-F16.gguf",
+    "model": "<REPO>/.models/llm/strata/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+    "gpu": false,
+    "max_tokens": 300,
+    "threads": 12
+  },
+  "args_written": [
+    "--native",
+    "<REPO>/.models/llm/strata/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+    "--max-context",
+    "32768",
+    "--prefill",
+    "auto",
+    "--mtp",
+    "2"
+  ],
+  "host": "127.0.0.1",
+  "open_browser": false,
+  "args_derived": [
+    "--native",
+    "<REPO>/.models/llm/strata/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+    "--max-context",
+    "32768",
+    "--prefill",
+    "auto",
+    "--mtp",
+    "2"
+  ]
+}

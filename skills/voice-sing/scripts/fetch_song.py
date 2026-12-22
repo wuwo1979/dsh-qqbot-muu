@@ -25,17 +25,23 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
+
 API = "https://api.bilibili.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 COOKIE_CANDIDATES = [
-    Path("F:/qqbot/dshqqbot/bili-cookie.json"),
-    Path("F:/qqbot/bili-cookie.json"),
+    Path(_ROOT + "/" + 'dshqqbot/bili-cookie.json'),
+    Path(_ROOT + "/" + 'bili-cookie.json'),
 ]
 
-
 _BUVID_CACHE = {"v": None}
-
 
 def warm_buvid() -> str:
     """抓一次首页拿 buvid3/b_nut —— 缺这个指纹，搜索接口会直接给 412。"""
@@ -56,7 +62,6 @@ def warm_buvid() -> str:
         got = ""
     _BUVID_CACHE["v"] = got
     return got
-
 
 def cookie_header() -> str:
     for p in COOKIE_CANDIDATES:
@@ -83,7 +88,6 @@ def cookie_header() -> str:
             return "; ".join(parts)
     return warm_buvid()
 
-
 def http_json(url: str, cookie: str, referer: str = "https://www.bilibili.com/") -> dict:
     req = urllib.request.Request(url, headers={
         "User-Agent": UA,
@@ -96,13 +100,11 @@ def http_json(url: str, cookie: str, referer: str = "https://www.bilibili.com/")
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
-
 def parse_bvid(s: str) -> str:
     m = re.search(r"(BV[0-9A-Za-z]{10})", s or "")
     if not m:
         raise SystemExit(f"拿不到 BV 号: {s!r}")
     return m.group(1)
-
 
 def resolve_short(url: str, cookie: str) -> str:
     """b23.tv 短链 → 真链接（走 302 的 Location）。"""
@@ -112,7 +114,6 @@ def resolve_short(url: str, cookie: str) -> str:
             return r.geturl() or url
     except Exception:
         return url
-
 
 def search_songs(keyword: str, cookie: str, limit: int = 8) -> list[dict]:
     q = urllib.parse.urlencode({"search_type": "video", "keyword": keyword, "page": 1}, quote_via=urllib.parse.quote)
@@ -136,7 +137,6 @@ def search_songs(keyword: str, cookie: str, limit: int = 8) -> list[dict]:
             break
     return out
 
-
 def video_info(bvid: str, cookie: str) -> dict:
     j = http_json(f"{API}/x/web-interface/view?bvid={bvid}", cookie, referer=f"https://www.bilibili.com/video/{bvid}")
     if j.get("code") != 0:
@@ -155,7 +155,6 @@ def video_info(bvid: str, cookie: str) -> dict:
         "pages": len(pages),
     }
 
-
 def best_audio(info: dict, cookie: str) -> tuple[str, int, str]:
     q = urllib.parse.urlencode({"bvid": info["bvid"], "cid": info["cid"], "fnval": 16, "fourk": 0})
     j = http_json(f"{API}/x/player/playurl?{q}", cookie, referer=info["url"])
@@ -168,7 +167,6 @@ def best_audio(info: dict, cookie: str) -> tuple[str, int, str]:
     best = max(cands, key=lambda a: int(a.get("bandwidth") or 0))
     url = best.get("baseUrl") or best.get("base_url")
     return url, int(best.get("bandwidth") or 0), best.get("codecs") or ""
-
 
 def download(url: str, dst: Path, cookie: str) -> int:
     req = urllib.request.Request(url, headers={
@@ -188,7 +186,6 @@ def download(url: str, dst: Path, cookie: str) -> int:
             n += len(chunk)
     return n
 
-
 def dur_seconds(h: dict) -> int:
     """搜索结果里的 "4:31" / "1:02:03" → 秒。"""
     raw = str(h.get("duration") or "").strip()
@@ -202,7 +199,6 @@ def dur_seconds(h: dict) -> int:
     if len(nums) == 3:
         return nums[0] * 3600 + nums[1] * 60 + nums[2]
     return nums[0] if nums else 0
-
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
@@ -277,7 +273,6 @@ def main(argv=None) -> int:
     print(f"[sources] {out / 'sources.json'}")
     print(f"\n原曲出处：{info['url']}   （交付 cover 时必须带上这条）")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

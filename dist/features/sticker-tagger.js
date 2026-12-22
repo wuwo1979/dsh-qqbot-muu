@@ -123,18 +123,27 @@ async function localVisionTag(localPath, logger) {
                     think: false,
                     messages: [{ role: 'user', content: LOCAL_PROMPT, images: [b64] }],
                     format: 'json',
-                    options: { temperature: 0.2, num_predict: 600 },
+                    // 2026-12-17 与 lib/vision.mjs 对齐：qwen3-vl 的模板没有 enable_thinking，
+                    // think:false 无效；600 会被思考段吃光导致 content 为空（同一张图实测 think 265~1922 抖动）。
+                    // 给足 4096，让它想得完也说得完。
+                    options: { temperature: 0.2, num_predict: 4096 },
                 }),
             });
             if (!res.ok)
                 return null;
             const j = await res.json();
-            const text = String(j?.message?.content || j?.message?.thinking || '')
-                .replace(/<think>[\s\S]*?<\/think>/gi, '')
+            // 2026-12-17：原来写的是 content || thinking —— content 为空时拿思考草稿当识别结果，
+            // 再解析 JSON 存进标签库；思考稿里全是「我需要先观察…」，入库就是脏数据。
+            // 现在只认 content；thinking 只留长度给日志排查，绝不参与解析。
+            const think = String(j?.message?.thinking || '');
+            const text = String(j?.message?.content || '')
+                .replace(/ thinking[\s\S]*?<\/think>/gi, '')
                 .replace(/<\/?think>/gi, '')
                 .trim();
-            if (!text)
+            if (!text) {
+                logger?.debug?.(`[sticker-tagger] 视觉模型没出正文（think=${think.length}）model=${model}`);
                 return null;
+            }
             try {
                 const obj = JSON.parse(text);
                 const tags = Array.isArray(obj?.tags) ? obj.tags.map((x) => String(x).trim().slice(0, 12)).filter(Boolean).slice(0, 8) : [];

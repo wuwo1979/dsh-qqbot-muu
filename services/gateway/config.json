@@ -1,0 +1,105 @@
+{
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8090
+  },
+  "profile": "local-first",
+  "fallback_timeout_s": 75,
+  "profiles": {
+    "local-first": {
+      "local_preferred": true,
+      "cloud_fallback": true
+    },
+    "local-only": {
+      "local_preferred": true,
+      "cloud_fallback": false
+    },
+    "cloud-first": {
+      "local_preferred": false,
+      "cloud_fallback": false
+    }
+  },
+  "routing": {
+    "long_prompt_tokens": 2000,
+    "_long_prompt_tokens_说明": "prompt 估算 token 数超过这个值才走 strata 35B，否则走 default_model 8B。判据在 app.py:394/402 是 tokens > long_prompt_tokens。2026-12-19 修正：原值是 0，而 0 让 tokens > 0 恒真 ⇒ 阈值形同废除，所有 auto 请求都上 35B（冷启 40~45s）。改回与 app.py 兜底一致的 2000。注意插件侧主要链路是 local-models.js:809 的 ollama→localai→strata→gateway，本项只影响 gateway 这一跳内部的取舍，不影响 agent 主链。",
+    "default_backend": "strata",
+    "default_model": "muu-8b-v7",
+    "strata_model": "qwen4-35b-a3b-ud-q4_k_xl",
+    "default_context_window": 32768,
+    "strata_context_window": 262144,
+    "ollama_models": [
+      "muu-8b-v7",
+      "qwen3-vl:8b",
+      "dolphin3:8b",
+      "nomic-embed-text:latest"
+    ],
+    "strata_models": [
+      "qwen4-35b-a3b-compact",
+      "qwen4-35b-a3b-ud-q4_k_xl",
+      "qwen3.8-flash-next"
+    ],
+    "aliases": {
+      "local-auto": "auto",
+      "auto": "auto",
+      "gateway-auto": "auto",
+      "strata": "qwen4-35b-a3b-ud-q4_k_xl",
+      "qwen4": "qwen4-35b-a3b-ud-q4_k_xl",
+      "qwen35": "qwen4-35b-a3b-ud-q4_k_xl",
+      "qwen3.6": "qwen4-35b-a3b-compact",
+      "companion": "qwen4-35b-a3b-compact",
+      "companion30": "qwen4-35b-a3b-compact",
+      "qwen30": "qwen4-35b-a3b-compact",
+      "qwen3-30b": "qwen4-35b-a3b-compact",
+      "chat": "qwen4-35b-a3b-compact",
+      "coder": "qwen3.8-flash-next",
+      "code": "qwen3.8-flash-next",
+      "qwen38": "qwen3.8-flash-next",
+      "fast": "muu-8b-v7",
+      "qwen": "muu-8b-v7",
+      "deepseek": "muu-8b-v7"
+    },
+    "_alias_notes": {
+      "_说明": "2026-12-19 Q3 修复记录。这个键**不参与路由**（backend_for_model 只读 aliases），放这里是因为以前把说明塞进 aliases 里会变成一条假别名。",
+      "companion30/qwen30/qwen3-30b": "原先指向 qwen3-30b-companion，但该模型本机 ollama（/api/tags）和仓库 .models/llm/ollama（manifests 与 manifests-v2 全查）里都没有 → 永远 404 的死别名，且全仓库零生产引用。语义上「30B 陪伴模型」现在由 qwen4-35b-a3b-compact 承担（MoE 激活约 3B，真在本机能跑），故改指它而不是删——删了会让还记着旧名的地方（人工 curl、旧脚本、DSH 侧配置）从「路由到可用的地方」变成「硬 404」，更难查。确认无外部使用后可删这三条。",
+      "fast/qwen": "原先指向 qwen2.5:7b，本机未装 → 永远 404，零引用。语义上「快而小」现在就是 default_model(muu-8b-v7，8B，实测 87 tok/s)，改指它。",
+      "deepseek": "原先指向 deepseek-r1:8b，本机未装，且**没有等价替代**（19 个模型里没有任何 R1 家族）。不编造映射，暂指 default_model(muu-8b-v7)。将来 ollama pull deepseek-r1:8b 后，把这条改回 'deepseek-r1:8b' 并把它加进 ollama_models 即可。"
+    },
+    "local_failover_on_cold": true
+  },
+  "backends": {
+    "ollama": {
+      "openai_base": "http://127.0.0.1:11434/v1",
+      "health_url": "http://127.0.0.1:11434/api/tags",
+      "concurrency": 2,
+      "timeout_s": 180,
+      "queue_wait_s": 120
+    },
+    "strata": {
+      "openai_base": "http://127.0.0.1:8080/v1",
+      "health_url": "http://127.0.0.1:8080/v1/models",
+      "concurrency": 1,
+      "timeout_s": 300,
+      "queue_wait_s": 240,
+      "wake_wait": true
+    },
+    "localai": {
+      "base_url": "http://127.0.0.1:8188",
+      "health_url": "http://127.0.0.1:8188/health",
+      "concurrency": 2,
+      "timeout_s": 300
+    }
+  },
+  "cloud": {
+    "enabled": false,
+    "base_url": "",
+    "api_key": "",
+    "model": "",
+    "timeout_s": 120
+  },
+  "log_file": "<REPO>/logs/gateway.log",
+  "clients_file": "<REPO>/services/gateway/clients.json",
+  "manager": {
+    "panel_url": "http://127.0.0.1:8199",
+    "ensure_timeout_s": 240
+  }
+}

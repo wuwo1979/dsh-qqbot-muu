@@ -25,6 +25,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import zlib from 'node:zlib';
 
+// 2026-12-22：测试里不要让 ensureVram() 去读真卡显存 / 调真算力面板。
+// readFreeVramMb() 本来就提供了这个测试钩子（QQBOT_FAKE_VRAM_FREE_MB）。
+process.env.QQBOT_FAKE_VRAM_FREE_MB = '99999';
+
 const mod = await import('../dist/features/local-models.js');
 const {
     configureLocalModels, getLocalModelsConfig, localCapabilityState,
@@ -97,6 +101,16 @@ function eq(name, actual, expected) {
 const requests = [];
 const srv = http.createServer((req, res) => {
     requests.push({ url: req.url, method: req.method });
+    // 2026-12-22：TTS 自测原来会走 ensureVram() → nvidia-smi + 真算力面板(8199)，
+    // 卡上显存紧时会去 POST /api/backend/strata/stop 把真后端停掉，并让本测试因
+    // 「vram_insufficient」红掉（与代码无关）。测试全程不允许碰真 GPU/真服务：
+    // 用代码已有的假显存钩子把可用显存钉成很大，并在假服务上立刻回 /tts/unload，
+    // 免得请求挂到 10 秒超时。
+    if (req.url && req.url.startsWith('/tts/unload')) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Not Found' }));
+        return;
+    }
     if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, asr: true, ocr: true, tts: false, llm: true, embed: true }));
@@ -725,7 +739,15 @@ console.log('\n[21] 新配置键规范化');
     eq('DEFAULT gatewayUrl', DEFAULT_CONFIG.gatewayUrl, 'http://127.0.0.1:8090/v1');
     // 2026-11-29：默认不再内嵌 key（包里不携带凭证），留空由 resolveGatewayKey 从本机 clients.json 取
     eq('DEFAULT gatewayKey 不内嵌凭证', DEFAULT_CONFIG.gatewayKey, '');
-    eq('resolveGatewayKey 本机取到 key', !!resolveGatewayKey({ gatewayKey: '' }), true);
+    // 2026-12-22：不再依赖本机 services/gateway/clients.json（不进仓库/包）。
+    // 用显式环境变量 + 全新模块实例验证同一条 fallback（缓存可能已被前面的用例建立）；
+    // 没上网关的新机器也不会被这条测试拦住。
+    const prevGw = process.env.QQBOT_GATEWAY_KEY
+    process.env.QQBOT_GATEWAY_KEY = 'k-env-test'
+    const freshMod = await import(new URL('../dist/features/local-models.js?keytest=' + Date.now(), import.meta.url).href)
+    eq('resolveGatewayKey 从环境变量取到 key', freshMod.resolveGatewayKey({ gatewayKey: '' }), 'k-env-test');
+    if (prevGw === undefined) delete process.env.QQBOT_GATEWAY_KEY
+    else process.env.QQBOT_GATEWAY_KEY = prevGw
     eq('DEFAULT imageBackend', DEFAULT_CONFIG.imageBackend, 'auto');
     eq('DEFAULT sdPort', DEFAULT_CONFIG.sdPort, 7861);
     eq('DEFAULT sdWidth', DEFAULT_CONFIG.sdWidth, 768);

@@ -1,0 +1,38 @@
+{
+  "_doc": "提示词模板：不同底模吃不同语法。自然语言模型（FLUX/Qwen/Krea2）吃句子；SDXL 动漫吃 booru 标签。拼装顺序、质量词、禁用写法都在这里，代码不许再硬编码。",
+  "natural": {
+    "order": ["style", "palette", "character", "scene", "must_show", "extra"],
+    "quality": "",
+    "negative": "",
+    "notes": "FLUX/Qwen：画风句在前，负向基本无效，靠正面描述。"
+  },
+  "booru": {
+    "order": ["quality", "character", "scene", "style"],
+    "quality": "masterpiece, best quality, very aesthetic",
+    "negative": "worst quality, low quality, normal quality, bad anatomy, bad hands, extra digits, fewer digits, text, watermark, signature, blurry, jpeg artifacts",
+    "style_tags": "delicate lineart, crisp cel shading, flat color, detailed background, anime screenshot",
+    "notes": "Animagine/Illustrious：质量词固定，标签逗号分隔；整句英文会掉到分布中位。"
+  },
+  "natural_dense": {
+    "_doc": "Krea 2 Turbo 专用：稠密自然语言，禁止 tag 列表/质量词/权重语法。",
+    "order": ["style_anchor", "scene", "identity", "materials", "details"],
+    "style_anchor": "Render everything in a highly atmospheric and cinematic anime style with delicate thin clean lineart, crisp cel shading, and fine linework on both the character and the background.",
+    "negative": "",
+    "detail_policy": "细节只写在有结构可依附的对象上：individual hair strands catching backlight / fabric folds catching light / soft highlight in the eyes。禁止 detailed skin、textured background 这类「让模型在平坦处编纹理」的说法。",
+    "notes": "Turbo CFG=1，负向保持空字符串；风格强弱用 lora_strength，不用 prompt 权重；精确角度/白底产品图这类强指令场景不适用。"
+  },
+  "lint": {
+    "_doc": "prompt-lint.py 的判据，改这里就改校验口径。",
+    "forbidden_tokens": ["masterpiece", "best quality", "very aesthetic", "score_9", "score_8_up",
+                         "absurdres", "highres", "8k", "4k", "ultra detailed", "sharp focus",
+                         "textured background", "detailed skin"],
+    "forbid_weight_syntax": true,
+    "forbid_tag_style_for": ["natural", "natural_dense"],
+    "require_negative_empty_for": ["natural_dense"]
+  },
+  "_reference": {
+    "source": "抖音「浅川。」《笔记本4060跑出日系细线稿｜6个LoRA配方全公开》 https://v.douyin.com/9EwBO9O47FA/",
+    "recovered": "画风句（提示词结尾照抄，<> 内换成番名）：Her face is faithful to the original <Bocchi the Rock! CloverWorks> anime design, with delicate thin clean lineart, crisp cel shading and fine linework on both the character and the background, cinematic lighting, highly detailed background. Modern Japanese anime illustration with delicate thin clean lineart, crisp cel shading and fine linework on both the character and the background, cinematic lighting, highly detailed background.",
+    "status": "6 个配方里只有这 1 句原文可复原（抖音页面返回「请在抖音内观看」，抓不到正文）；另外 5 句需要主人提供原文或截图。"
+  }
+}

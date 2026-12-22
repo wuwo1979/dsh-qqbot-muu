@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
 
 /**
- * 仓库根（2026-11-14）：优先 QQBOT_REPO_ROOT，其次从本文件位置上溯，最后回落 F:/qqbot。
+ * 仓库根（2026-11-14）：优先 QQBOT_REPO_ROOT，其次从本文件位置逐级上溯找 wechat-bridge/util.mjs。
  *
  * 为什么必须兜底：DSH 用 pnpm 的 file: 依赖把本插件**复制**进
  * profiles/web/node_modules/.pnpm/dsh-xtc-muu@…/node_modules/dsh-xtc-muu/，
@@ -28,16 +28,40 @@ import Schema from '@deepseek-ai/schemastery'
  * 会直接 ERR_MODULE_NOT_FOUND。xtc-muu 是 required 插件，一挂 DSH 就判定
  * 「1 required plugin did not activate」→ 掉进安全模式（2026-11-14 事故）。
  * 所以仓库内的共享模块一律走 REPO_ROOT 动态 import（与 dsh-wechat-muu 同一套写法）。
+ *
+ * 2026-12-19（可迁移性）：原来兜底写死 `F:/qqbot`——别人从 npm 装上跑，插件根不在那个盘，
+ * 就会一路 ERR_MODULE_NOT_FOUND。改成多层上溯 + 可选环境变量，作者机行为不变。
  */
+const DEFAULT_REPO_ROOT = String(process.env.QQBOT_DEFAULT_REPO_ROOT || '').trim()
 function pickRepoRoot() {
+  const here = dirname(fileURLToPath(import.meta.url))
   const cands = [
     String(process.env.QQBOT_REPO_ROOT || '').trim(),
-    resolve(dirname(fileURLToPath(import.meta.url)), '..'),
-    'F:/qqbot',
+    resolve(here, '..'),
+    resolve(here, '..', '..'),
+    resolve(here, '..', '..', '..'),
+    DEFAULT_REPO_ROOT,
   ].filter(Boolean)
   return cands.find((p) => { try { return existsSync(join(p, 'wechat-bridge', 'util.mjs')) } catch { return false } }) || cands[cands.length - 1]
 }
 const REPO_ROOT = pickRepoRoot()
+
+/**
+ * adb 可执行文件在哪（2026-12-19 可迁移性）：以前写死作者机的 F:/tools/pt/platform-tools/adb.exe，
+ * 别人装了永远找不到设备。现在按 XTC_ADB → PATH → 常见位置 顺序探测，都找不到就返回 'adb' 交给系统 PATH。
+ */
+function resolveAdb(explicit) {
+  const cands = [
+    String(explicit || '').trim(),
+    String(process.env.XTC_ADB || '').trim(),
+    String(process.env.ANDROID_HOME || '').trim() && join(process.env.ANDROID_HOME, 'platform-tools', 'adb.exe'),
+    String(process.env.ANDROID_SDK_ROOT || '').trim() && join(process.env.ANDROID_SDK_ROOT, 'platform-tools', 'adb.exe'),
+    String(process.env.LOCALAPPDATA || '').trim() && join(process.env.LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools', 'adb.exe'),
+    join(REPO_ROOT, 'tools', 'platform-tools', 'adb.exe'),
+  ].filter(Boolean)
+  for (const p of cands) { try { if (existsSync(p)) return p } catch { /* ignore */ } }
+  return 'adb'
+}
 
 // 统一记忆库（2026-11-13）：和 QQ / 微信共用同一份 memory.db，不再各自一套。
 // 渠道之间只允许「近期上下文」不同（recentContext），长期记忆必须是同一个库。
@@ -130,7 +154,8 @@ export const inject = ['agents', 'tools', 'systemPrompt']
 export const Config = Schema.object({
   settingsPath: Schema.string().default(''),
   bridgeUrl: Schema.string().default('http://127.0.0.1:4331'),
-  bridgeDir: Schema.string().default('F:/qqbot/xtc-bridge'),
+  /** 桥目录：留空＝用 <仓库根>/xtc-bridge（作者机/开发环境就是这个），别人装了改这里或设 XTC_BRIDGE_DIR */
+  bridgeDir: Schema.string().default(''),
   pollIntervalMs: Schema.number().default(3000),
   replyTimeoutMs: Schema.number().default(120000),
   replyMode: Schema.union(['full', 'last']).default('full'),
@@ -139,10 +164,12 @@ export const Config = Schema.object({
   /** 通知监听兜底（2026-11-13）：frida 与手表 App 互斥，改为只读 dumpsys notification 取消息 */
   notifWatch: Schema.boolean().default(true),
   notifIntervalMs: Schema.number().default(5000),
-  adbPath: Schema.string().default('F:/tools/pt/platform-tools/adb.exe'),
-  deviceSerial: Schema.string().default('HA1TPTBF'),
-  /** USB 不在线时自动走无线 adb（Tailscale 地址）；5555 保留给 adbd */
-  wirelessAdb: Schema.string().default('100.77.140.41:5555'),
+  /** adb 可执行文件：留空＝自动找（XTC_ADB → PATH 里的 adb → 常见安装位置），换电脑不用改代码 */
+  adbPath: Schema.string().default(''),
+  /** 手表序列号：**必须自己填**（adb devices 里那串），空白＝自动取唯一在线设备 */
+  deviceSerial: Schema.string().default(''),
+  /** USB 不在线时自动走无线 adb（形如 192.168.1.9:5555）；留空＝不用无线 */
+  wirelessAdb: Schema.string().default(''),
   /** fsd2 端口：必须避开 5555，否则会和无线 adb 的 adbd 抢端口 */
   fridaRemote: Schema.string().default('127.0.0.1:5556'),
 })
@@ -437,7 +464,8 @@ export class XtcChannel {
   _pythonBin() {
     const cands = [
       String(process.env.XTC_PYTHON || '').trim(),
-      'E:/Anaconda/python.exe',
+      String(process.env.CONDA_PREFIX || '').trim() && join(process.env.CONDA_PREFIX, 'python.exe'),
+      'C:/ProgramData/anaconda3/python.exe',
       'C:/Python311/python.exe',
       'C:/Python312/python.exe',
       'C:/Python310/python.exe',
@@ -461,7 +489,7 @@ export class XtcChannel {
     if (this._notifBusy) return
     this._notifBusy = true
     try {
-      const adb = this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe'
+      const adb = resolveAdb(this.cfg.adbPath)
       const serial = this._serial()
       if (!existsSync(adb)) return
       const dump = await this._exec(adb, ['-s', serial, 'shell', 'dumpsys', 'notification', '--noredact'], 20000)
@@ -535,7 +563,7 @@ export class XtcChannel {
   /** 手动抓一次图片：去找平板上最近落盘的聊天图片，拉回本地。
    *  有些图只在聊天页渲染时存在、不落盘；这时会明确返回 not_found，而不是让回复卡住。 */
   async grabLatestPicture(maxAgeMin = 30) {
-    const adb = this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe'
+    const adb = resolveAdb(this.cfg.adbPath)
     const serial = this._serial()
     const dirs = [
       '/sdcard/Android/data/com.xtc.watch/cache/big_image/com.xtc.watch',
@@ -583,8 +611,8 @@ export class XtcChannel {
    *  实测改成 fsd2 + 自定义端口（5556）后 App 不再被反调试杀掉。
    *  5555 必须留给无线 adb 的 adbd，否则 adb connect 会连到 frida 上报 offline。 */
   async _ensureFrida() {
-    const adb = this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe'
-    let serial = this.cfg.deviceSerial || 'HA1TPTBF'
+    const adb = resolveAdb(this.cfg.adbPath)
+    let serial = String(this.cfg.deviceSerial || '').trim()
     const remote = this.cfg.fridaRemote || '127.0.0.1:5556'
     const port = String(remote).split(':').pop() || '5556'
     try {
@@ -640,7 +668,7 @@ export class XtcChannel {
 
   /** 当前实际可用的 adb serial（USB 或无线），供通知轮询/抓图使用 */
   _serial() {
-    return this._activeSerial || this.cfg.deviceSerial || 'HA1TPTBF'
+    return this._activeSerial || String(this.cfg.deviceSerial || '').trim()
   }
 
   _sidecarAlive(lockFile) {
@@ -657,7 +685,7 @@ export class XtcChannel {
   async _healTick(force = false) {
     // 端口可能因 Windows 保留端口自愈顺延；每轮先跟上实际端口，避免一直打旧端口
     this._syncBridgePort()
-    const dir = this.cfg.bridgeDir || 'F:/qqbot/xtc-bridge'
+    const dir = this.cfg.bridgeDir || join(REPO_ROOT, 'xtc-bridge')
     const lockFile = join(dir, '.sidecar.lock')
     try {
       const r = await this.http('/health', { timeoutMs: 4000 })
@@ -675,6 +703,29 @@ export class XtcChannel {
     this._healFails = 0
     const held = this._sidecarAlive(lockFile)
     if (held) { this.pushLog(`已有 sidecar 在跑（pid=${held}），本次不重复拉起`); return }
+    // ★ X1-RECOVERY：本机解释器缺 frida 时，sidecar **一起来就 import 失败退出**。
+    //   旧逻辑不管这个，还是照拉 → 90 秒一次白起一个必崩的进程，最终累计 7241 次、日志 17MB。
+    //   现在先在本地判定一次：缺依赖就**只报一次**明确的安装命令，然后停下，不再反复拉起。
+    //   判定结果缓存在 _fridaProbe 里，装上之后下一轮 tick 会自动继续（不用重启）。
+    if (!this._fridaProbe || Date.now() - Number(this._fridaProbeAt || 0) > 300000) {
+      try {
+        const probe = await this._probeLocalFrida()
+        this._fridaProbe = probe
+      } catch (e) { this._fridaProbe = { ok: false, why: `探测异常：${e?.message ?? e}` } }
+      // ★ TTL 5 分钟：装完 frida 之后不用重启，最多等 5 分钟自己就恢复拉起
+      this._fridaProbeAt = Date.now()
+    }
+    if (this._fridaProbe && this._fridaProbe.ok === false) {
+      if (!this._fridaBlockedLogged) {
+        this._fridaBlockedLogged = true
+        this.pushLog(`协议层 sidecar 无法启动：本机解释器缺 frida（${this._fridaProbe.why}）。`
+          + ` 装它就好：${this._fridaProbe.fix || 'pip install frida'}`
+          + ' —— 在装好之前不再重复拉起（避免每秒白起一个必崩进程）')
+      }
+      return
+    }
+    // 上一次探测是失败、这次好了 → 解除封口，恢复正常的拉起路径
+    if (this._fridaProbe && this._fridaProbe.ok === true) this._fridaBlockedLogged = false
     try {
       const { spawn } = await import('node:child_process')
       const out = openSync(join(dir, 'bridge.log'), 'a')
@@ -686,7 +737,7 @@ export class XtcChannel {
       if (isSidecar) await this._ensureFrida()
       const args = isSidecar ? ['-u', 'xtc-frida-bridge.py', '--port', String(port)] : ['server.mjs']
       const env = isSidecar
-        ? { ...process.env, XTC_ADB: this.cfg.adbPath || 'F:/tools/pt/platform-tools/adb.exe', XTC_SERIAL: this._serial(), XTC_REMOTE: this.cfg.fridaRemote || '127.0.0.1:5556', PYTHONPATH: this.cfg.pythonPath || 'F:/qqbot/tmp/pylibs' }
+        ? { ...process.env, XTC_ADB: resolveAdb(this.cfg.adbPath), XTC_SERIAL: this._serial(), XTC_REMOTE: this.cfg.fridaRemote || '127.0.0.1:5556', PYTHONPATH: this.cfg.pythonPath || join(REPO_ROOT, 'tmp', 'pylibs') }
         : process.env
       const bin = isSidecar ? this._pythonBin() : process.execPath
       const child = spawn(bin, args, {
@@ -700,6 +751,37 @@ export class XtcChannel {
         ? `协议层 sidecar 不可达，已拉起 frida-bridge（pid=${child.pid}，bin=${bin}）`
         : `桥接不可达，已拉起 xtc-bridge（pid=${child.pid}）`)
     } catch (e) { this.pushLog(`拉起失败：${e?.message ?? e}`) }
+  }
+
+  /**
+   * 本机解释器到底能不能 import frida。
+   * 返回 { ok:true, version } 或 { ok:false, why, fix }。
+   * ★ 只跑一次（下一次 tick 会重测，所以装完 frida 不用重启）。
+   * ★ 必须带超时：Python 卡住时不能把整个 heal 循环堵死。
+   */
+  async _probeLocalFrida() {
+    const bin = this._pythonBin()
+    const fix = `"${bin}" -m pip install frida`
+    const r = await new Promise((resolve) => {
+      let done = false
+      const fin = (v) => { if (!done) { done = true; resolve(v) } }
+      let ch
+      try {
+        ch = spawn(bin, ['-c', 'import frida;print(frida.__version__)'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      } catch (e) { return fin({ ok: false, why: `起不来（${e?.message ?? e}）`, fix }) }
+      let out = ''
+      let err = ''
+      ch.stdout?.on('data', (d) => { out += String(d) })
+      ch.stderr?.on('data', (d) => { err += String(d) })
+      ch.on('error', (e) => fin({ ok: false, why: `起不来（${e?.message ?? e}）`, fix }))
+      ch.on('close', (code) => {
+        if (code === 0 && out.trim()) return fin({ ok: true, version: out.trim() })
+        const last = (err.trim().split(/\r?\n/).pop() || '').trim()
+        fin({ ok: false, why: last || `退出码 ${code}`, fix })
+      })
+      setTimeout(() => { try { ch.kill('SIGKILL') } catch { /* 已退出 */ } ; fin({ ok: false, why: '探测超时（15s）', fix }) }, 15000)
+    })
+    return r
   }
 
   /** 统一记忆库模块（懒加载，失败只降级不抛） */

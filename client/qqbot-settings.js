@@ -580,7 +580,9 @@ window.__ModuleLoader__.load({
           + '改完**立刻生效**，不用重启；「恢复默认」按注册表里的默认值一键回到出厂状态。'
           + '本地模型的细分闸门在 ⑫ 的第一行。',
         fields: [
-          { k: 'custom-feature-switches', t: 'custom', label: '模块总闸', render: function () { return h(FeatureSwitches, null) } },
+          // ★ U1-STORE 2026-12-20：以前这里是 h(FeatureSwitches, null)，把 ctx 整个丢了。
+          //   结果：设置页在 B 账号下改开关，请求不带 ns → 落到默认账号，两边的开关互相踩。
+          { k: 'custom-feature-switches', t: 'custom', label: '模块总闸', render: function (ctx) { return h(FeatureSwitches, { ns: (ctx && ctx.ns) || '' }) } },
         ],
       },
       {
@@ -824,7 +826,7 @@ window.__ModuleLoader__.load({
       if (err) {
         return h('div', null, head, h('div', { style: { fontSize: 12, color: T.danger, lineHeight: 1.7 } },
           '读不到模型注册表：' + err,
-          h('div', { style: { color: T.text3, marginTop: 4 } }, '在仓库根跑一次：E:\\Anaconda\\envs\\ai25\\python.exe scripts\\model-registry.py --write，然后点「重新扫描」')))
+          h('div', { style: { color: T.text3, marginTop: 4 } }, '在仓库根跑一次：python scripts/model-registry.py --write，然后点「重新扫描」')))
       }
       if (!d) return h('div', null, head, h('div', { style: { fontSize: 12, color: T.text3 } }, '读取中…'))
       var byKind = {}
@@ -878,7 +880,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 11, color: T.text3, marginTop: 6, lineHeight: 1.75 } },
           '⚠️ 出图/生视频模型必须落在上面列出的子目录名里（unet / checkpoints / clip / text_encoders / vae / loras），'
           + 'ComfyUI 的 extra_model_paths.yaml 只认这些名字；语言模型只要 GGUF 放 llm/gguf 就会被扫到，'
-          + 'ollama 的模型由 OLLAMA_MODELS=F:\\qqbot\\.models\\llm\\ollama 统一管。'),
+          + 'ollama 的模型由 OLLAMA_MODELS 环境变量指到仓库的 .models/llm/ollama 统一管。'),
         h('div', { style: { fontSize: 11, color: T.text3, marginTop: 6, lineHeight: 1.75 } },
           '🔌 外部客户端（DSH / LM Studio / 任意 OpenAI 兼容）接本地模型：把 Base URL 填 ',
           h('span', { style: { fontFamily: 'monospace', color: T.primary } }, 'http://127.0.0.1:8090/v1'),
@@ -1099,33 +1101,44 @@ window.__ModuleLoader__.load({
     //   这一页只负责渲染，不再硬编码任何能力名（加功能只改 modules.json）。
     // 设计参考：VS Code contributes.configuration（声明式 + 分组 + 顺序）、
     //   Home Assistant config entry（默认关闭 / 可卸载）、GitLab feature management（写明启停后果）。
-    function FeatureSwitches() {
+    function FeatureSwitches(props) {
       var [d, setD] = useState(null)
       var [err, setErr] = useState('')
       var [busy, setBusy] = useState('')
       var [q, setQ] = useState('')
+      // ★ U1-STORE：开关是"某个账号的开关"。ns 必须贯穿读和写，否则会
+      //   在 A 的页面上改到 B（或反过来），而两边界面都显示成功。
+      var ns = (props && props.ns) || ''
+      var nsq = ns ? '?ns=' + encodeURIComponent(ns) : ''
       // 2026-12-01 主人反馈「这一页内容重复、冗余堆积」：每个模块的长说明 + 启停后果
       //   默认收起，只留「名字 + 状态 + 开关」；点名字才展开那块长文案。
       var [openIds, setOpenIds] = useState({})
       function load() {
-        fetch('/api/qqbot-settings/modules', { credentials: 'same-origin' })
+        fetch('/api/qqbot-settings/modules' + nsq, { credentials: 'same-origin' })
           .then(function (r) { return r.json() })
           .then(function (j) { if (j && j.ok) setD(j); else setErr((j && j.error) || '读取失败') })
           .catch(function (e) { setErr(String((e && e.message) || e)) })
       }
-      useEffect(load, [])
+      // ns 变了必须重读：否则从 A 切到 B，页面还挂着 A 的开关状态
+      useEffect(load, [ns])
       function applyOne(f, want) {
         return fetch('/api/qqbot-settings/modules', {
           method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
-          body: JSON.stringify({ id: f.id, enabled: want }),
+          body: JSON.stringify(ns ? { id: f.id, enabled: want, ns: ns } : { id: f.id, enabled: want }),
         }).then(function (x) { return x.json().catch(function () { return null }) }).then(function (j) {
           if (!j || !j.ok) throw new Error((j && j.error) || '切换失败')
+          // ★ 成功后不信自己的 want，以服务端回读的 enabled/source 为准：
+          //   写盘失败、回读不一致时服务端会报 ok:false，但"写了但没生效"只能靠这里兜。
+          var real = (typeof j.enabled === 'boolean') ? j.enabled : want
           setD(function (prev) {
             if (!prev) return prev
             return Object.assign({}, prev, {
-              modules: (prev.modules || []).map(function (x) { return x.id === f.id ? Object.assign({}, x, { enabled: want }) : x }),
+              modules: (prev.modules || []).map(function (x) {
+                return x.id === f.id ? Object.assign({}, x, { enabled: real, source: j.source || x.source, pending: !!j.pending, applied: j.applied }) : x
+              }),
             })
           })
+          if (real !== want) throw new Error('开关没落盘：界面要的是' + (want ? '开' : '关') + '，磁盘上还是' + (real ? '开' : '关'))
         })
       }
       function toggle(f) {
@@ -3836,7 +3849,7 @@ try { ensureDockCss10() } catch (e) {}
       setInterval(refreshBadge, 20000)
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
-      var state = { ns: '', pluginVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
+      var state = { ns: '', pluginVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', tgSyncErr: '', tgDirty: false, hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
       // 🗂 自定义目标分组(仿 QQ 分组): 2026-09-12 起**host 持久化**({dataRoot}/.qqbot/target-groups.json),
       // localStorage 只当秒开缓存 —— 这样 **AI 与主人共用同一份分组**(agent 侧 broadcast_send 可直接写分组名群发),
       // 顺带修掉"换个浏览器分组就没了"的老毛病。
@@ -3846,23 +3859,60 @@ try { ensureDockCss10() } catch (e) {}
         if (_tg) { var _tgo = JSON.parse(_tg); if (Array.isArray(_tgo)) state.tgGroups = _tgo }
       } catch (e) {}
       function saveTgGroups() {
+        state.tgDirty = true
         try { localStorage.setItem('qqs-target-groups', JSON.stringify(state.tgGroups || [])) } catch (e) {}
         // 同步 host(与 AI 共用); 失败不影响本地缓存与当前操作
+        // ★ U2-GROUP 2026-12-20：这里以前写的是 fetch(api('group/target-groups'), {...})。
+        //   api() 返回的是 Promise，不是地址 —— fetch 会把它 String() 成 "[object Promise]"，
+        //   于是保存一次实际发出的是：先 GET /api/qqbot-settings/group/target-groups（多读一次），
+        //   再 POST 到一个叫 "[object Promise]" 的地址（服务端永远收不到，静默丢分组）。
+        //   现在改成一次正确的 apiPost，和读一样带 ns。
         try {
-          fetch(api('group/target-groups'), {
-            method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ns: state.ns || undefined, groups: state.tgGroups || [] }),
-          }).catch(function () {})
+          apiPost('group/target-groups', { ns: state.ns || undefined, groups: state.tgGroups || [] })
+            .then(function (j) {
+              if (!j || !j.ok) {
+                // ★ 保存失败必须说出来：以前 POST 打到一个叫 "[object Promise]" 的地址，
+                //   永远失败、永远静默，界面照旧显示"已保存"。
+                state.tgSyncErr = '分组没同步到服务端（' + ((j && j.error) || '未知原因') + '）—— 只存在这台机器上'
+                paintTgSyncErr()
+              } else {
+                state.tgSyncErr = ''
+                state.tgDirty = false
+                paintTgSyncErr()
+              }
+            })
+            .catch(function (e) { state.tgSyncErr = String((e && e.message) || e); paintTgSyncErr() })
+        } catch (e) { state.tgSyncErr = String((e && e.message) || e); paintTgSyncErr() }
+      }
+      /** 把同步状态画到浮窗上（没有节点就什么都不做，不抛） */
+      function paintTgSyncErr() {
+        try {
+          var el = panel ? panel.querySelector('#dk-tg-sync') : null
+          if (!el) return
+          el.textContent = state.tgSyncErr || ''
+          el.style.color = state.tgSyncErr ? '#e03131' : '#868e96'
+          el.style.display = state.tgSyncErr ? '' : 'none'
         } catch (e) {}
       }
       function loadTgGroupsFromHost() {
-        fetch(api('group/target-groups' + (state.ns ? '?ns=' + encodeURIComponent(state.ns) : '')), { cache: 'no-store' })
-          .then(function (r) { return r.json() }).then(function (d) {
+        // ★ 读侧同一个坑：fetch(api(...)) 也是把 Promise 当地址，于是**永远读不到服务端**
+        //   （localStorage 有旧缓存时才看不出问题）。api() 自己就会 fetch 并解析 JSON。
+        api('group/target-groups' + (state.ns ? '?ns=' + encodeURIComponent(state.ns) : ''))
+          .then(function (d) {
             if (!d || !d.ok) return
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
+            // ★ U2-GROUP 2026-12-20（v4 第 41 行）：以前这里是"本地有、host 空 → 推上去"和
+            //   "合并结果≠host → 推回"。两个都在**自动把本地缓存灌进当前账号**：
+            //   localStorage 的 qqs-target-groups 是**改版前不分账号**留下的旧数据，
+            //   照着推就等于把 A 账号的分组悄悄搬到 B 头上（B 的分组也会被并集复活，
+            //   删掉的组下次启动又回来）。现在这类只会**只读地并入界面**，绝不回写。
+            var legacyUnowned = !state.ns // 无账号归属的旧缓存：只显示，不落盘
             if (host.length === 0) {
-              if (local.length > 0) saveTgGroups() // 迁移: 本地有、host 还空 → 推上去(第一次打开新版时发生一次)
+              if (local.length > 0) {
+                state.tgSyncErr = '本地有 ' + local.length + ' 个旧分组，但本账号还没有分组；已仅在本机显示，不会自动上传'
+                paintTgSyncErr()
+              }
             } else if (local.length === 0) {
               state.tgGroups = host
               try { localStorage.setItem('qqs-target-groups', JSON.stringify(host)) } catch (e) {}
@@ -3882,13 +3932,22 @@ try { ensureDockCss10() } catch (e) {}
               var merged = order.map(function (id) { return byId[id] })
               state.tgGroups = merged
               try { localStorage.setItem('qqs-target-groups', JSON.stringify(merged)) } catch (e) {}
-              if (JSON.stringify(merged) !== JSON.stringify(host)) saveTgGroups() // 合并结果 ≠ host → 推回, 让 AI 与主人看到同一份
+              // ★ 只有"本账号自己的缓存"才允许回写；无归属旧缓存只并入界面。
+              //   而且只在**本会话真的改过分组**后才推（state.tgDirty），
+              //   否则每次打开浮窗都会把并集灌回去 —— 删掉的组会一直复活。
+              if (!legacyUnowned && state.tgDirty && JSON.stringify(merged) !== JSON.stringify(host)) {
+                state.tgDirty = false
+                saveTgGroups()
+              }
             }
             if (state.tab === 'roster' || state.tab === 'broadcast') paintBody()
           }).catch(function () {})
       }
       // 📇 群组管理 M1: 勾选集合本地持久化(刷新/重开不丢, 供后续群发/批量操作使用)
-      try { var _rs = localStorage.getItem('qqs-roster-sel'); if (_rs) { var _rso = JSON.parse(_rs); if (_rso && typeof _rso === 'object') state.rosterSel = _rso } } catch (e) {}
+      // ⚠️ 必须按账号分键: 勾选对象的 key 是 group:<gid>/c2c:<openid>, 里面不含账号;
+      //    只存一份的话, 在 A 号勾的群切到 B 号还是"勾着的", 一键群发就发到 B 的群去了。
+      function rosterSelKey(ns) { return 'qqs-roster-sel:' + (ns || '~') }
+      try { var _rs = localStorage.getItem(rosterSelKey(state.ns)); if (_rs) { var _rso = JSON.parse(_rs); if (_rso && typeof _rso === 'object') state.rosterSel = _rso } } catch (e) {}
       var chatFlash = '' // 发送结果/错误提示(短时展示, 不被列表计数覆盖)
       // @ mention(输入框敲 @ 弹成员候选): 群聊目标才启用
       var atM = { members: [], open: false, kw: '', idx: 0, range: null, key: '' }
@@ -8114,7 +8173,7 @@ try { ensureDockCss10() } catch (e) {}
         if (!key) return
         if (state.rosterSel[key]) delete state.rosterSel[key]
         else state.rosterSel[key] = true
-        try { localStorage.setItem('qqs-roster-sel', JSON.stringify(state.rosterSel)) } catch (e) {}
+        try { localStorage.setItem(rosterSelKey(state.ns), JSON.stringify(state.rosterSel)) } catch (e) {}
         renderRosterList()
       }
       function bindRosterEvents() {
@@ -8131,13 +8190,13 @@ try { ensureDockCss10() } catch (e) {}
         var allB = panel.querySelector('#dk-roster-all')
         if (allB) allB.onclick = function () {
           rosterRows().forEach(function (r) { state.rosterSel[r.key] = true })
-          try { localStorage.setItem('qqs-roster-sel', JSON.stringify(state.rosterSel)) } catch (e) {}
+          try { localStorage.setItem(rosterSelKey(state.ns), JSON.stringify(state.rosterSel)) } catch (e) {}
           renderRosterList()
         }
         var clr = panel.querySelector('#dk-roster-clear')
         if (clr) clr.onclick = function () {
           state.rosterSel = {}
-          try { localStorage.setItem('qqs-roster-sel', JSON.stringify(state.rosterSel)) } catch (e) {}
+          try { localStorage.setItem(rosterSelKey(state.ns), JSON.stringify(state.rosterSel)) } catch (e) {}
           renderRosterList()
         }
         var box = panel.querySelector('#dk-roster-list')
@@ -8149,7 +8208,7 @@ try { ensureDockCss10() } catch (e) {}
         }
         // 🗂 分组管理(仿 QQ 分组, 2026-09-10 主人要求; 选择器页专属元素, 不在时自动跳过)
         var tgCurGroup = function () { return (state.tgGroups || []).filter(function (g2) { return g2 && g2.id === state.tgCur })[0] }
-        var tgPersistSel = function () { try { localStorage.setItem('qqs-roster-sel', JSON.stringify(state.rosterSel)) } catch (e) {} }
+        var tgPersistSel = function () { try { localStorage.setItem(rosterSelKey(state.ns), JSON.stringify(state.rosterSel)) } catch (e) {} }
         var tgSel = panel.querySelector('#dk-tg-sel')
         if (tgSel) tgSel.onchange = function () { state.tgCur = tgSel.value; paintBody(); bindBodyEvents() }
         var tgNew = panel.querySelector('#dk-tg-new')
@@ -8434,7 +8493,7 @@ try { ensureDockCss10() } catch (e) {}
       function rosterSelectedTargets() {
         var out = []
         rosterRows().forEach(function (r) {
-          if (state.rosterSel[r.key]) out.push({ scope: r.scope, peerId: r.id, name: r.name || '' })
+          if (state.rosterSel[r.key]) out.push({ ns: state.ns, scope: r.scope, peerId: r.id, name: r.name || '' })
         })
         return out
       }
@@ -8816,7 +8875,11 @@ try { ensureDockCss10() } catch (e) {}
         if (fb) fb.onclick = function (e) { e.stopPropagation(); var fs = panel.classList.toggle('dk-full'); fb.textContent = fs ? '🗗' : '⛶'; setTimeout(layoutPanel, 0) }
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
         h.querySelector('#dk-ns').onchange = function (e) {
+          // 先把当前账号的勾选存到它自己的键下，再换出目标账号的勾选（cookie/账号 A 的勾不许跟到账号 B）
+          try { localStorage.setItem(rosterSelKey(state.ns), JSON.stringify(state.rosterSel || {})) } catch (err) {}
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
+          state.rosterSel = {}
+          try { var _rs2 = localStorage.getItem(rosterSelKey(state.ns)); if (_rs2) { var _rso2 = JSON.parse(_rs2); if (_rso2 && typeof _rso2 === 'object') state.rosterSel = _rso2 } } catch (err) {}
           refreshAll(); paintHead()
         }
       }
@@ -9658,8 +9721,14 @@ try { ensureDockCss10() } catch (e) {}
       ]
       var dockHidden = {}
       var moduleOn = {}          // moduleId -> 是否开启（浮窗内部卡片级显隐用：桌宠/小游戏/面试官）
-      try { var _dh = localStorage.getItem('qqs-dock-hidden-tabs'); if (_dh) dockHidden = JSON.parse(_dh) || {} } catch (e) {}
-      try { var _mo = localStorage.getItem('qqs-dock-modules-on'); if (_mo) moduleOn = JSON.parse(_mo) || {} } catch (e) {}
+      // ★ U2-GROUP 2026-12-20：这两个也**不能全局共用一个键**。
+      //   它们是 applyModules() 从服务端算出来的"投影缓存"，正常情况下每次打开浮窗都会被重算覆盖，
+      //   所以危害只是"切账号瞬间闪一下别人的标签"；但一旦 ns 切了而 /modules 没回来（离线/接口挂），
+      //   屏幕上就留着上一个账号的标签和卡片 —— 那已经不是闪一下了。
+      //   键名带账号；读不到带账号的键时**不回落到旧全局键**（旧键属于"不知道是谁的"，宁可从空开始）。
+      function dockCacheKey(base) { return base + (state.ns ? ':' + state.ns : '') }
+      try { var _dh = localStorage.getItem(dockCacheKey('qqs-dock-hidden-tabs')); if (_dh) dockHidden = JSON.parse(_dh) || {} } catch (e) {}
+      try { var _mo = localStorage.getItem(dockCacheKey('qqs-dock-modules-on')); if (_mo) moduleOn = JSON.parse(_mo) || {} } catch (e) {}
       function dockTabVisible(k) { return !dockHidden[k] }
       // 模块 → 标签：**同一个标签可能挂多个模块**（桌宠和小游戏都挂在「陪玩」上）。
       // 规则：只要还有一个挂在这个标签上的模块是开的，标签就留着 —— 别因为关掉小游戏把桌宠也弄没了。
@@ -9680,8 +9749,8 @@ try { ensureDockCss10() } catch (e) {}
         })
         dockHidden = next
         moduleOn = on
-        try { localStorage.setItem('qqs-dock-hidden-tabs', JSON.stringify(next)) } catch (e) {}
-        try { localStorage.setItem('qqs-dock-modules-on', JSON.stringify(on)) } catch (e) {}
+        try { localStorage.setItem(dockCacheKey('qqs-dock-hidden-tabs'), JSON.stringify(next)) } catch (e) {}
+        try { localStorage.setItem(dockCacheKey('qqs-dock-modules-on'), JSON.stringify(on)) } catch (e) {}
         try { if (state && next[state.tab]) state.tab = 'chat' } catch (e) {}
         return true
       }
@@ -9690,7 +9759,9 @@ try { ensureDockCss10() } catch (e) {}
         return Object.prototype.hasOwnProperty.call(moduleOn, id) ? moduleOn[id] === true : !!fallback
       }
       function loadModules() {
-        return api('modules').then(function (j) {
+        // ★ U1-STORE 2026-12-20：模块开关是**每个账号一份**的（.qqbot/modules.state.json
+        //   在各自的数据根下）。这里以前不带 ns → 浮窗切到 B 账号，看到和改的都是默认账号。
+        return api('modules' + (state.ns ? '?ns=' + encodeURIComponent(state.ns) : '')).then(function (j) {
           if (j && j.ok && Array.isArray(j.modules)) state.modulesData = j
           if (applyModules(j) && open) { try { paintBody() } catch (e) {} }
           return j
@@ -9746,16 +9817,26 @@ try { ensureDockCss10() } catch (e) {}
             var want = !!cb.checked
             cb.disabled = true
             if (hint) { hint.style.color = '#868e96'; hint.textContent = '切换中…' }
-            apiPost('modules', { id: id, enabled: want }).then(function (j) {
+            apiPost('modules', state.ns ? { id: id, enabled: want, ns: state.ns } : { id: id, enabled: want }).then(function (j) {
               cb.disabled = false
               if (!j || !j.ok) {
                 cb.checked = !want
                 if (hint) { hint.style.color = '#e03131'; hint.textContent = '失败：' + ((j && j.error) || '未知') }
                 return
               }
-              if (hint) { hint.style.color = '#2f9e44'; hint.textContent = (want ? '已开启 ' : '已关闭 ') + id + ' · 立刻生效' }
+              // ★ U1-STORE：服务端现在把「写进去了」和「真生效了」分开报（applied / pending）。
+              //   以前不管怎样都写"立刻生效"—— pending 时这句就是假话，主人会以为已经关了。
+              var real = (typeof j.enabled === 'boolean') ? j.enabled : want
+              if (real !== want) { cb.checked = real }
+              if (hint) {
+                var label = (real ? '已开启 ' : '已关闭 ') + id
+                if (real !== want) { hint.style.color = '#e03131'; hint.textContent = '没落盘：磁盘上还是' + (real ? '开' : '关') }
+                else if (j.pending) { hint.style.color = '#e8590c'; hint.textContent = label + ' · 已保存，等待重启生效' }
+                else if (j.applied === false) { hint.style.color = '#e8590c'; hint.textContent = label + ' · 已保存，运行时未确认' }
+                else { hint.style.color = '#2f9e44'; hint.textContent = label + ' · 立刻生效' }
+              }
               var st = panel ? panel.querySelector('#dk-mod-state') : null
-              api('modules').then(function (nj) {
+              api('modules' + (state.ns ? '?ns=' + encodeURIComponent(state.ns) : '')).then(function (nj) {
                 if (nj && nj.ok) {
                   state.modulesData = nj
                   applyModules(nj)
@@ -9846,6 +9927,10 @@ try { ensureDockCss10() } catch (e) {}
             + '<button class="dk-btn" id="dk-tg-rename"' + (state.tgCur ? '' : ' disabled') + '>✏️ 改名</button>'
             + '<button class="dk-btn no" id="dk-tg-del"' + (state.tgCur ? '' : ' disabled') + '>🗑 删除</button>'
             + '</div>'
+          // ★ U2-GROUP：同步状态要能看见。以前这里永远是"分组已存到 host"，
+          //   而实际 POST 打到了 "[object Promise]" —— 一次都没成功过，主人却毫不知情。
+          body += '<div class="dk-row"><span class="dk-msg" id="dk-tg-sync" style="font-size:11px;'
+            + (state.tgSyncErr ? 'color:#e03131' : 'color:#868e96;display:none') + '">' + esc(state.tgSyncErr || '') + '</span></div>'
           body += '<div class="dk-row" style="gap:6px;margin:0 0 4px;flex-wrap:wrap">'
             + '<button class="dk-btn ok" id="dk-tg-add"' + (state.tgCur ? '' : ' disabled') + ' title="把上面勾选的目标加入当前分组">➕ 勾选的加入本组</button>'
             + '<button class="dk-btn" id="dk-tg-remove"' + (state.tgCur ? '' : ' disabled') + ' title="把勾选的从当前分组移出">➖ 从本组移出</button>'
@@ -11271,23 +11356,27 @@ try { ensureDockCss10() } catch (e) {}
         if (!state.ns) { renderChatList(); return }
         if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatErr = '先选一个群/私聊目标'; renderChatList(); return }
         if (state.chatBusy) return
+        var req = (state._chatReq || 0) + 1
+        state._chatReq = req
         var mode = reset ? 'chat' : 'more'
         state.chatBusy = mode
-        if (reset) { state.chatItems = []; state.chatOldest = 0 }
+        if (reset) { state.chatItems = []; state.chatOldest = 0; state.chatNewest = 0 }
         var box = document.getElementById('dk-chat-box')
         var keep = 0
         if (box && mode === 'more') keep = box.scrollHeight - box.scrollTop
-        renderChatList() // 立即显示加载态
+        renderChatList(mode === 'more' ? keep : null) // 加载更早时别把视口拉回底部
         var peerId = state.sendScope === 'c2c' ? state.sendTo : state.gid
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope + '&peerId=' + encodeURIComponent(peerId) + '&limit=80'
         if (mode === 'more' && state.chatOldest > 0) q += '&beforeSeq=' + state.chatOldest
         api('chat/history', q).then(function (d) {
+          if (req !== state._chatReq) return // 切了目标/又刷新了 → 旧响应丢弃
           state.chatBusy = ''
           try { state.chatDebug = (d && d.debug) || null } catch (e) { /* ignore */ }
           if (!d || !d.ok) { state.chatErr = (d && (d.error || d.msg)) || '加载失败'; renderChatList(); return }
           var list = (Array.isArray(d.items) ? d.items : []).filter(function (it) {
             return it && ((typeof it.text === 'string' && it.text) || (Array.isArray(it.images) && it.images.length))
           })
+          var _beforeCount = state.chatItems.length
           if (mode === 'more') {
             var have = {}
             state.chatItems.forEach(function (x) { have[x.seq] = 1 })
@@ -11296,8 +11385,16 @@ try { ensureDockCss10() } catch (e) {}
             state.chatItems = list
           }
           state.chatMore = d.hasMore === true
+          if (mode === 'more' && state.chatItems.length === _beforeCount) state.chatMore = false
           state.chatErr = ''
-          state.chatOldest = state.chatItems.length ? state.chatItems[0].seq : 0
+          // 台账/记忆库补进来的旧消息 seq=0，不能拿它当分页游标（否则 beforeSeq 被省略、一直重拉最新页）
+          var _firstSeq = 0
+          for (var _ci = 0; _ci < state.chatItems.length; _ci++) {
+            var _sq = Number(state.chatItems[_ci].seq)
+            if (_sq > 0) { _firstSeq = _sq; break }
+          }
+          state.chatOldest = _firstSeq
+          if (mode === 'more' && !_firstSeq) state.chatMore = false
           // 2026-10-01: 记住"已加载到的**最新事件 seq**" —— 滚轮增量刷新(loadChatNewer)的起点。
           //   ⚠️ 不能拿 d.tailSeq(= sess.seq = 下一个可用 seq): 正扫是 afterSeq+1 起, 记大会**漏一条/取不到**。
           var _maxSeq = 0
@@ -11305,6 +11402,7 @@ try { ensureDockCss10() } catch (e) {}
           state.chatNewest = _maxSeq
           renderChatList(mode === 'more' ? keep : null)
         }).catch(function () {
+          if (req !== state._chatReq) return
           state.chatBusy = ''
           state.chatErr = '网络错误'
           renderChatList()
@@ -11369,7 +11467,14 @@ try { ensureDockCss10() } catch (e) {}
       function chatRowHTML(it) {
         {
           var isOut = it.dir === 'out'
-          var who = isOut ? '我' : (it.sender || (state.sendScope === 'c2c' ? c2cSelName() : '群友'))
+          var rawWho = String(it.sender || '')
+          // 私聊台账（msg-history/db）里对方昵称常被写成 openid 或占位词「群友」，
+          // 直接显示会变成「群友」或 32 位 id；私聊里统一回落到当前选中的对端名。
+          var who = isOut
+            ? '我'
+            : (state.sendScope === 'c2c'
+              ? ((!rawWho || rawWho === '群友' || rawWho === '对方' || /^[0-9A-Fa-f]{32}$/.test(rawWho)) ? c2cSelName() : rawWho)
+              : (rawWho || '群友'))
           var ava = isOut ? '🐳' : chatAvaOf(who)
           var meta = '<span>' + esc(who) + '</span>'
             // [qqbot-mod] tier-v2：这条是谁说的 → 一键加/取消「特别关心」
@@ -11399,7 +11504,7 @@ try { ensureDockCss10() } catch (e) {}
             //                      ② 图库 id 链接 sticker-img?id=(路径搬层后的旧路径救不回时用)
             var fbs = []
             if (m && m.fb && String(m.fb) !== String(u)) fbs.push(String(m.fb))
-            var sf = chatStickerFallback(m, u)
+            var sf = chatStickerFallback(u)
             if (sf && sf !== u && fbs.indexOf(sf) < 0) fbs.push(sf)
             return '<img class="dk-img" loading="lazy" data-lb="' + esc(u) + '"' + (fbs.length ? ' data-fb="' + esc(JSON.stringify(fbs)) + '"' : '') + ' src="' + esc(u) + '" referrerpolicy="no-referrer" alt="[图片]">'
           }).join('')
@@ -11453,6 +11558,8 @@ try { ensureDockCss10() } catch (e) {}
         bindChatImgs(box)
         // 滚动: 刷新/切目标 → 滚到底; 上滚加载更早 → 保持视口
         if (keepScrollOffset == null) {
+          // 同一个 box 会被反复重绘：先清掉上一次挂的 scroll 监听与 rAF 补贴，避免越积越多
+          try { if (box._qqsChatScrollCleanup) box._qqsChatScrollCleanup() } catch (e) { /* ignore */ }
           // 2026-10-01 主人实测「打开 dock 显示的不是最新消息」：
           //   气泡里的图是 loading="lazy"，刚渲染时高度还没撑开 → 首次贴底其实只贴到"半截"，
           //   等图加载完内容变高，视口就停在中间了。
@@ -11469,15 +11576,18 @@ try { ensureDockCss10() } catch (e) {}
           //   其他一律继续贴底，等于恢复"打开/刷新默认停在最新"的老行为。
           var lastTop = box.scrollTop
           var userScrolledUp = false
+          var scrollDead = false
+          var onScroll = function () {
+            var t = box.scrollTop
+            if (t < lastTop - 6) userScrolledUp = true   // 往上翻 → 停手，别跟他抢
+            else if (t + 6 >= box.scrollHeight - box.clientHeight) userScrolledUp = false  // 又回到底部 → 恢复跟随
+            lastTop = t
+          }
+          box._qqsChatScrollCleanup = function () { scrollDead = true; try { box.removeEventListener('scroll', onScroll) } catch (e) { /* ignore */ } }
           try {
-            box.addEventListener('scroll', function () {
-              var t = box.scrollTop
-              if (t < lastTop - 6) userScrolledUp = true   // 往上翻 → 停手，别跟他抢
-              else if (t + 6 >= box.scrollHeight - box.clientHeight) userScrolledUp = false  // 又回到底部 → 恢复跟随
-              lastTop = t
-            }, { passive: true })
+            box.addEventListener('scroll', onScroll, { passive: true })
           } catch (e) { /* 老浏览器忽略 */ }
-          var stickBottom = function () { if (!userScrolledUp) box.scrollTop = box.scrollHeight }
+          var stickBottom = function () { if (!scrollDead && !userScrolledUp) box.scrollTop = box.scrollHeight }
           box.scrollTop = box.scrollHeight
           // ① 图片加载完成 → 贴底
           try {
@@ -11501,7 +11611,7 @@ try { ensureDockCss10() } catch (e) {}
               var t0 = Date.now()
               var lastH = box.scrollHeight
               var tick = function () {
-                if (userScrolledUp) return
+                if (scrollDead || userScrolledUp) return
                 var h = box.scrollHeight
                 if (h !== lastH) {
                   lastH = h
@@ -11549,6 +11659,8 @@ try { ensureDockCss10() } catch (e) {}
       // 滚轮触发的"取更新的消息"：afterSeq = 当前已加载的最新位置
       function loadChatNewer() {
         if (!state.ns || !chatPeerReady() || state.chatBusy) return
+        var req = (state._chatReq || 0) + 1
+        state._chatReq = req
         var after = Number(state.chatNewest || 0)
         if (!(after > 0)) { loadChat(true); return }   // 还没加载过 → 走整页首屏
         state.chatBusy = 'new'
@@ -11557,6 +11669,7 @@ try { ensureDockCss10() } catch (e) {}
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope
           + '&peerId=' + encodeURIComponent(peerId) + '&afterSeq=' + after + '&limit=100'
         api('chat/history', q).then(function (d) {
+          if (req !== state._chatReq) return
           state.chatBusy = ''
           if (!d || !d.ok) { updateChatStatus(); return }
           var list = (Array.isArray(d.items) ? d.items : []).filter(function (it) {
@@ -11580,7 +11693,7 @@ try { ensureDockCss10() } catch (e) {}
           // 已加载位置 = 列表里最大的事件 seq（同 ①：不能用 tailSeq）
           state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > state.chatNewest) state.chatNewest = n })
           updateChatStatus()
-        }).catch(function () { state.chatBusy = ''; updateChatStatus() })
+        }).catch(function () { if (req !== state._chatReq) return; state.chatBusy = ''; updateChatStatus() })
       }
       // 聊天文本渲染(2026-09-13 引用消息功能): 把引用块渲染成"引用样式"气泡(左边框+灰底), 其余正文照常。
       //   2026-09-15 标记改短([引]…[/引][当前]) —— **新旧都认**, 否则老会话里的英文标记会显示成裸文本。
@@ -11637,14 +11750,16 @@ try { ensureDockCss10() } catch (e) {}
         setTimeout(function () {
           if (chatFlash === msg) {
             chatFlash = ''
-            var st = document.getElementById('dk-chat-status')
-            if (st && st.textContent === msg) renderChatList()
+            updateChatStatus()
           }
         }, hold)
       }
       function closeLightbox() {
         var ov = document.getElementById('qqs-lightbox')
-        if (ov) ov.remove()
+        if (ov) {
+          try { if (ov._qqsKey) window.removeEventListener('keydown', ov._qqsKey) } catch (e) { /* ignore */ }
+          ov.remove()
+        }
       }
       function openLightbox(url) {
         closeLightbox()
@@ -11655,7 +11770,9 @@ try { ensureDockCss10() } catch (e) {}
         ov.onclick = closeLightbox
         var x = ov.querySelector('.lb-x')
         if (x) x.onclick = function (e) { e.stopPropagation(); closeLightbox() }
-        window.addEventListener('keydown', function h(e) { if (e.key === 'Escape') { closeLightbox(); window.removeEventListener('keydown', h) } })
+        var onKey = function (e) { if (e.key === 'Escape') closeLightbox() }
+        ov._qqsKey = onKey
+        window.addEventListener('keydown', onKey)
       }
       function chatUrls(text) {
         var out = []
@@ -11721,6 +11838,7 @@ try { ensureDockCss10() } catch (e) {}
         base = base.replace(/[?&#].*$/, '')
         return base || '媒体'
       }
+
       // 发送中 UI: 禁用发送按钮/输入框(防连点重复发送), 按钮显示进度
       function setSending(on, label) {
         var btn = document.getElementById('dk-chat-send')
@@ -11728,34 +11846,163 @@ try { ensureDockCss10() } catch (e) {}
         var ta = document.getElementById('dk-chat-input')
         if (ta) ta.disabled = !!on
       }
-      // 依次发送媒体列表, 全部成功后清空输入并刷新; 部分失败即停并提示
-      function chatSendMediaSeq(list, onDone) {
-        if (!list.length) { if (onDone) onDone(); return }
-        if (state.chatBusy) return // 防重入
+
+      // ══ 发送批次（U2-UI 核心修复）══════════════════════════════════════════
+      // 旧版病灶: chatSendMediaSeq / chatSendMediaOne / chatSendText 每一步都**重新读
+      // state.ns / state.sendScope / state.sendTo / state.gid / state.chatIns**。
+      // 点发送之后这些回调是异步的，用户只要在这期间切了账号或目标（切到 B 账号、
+      // 从私聊改成群聊），后面的媒体和文字就用**新目标**发出去 ——
+      // 本该发给 A/alpha 的话发进了 B/beta，而且是用户没打算发的那句话。
+      // 修法: 点发送的那一刻把账号/目标/上下文选项/文本/附件顺序/草稿版本**冻结**成
+      // 一个批次对象，之后每一步只认批次里的值，绝不再读 state。
+      var chatBatchRev = 0
+      // 批次里要存一个人能看懂的名字（提示语里显示"发给谁"），存下来就不随界面变了
+      function chatTargetNameOf(scope, peerId) {
+        if (scope === 'c2c') {
+          if (state.sendName && String(state.sendTo || '') === String(peerId || '')) return String(state.sendName)
+          var c = null
+          ;(state.c2cs || []).forEach(function (x) { if (x && x.id === peerId) c = x })
+          return c && c.name ? String(c.name) : String(peerId || '')
+        }
+        var g = null
+        ;(state.groups || []).forEach(function (x) { if (x && x.gid === peerId) g = x })
+        if (g && g.name) return String(g.name)
+        return String(peerId || '')
+      }
+      function makeChatBatch(parts) {
+        var scope = state.sendScope === 'c2c' ? 'c2c' : 'group'
+        var peerId = scope === 'c2c' ? state.sendTo : state.gid
+        return {
+          rev: ++chatBatchRev,
+          ns: String(state.ns || ''),
+          scope: scope,
+          peerId: String(peerId || ''),
+          sendName: chatTargetNameOf(scope, peerId),
+          insertContext: state.chatIns === true,
+          medias: (parts.medias || []).map(function (x) { return { kind: x.kind, src: x.src } }),
+          texts: (parts.texts || []).slice(),
+          draft: String(state.chatText || ''),   // 提交时的草稿原文, 用来判断"用户改过没有"
+        }
+      }
+      // 批次还属于当前界面吗？用于最后刷新/清空兜底（不影响往哪发）
+      function chatBatchStillShown(b) {
+        return state.ns === b.ns && state.sendScope === b.scope &&
+          (b.scope === 'c2c' ? state.sendTo : state.gid) === b.peerId
+      }
+      // 只有"草稿还是提交时那份"才允许清空；用户已经改了就不许动他的字。
+      function chatClearDraftIfUnchanged(b) {
+        if (String(state.chatText || '') !== b.draft) return false
+        state.chatText = ''
+        renderChatInput()
+        return true
+      }
+      var CHAT_SEND_TIMEOUT_MS = 45000
+      // 发一步。所有参数来自批次，**不读 state**。
+      // 返回 { ok, unknown, msg }：ok=宿主明确说成功；unknown=没有明确结论（超时/网络断）。
+      function chatPostStep(b, url, body) {
+        var finalized = false
+        return new Promise(function (resolve) {
+          var timer = setTimeout(function () {
+            if (finalized) return
+            finalized = true
+            resolve({ ok: false, unknown: true, msg: '结果未知：超过 ' + Math.round(CHAT_SEND_TIMEOUT_MS / 1000) + ' 秒没有回应' })
+          }, CHAT_SEND_TIMEOUT_MS)
+          var fin = function (r) {
+            if (finalized) return
+            finalized = true
+            clearTimeout(timer)
+            resolve(r)
+          }
+          var p
+          try { p = apiPost(url, body) } catch (e) { fin({ ok: false, msg: '请求没能发出: ' + (e && e.message || e) }); return }
+          Promise.resolve(p).then(function (d) {
+            if (d && d.ok) { fin({ ok: true, msg: d.msg || '' }); return }
+            fin({
+              ok: false,
+              // 没有回包、或宿主明确说"超时/受理中" → 状态未知；别让用户以为没发出去又重发一遍
+              unknown: !d || d.timeout === true || d.accepted === true || d.pending === true,
+              msg: (d && (d.msg || (d.err && d.err.human) || d.error)) || '没有回包',
+            })
+          }, function (e) {
+            fin({ ok: false, unknown: true, msg: '网络异常: ' + (e && e.message || e) })
+          })
+        })
+      }
+      function chatMediaBody(b, kind, src) {
+        var body = { ns: b.ns || undefined, scope: b.scope, kind: kind, peerId: b.peerId }
+        if (/^https?:\/\//i.test(src)) body.url = src
+        else body.localPath = src
+        body.insertContext = b.insertContext
+        body.relayText = src
+        return body
+      }
+      function chatTextBody(b, t) {
+        var text = String(t || '')
+        if (b.scope === 'group') {
+          text = text.replace(/<@([A-Za-z0-9]{32})>/g, '\u0001AT$1\u0001')
+            .replace(/@([A-Za-z0-9]{32})(?![A-Za-z0-9])/g, '<@$1>')
+            .replace(/\u0001AT([A-Za-z0-9]{32})\u0001/g, '<@$1>')
+        }
+        var body = { text: text, ns: b.ns || undefined, insertContext: b.insertContext }
+        if (b.scope === 'c2c') body.openid = b.peerId
+        else body.gid = b.peerId
+        return body
+      }
+      // 按批次顺序发：媒体逐条 → 剩余文字。任一步失败就**停在原地**，
+      // 不再把剩下的丢给"当前界面"的目标；已发出去的部分如实汇报。
+      function chatRunBatch(b) {
+        if (state.chatBusy) return
         state.chatBusy = 'send'
-        setSending(true, '发送中…')
-        setChatStatus('正在发送 ' + list.length + ' 个媒体…')
-        renderChatList()
-        var i = 0
-        var step = function () {
-          setSending(true, '发送中 ' + (i + 1) + '/' + list.length)
-          setChatStatus('正在发送' + chatKindLbl(list[i].kind) + ' ' + (i + 1) + '/' + list.length + '…(完成前勿再点发送)')
-          chatSendMediaOne(list[i].kind, list[i].src).then(function (d) {
-            if (!d || !d.ok) {
-              state.chatBusy = ''; setSending(false)
-              flashStatus('发送失败: ' + ((d && (d.msg || d.error)) || '未知') + '(输入已保留, 可改后重发)', 6000)
-              return
-            }
-            i++
-            if (i >= list.length) {
-              state.chatText = ''; renderChatInput(); state.chatBusy = ''; setSending(false)
-              flashStatus('已发送 ' + chatKindLbl(list[0].kind) + (list.length > 1 ? ' ×' + list.length : '') + ' ✓')
+        var total = b.medias.length + (b.texts.filter(function (x) { return String(x || '').trim() }).length ? 1 : 0)
+        var doneCount = 0
+        var untouched = true   // 还没有任何一条成功发出去
+        var finish = function (res) {
+          state.chatBusy = ''
+          setSending(false)
+          if (res.ok) {
+            if (chatBatchStillShown(b)) {
+              if (chatClearDraftIfUnchanged(b)) { /* 草稿已清 */ }
               loadChat(true)
-              if (onDone) onDone()
-            } else step()
+            } else {
+              // 用户已经切走了：不动他新页面的草稿，只轻提示
+              flashStatus('已发到 ' + (b.sendName || b.peerId) + ' ✓')
+            }
+            return
+          }
+          var where = b.sendName || b.peerId
+          if (res.unknown) {
+            // ★ 状态未知：**绝不能**把输入清掉，否则用户无从核对；也绝不自动重发
+            flashStatus('发给 ' + where + ' 的结果未知（' + res.msg + '）——已保留输入，请到会话里核对后再决定是否重发', 9000)
+            return
+          }
+          var head = doneCount > 0 ? '已发出 ' + doneCount + '/' + total + ' 条，' : ''
+          flashStatus('发给 ' + where + ' 失败：' + head + res.msg + '（输入已保留，可改后重发）', 9000)
+        }
+        var stepMedia = function (i) {
+          if (i >= b.medias.length) { stepText(); return }
+          var m = b.medias[i]
+          setSending(true, '发送中 ' + (i + 1) + '/' + total)
+          setChatStatus('正在发' + chatKindLbl(m.kind) + ' ' + (i + 1) + '/' + total + ' → ' + (b.sendName || b.peerId) + '…')
+          chatPostStep(b, 'chat/media', chatMediaBody(b, m.kind, m.src)).then(function (r) {
+            if (!r.ok) { finish(r); return }
+            doneCount++
+            untouched = false
+            stepMedia(i + 1)
           })
         }
-        step()
+        var stepText = function () {
+          var txt = b.texts.filter(function (x) { return String(x || '').trim() }).join('\n')
+          if (!txt) { finish({ ok: true }); return }
+          setSending(true, '发送中…')
+          setChatStatus('正在发文字 → ' + (b.sendName || b.peerId) + '…')
+          chatPostStep(b, b.scope === 'c2c' ? 'chat/send' : 'group/send', chatTextBody(b, txt)).then(function (r) {
+            if (!r.ok) { finish(r); return }
+            doneCount++
+            finish({ ok: true })
+          })
+        }
+        void untouched
+        stepMedia(0)
       }
       // 发送入口(kindArg 保留兼容): 有 [MEDIA:…] → 逐条发媒体 + 剩余文字; 否则 纯链接自动判 / 纯文本
       function chatSend(kindArg) {
@@ -11766,40 +12013,26 @@ try { ensureDockCss10() } catch (e) {}
         if (!t) { setChatStatus('先输入内容, 或用 📷插图/📎文件 加入媒体'); return }
         var blk = chatSplitBbcode(t)
         if (blk.medias.length) {
-          chatSendMediaSeq(blk.medias, function () {
-            if (blk.texts.length && !state.chatBusy) chatSendText(blk.texts.join('\n'))
-          })
+          chatRunBatch(makeChatBatch({ medias: blk.medias, texts: blk.texts }))
           return
         }
         var urls = chatUrls(t)
-        if (!urls.length) { chatSendText(t); return }
+        if (!urls.length) {
+          chatRunBatch(makeChatBatch({ medias: [], texts: [t] }))
+          return
+        }
         var kind = chatKindOfMedia(t)
         // 纯链接: 自动当媒体发; 若有残留描述文字(去掉链接后), 媒体成功后补发
         var clean = t.replace(/https?:\/\/[^\s]+/g, '').replace(/\[(图片|附件|文件|语音|视频|音频):\s*\]/g, '').replace(/\[Attachment:[^\]]*\]/g, '').trim()
-        chatSendMediaSeq([{ kind: kind, src: urls[0] }], function () { if (clean && !state.chatBusy) chatSendText(clean) })
+        chatRunBatch(makeChatBatch({ medias: [{ kind: kind, src: urls[0] }], texts: clean ? [clean] : [] }))
       }
-      function chatSendText(t) {
-        if (state.chatBusy) return // 防重入(媒体后补发文本也要等空闲)
-        // @ mention: 输入框里的 @<32hex> → QQ 高亮 <@openid>(先保护已手输的 <@…>)
-        if (state.sendScope === 'group') {
-          t = String(t || '').replace(/<@([A-Za-z0-9]{32})>/g, '\u0001AT$1\u0001')
-            .replace(/@([A-Za-z0-9]{32})(?![A-Za-z0-9])/g, '<@$1>')
-            .replace(/\u0001AT([A-Za-z0-9]{32})\u0001/g, '<@$1>')
-        }
-        state.chatBusy = 'send'
-        setSending(true, '发送中…')
-        setChatStatus('正在发送文本…')
-        renderChatList()
-        var body = { text: t, ns: state.ns || undefined, insertContext: state.chatIns === true }
-        if (state.sendScope === 'c2c') body.openid = state.sendTo
-        else body.gid = state.gid
-        apiPost(state.sendScope === 'c2c' ? 'chat/send' : 'group/send', body).then(function (d) {
-          state.chatBusy = ''
-          setSending(false)
-          if (d && d.ok) { state.chatText = ''; renderChatInput(); flashStatus(d.msg || '已发送 ✓'); loadChat(true) }
-          else flashStatus((d && (d.msg || (d.err && d.err.human) || d.error)) || '发送结果未知', 6000)
-        })
+      // 兼容旧调用点（媒体后补发文本）：现在也走批次，但必须由调用方给批次
+      function chatSendText(t, batch) {
+        if (batch) return chatRunBatch(batch)
+        if (state.chatBusy) return
+        chatRunBatch(makeChatBatch({ medias: [], texts: [t] }))
       }
+
       // ── @ mention: 输入框敲 @ 自动弹成员候选, 支持继续输入过滤(昵称/ID) ──
       function chatAtKey() { return (state.ns || '') + ':' + (state.gid || '') }
       function chatLoadAtMembers() {

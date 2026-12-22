@@ -3,34 +3,37 @@ setlocal EnableExtensions
 chcp 936 >nul
 
 REM ############################################################################
-REM #  install-schedule.cmd  ¡ª¡ª  Ò»´Î UAC ×°ÍêËùÓÐ¶¨Ê±ÈÎÎñ
+REM #  install-schedule.cmd    Ò» UAC ×°Ð¶Ê±
 REM #
-REM #  Ë«»÷ / ÃüÁîÐÐÅÜÕâ¸ö£¬È»ºóÔÚµ¯¿òÉÏµã¡¸ÊÇ£¨ÔÊÐí£©¡¹¡£
-REM #  ÌáÈ¨ºóÓÉ install-schedule-tasks.ps1 ×ö£º
-REM #    1) powercfg /hibernate on            ´ò¿ªÐÝÃß£¨S4£©£¬Ã»ÓÐËü shutdown /h »áÊ§°Ü
-REM #    2) ÔÊÐí»½ÐÑ¶¨Ê±Æ÷ RTCWAKE(AC/DC)=1   ·ñÔò 07:30 µÄ WakeToRun ²»»áÕæ»½ÐÑ
-REM #    3) ½¨ QQBootWake    Ã¿Ìì 07:30 + µÇÂ¼Ê±£¬WakeToRun=true -> boot-tasks.cmd
-REM #    4) ½¨ QQSleepReminder Ã¿Ìì 23:20 -> sleep-reminder.ps1
-REM #    5) ½¨ QQSleep2325     Ã¿Ìì 23:25 -> sleep-2325.cmd£¨shutdown /h /f£©
-REM #    6) Í£ÓÃ¾ÉÈÎÎñ DSH_Shutdown_2325 / DSH_Remind_2320£¨Ö» Disable£¬Ã»É¾£©
-REM #    7) µ¼³ö powercfg /a ºÍ /waketimers µ½ F:\qqbot\logs\
+REM #  Ë« / È»ÚµÏµã¡¸Ç£
+REM #  È¨ install-schedule-tasks.ps1 
+REM #    1) powercfg /hibernate on            ß£S4Ã» shutdown /h Ê§
+REM #    2) Ñ¶Ê± RTCWAKE(AC/DC)=1    07:30  WakeToRun æ»½
+REM #    3)  QQBootWake    Ã¿ 07:30 + Â¼Ê±WakeToRun=true -> boot-tasks.cmd
+REM #    4)  QQSleepReminder Ã¿ 23:20 -> sleep-reminder.ps1
+REM #    5)  QQSleep2325     Ã¿ 23:25 -> sleep-2325.cmdshutdown /h /f
+REM #    6) Í£Ã¾ DSH_Shutdown_2325 / DSH_Remind_2320Ö» DisableÃ»É¾
+REM #    7)  powercfg /a  /waketimers  %QQBOT_ROOT%\logs\
 REM #
-REM #  ÈÕÖ¾£ºF:\qqbot\logs\install-schedule.log£¨UTF-8£¬ÔËÐÐÔ¼ 30~90 Ãë£¬
-REM #        hiberfil.sys Òª°´ÄÚ´æ±ÈÀýÕ¼ÅÌ£¬µÚÒ»´Î»áÂý£©
+REM #  Ö¾%QQBOT_ROOT%\logs\install-schedule.logUTF-8Ô¼ 30~90 ë£¬
+REM #        hiberfil.sys ÒªÚ´Õ¼Ì£Ò»Î»
 REM ############################################################################
 
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
 echo.
-echo  ¼´½«µ¯³ö UAC ÌáÈ¨´°¿Ú ¡ª¡ª Çëµã¡¸ÊÇ¡¹»ò¡¸ÔÊÐí¡¹¡£
+echo   UAC È¨  ã¡¸Ç¡
 echo.
-echo  ÌáÈ¨½Å±¾»á£º¿ªÐÝÃß(S4) + ÔÊÐí»½ÐÑ¶¨Ê±Æ÷ + ½¨ 3 ¸ö¼Æ»®ÈÎÎñ + Í£ÓÃ 2 ¸ö¾ÉÈÎÎñ
-echo  ÈÕÖ¾£ºF:\qqbot\logs\install-schedule.log
+echo  È¨Å±á£º(S4) + Ñ¶Ê± +  3 Æ» + Í£ 2 
+echo  Ö¾%QQBOT_ROOT%\logs\install-schedule.log
 echo.
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -Verb RunAs -FilePath powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','F:\qqbot\scripts\install-schedule-tasks.ps1' -WindowStyle Hidden"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -Verb RunAs -FilePath powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%QQBOT_ROOT%\scripts\install-schedule-tasks.ps1' -WindowStyle Hidden"
 
-echo  [ÒÑ·¢Æð] ÌáÈ¨´°¿ÚÊÇÒþ²ØÔËÐÐµÄ£¬²»»á×Ô¼ºÃ°³öÀ´¡£
-echo           Ã»¿´µ½ UAC µ¯¿ò¾ÍÕÒÈÎÎñÀ¸ÉÁµÄ¶ÜÅÆÍ¼±ê£¨¿ÉÄÜ±»±ðµÄ´°¿Úµ²×¡£©¡£
-echo           ÅÜÍê¿´ F:\qqbot\logs\install-schedule.log ×îºóÒ»ÐÐÊÇ²»ÊÇ INSTALL_DONE¡£
+echo  [Ñ·] È¨ÐµÄ£Ô¼Ã°
+echo           Ã» UAC Ä¶Í¼ê£¨Ü±Ä´Úµ×¡
+echo           ê¿´ %QQBOT_ROOT%\logs\install-schedule.log Ò»Ç² INSTALL_DONE
 echo.
 
 endlocal

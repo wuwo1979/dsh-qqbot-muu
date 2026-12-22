@@ -47,6 +47,14 @@ def find_ffmpeg() -> str:
     ):
         if cand and Path(cand).is_file():
             return str(Path(cand))
+    # 2026-12-22：imageio-ffmpeg 升级会换版本文件名（v7.1 → 别的），已知精确路径失效时扫目录。
+    try:
+        bdir = Path(FFMPEG_KNOWN).parent
+        hits = sorted(p for p in bdir.glob("ffmpeg*") if p.is_file())
+        if hits:
+            return str(hits[-1])
+    except Exception:  # noqa: BLE001
+        pass
     which = shutil.which("ffmpeg")
     if which:
         return which

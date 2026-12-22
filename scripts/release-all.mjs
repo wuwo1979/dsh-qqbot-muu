@@ -79,12 +79,14 @@ const checks = [
   ['市场条目预检', () => run(process.execPath, ['scripts/check-submission.mjs'])],
   ['npm 包隐私自检', () => run(process.execPath, ['scripts/check-pack-privacy.mjs'])],
   // 2026-12-13：纯逻辑自测（排队合并 / 去重 / 梗信号 / 伤人话兜底），不连 QQ、不碰数据根
-  ['自测（队列 / 去重 / 梗）', () => run(process.execPath, ['scripts/selftest-queue-meme.mjs'])],
-  ['自测（伤人话 / 上下文块）', () => run(process.execPath, ['scripts/selftest-safety.mjs'])],
-  ['自测（新会话连续性 / peerId 回归）', () => run(process.execPath, ['scripts/selftest-session-continuity.mjs'])],
-  ['自测（网关生命周期 / timer 泄漏）', () => run(process.execPath, ['scripts/selftest-lifecycle.mjs'])],
-  ['自测（浮窗版本 / 硬件状态契约）', () => run(process.execPath, ['scripts/selftest-ui-contract.mjs'])],
-  ['自测（本地代答 / 识图 / 表情打标链路）', () => run(process.execPath, ['scripts/selftest-local-pipeline.mjs'])],
+  // 2026-12-19：不再在这里手抄脚本名。原来这一份清单比 package.json 的少
+  //   selftest-session-title / selftest-chat-parse / selftest-draw-privacy 三条，
+  //   另有 4 个 privacy、2 个 style 自测从来没进过任何清单 ⇒ 三条链路各有各的真相。
+  // 现在统一取 scripts/flows.mjs 的 SUITES 表（-g core = 纯离线、几十秒、不连真模型）。
+  // 用 group 而不是 all：local-models 那条要 26s 且会监听假后端、local-llm 会打真 ollama，
+  // 发版闸门只需要"纯逻辑没被改坏"这一层的信号。
+  ['自测（core：队列/伤人话/会话/生命周期/浮窗契约/历史解析）',
+    () => run(process.execPath, ['scripts/flows.mjs', 'selftest', '-g', 'core'])],
   // 2026-11-30 规范化：仓库级安全/隐私审计（凭证扫描 / 跟踪文件 / 忽略项 / shell 注入 / 同源闸门 / 临时目录登记）
   ['安全与隐私审计', () => run(process.execPath, ['scripts/security-check.mjs'])],
   ['发版闸门（strict）', () => run(process.execPath, ['scripts/release-check.mjs', '--strict'])]

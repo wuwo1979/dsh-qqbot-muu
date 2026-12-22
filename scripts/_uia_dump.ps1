@@ -1,6 +1,8 @@
-# 以管理员身份运行：UIA dump FanControl 主窗口结构
+﻿# 以管理员身份运行：UIA dump FanControl 主窗口结构
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-uia.log'
+$log = "$QQBOT_ROOT\logs\fc-uia.log"
 function L($m) { $n = (Get-Date).ToString('HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$n] " + $m) -Encoding UTF8 }
 L "===== UIA DUMP START ====="
 try { Add-Type -AssemblyName UIAutomationClient; Add-Type -AssemblyName UIAutomationTypes } catch { L "UIA load fail: $_"; exit }

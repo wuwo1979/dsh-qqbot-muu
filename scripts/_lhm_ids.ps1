@@ -1,5 +1,7 @@
-﻿$ErrorActionPreference = 'Stop'
-$log = 'F:\qqbot\logs\lhm-ids.log'
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+$ErrorActionPreference = 'Stop'
+$log = "$QQBOT_ROOT\logs\lhm-ids.log"
 function L($m) { Add-Content -LiteralPath $log -Value $m -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 $dir = 'C:\Users\Public\_lhm'

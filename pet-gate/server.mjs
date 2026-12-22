@@ -26,7 +26,7 @@ import http from 'node:http';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 8787;
-const PAGE_VER = '1101c4'; // 页面版本号：路径 /watch?v= 用它破 webview 顽固缓存（每次改页面必 bump）1101c4=整活动作池+拎起交互；1101c3=修 muu 素材目录 404（petId=main≠目录muu）+ canPlayType 选格反转
+const PAGE_VER = '1101c5'; // 页面版本号：路径 /watch?v= 用它破 webview 顽固缓存（每次改页面必 bump）1101c4=整活动作池+拎起交互；1101c3=修 muu 素材目录 404（petId=main≠目录muu）+ canPlayType 选格反转
 
 // ── 密钥与配置（secrets.json 部署时随包上传但被 git 忽略；首次启动自动生成）──
 const SEC_PATH = join(ROOT, 'secrets.json');
@@ -150,6 +150,27 @@ const AGENT_PATH_RE = /^\/api\/qqbot-settings\/(pet-anim|pet-media|pet-status|pe
 const MEDIA_FORMS = 'xiaolan|classic|de|muu'; // 四形态静态素材目录（部署时随包分发）
 const MEDIA_RE = /^[^/\\]+\.(webm|mp4)$/; // 文件名可含中文；禁路径分隔符即禁穿越
 const MEDIA_TYPE = { webm: 'video/webm', mp4: 'video/mp4' };
+// ── 2D 表情素材（qqbot-mod/scripts/build-live2d-poses.py 产出）──
+const L2D_FORMS = 'xiaolan|muu';
+const L2D_PORTRAIT = 'idle|talk|wave|happy|point'; // 兜底立绘姿势
+// 素材根：仓库 assets（开发态）→ 包里自带一份（部署态）
+const L2D_CANDIDATES = [
+  process.env.QQBOT_ROOT ? join(process.env.QQBOT_ROOT, 'assets', 'pet-live2d') : '',
+  join(ROOT, '..', 'assets', 'pet-live2d'),
+  join(ROOT, 'assets', 'pet-live2d'),
+  join(ROOT, 'media', 'live2d'),
+].filter(Boolean);
+const L2D_ROOT = L2D_CANDIDATES.find((d) => existsSync(d)) || L2D_CANDIDATES[0];
+const L2D_PORTRAIT_ROOT = [
+  process.env.QQBOT_ROOT ? join(process.env.QQBOT_ROOT, 'assets', 'char', 'pose') : '',
+  join(ROOT, '..', 'assets', 'char', 'pose'),
+  join(ROOT, 'assets', 'char', 'pose'),
+  join(ROOT, 'media', 'char'),
+].filter(Boolean).find((d) => existsSync(d)) || join(ROOT, 'media', 'char');
+function readL2dMeta(form) {
+  if (!new RegExp(`^(${L2D_FORMS})$`).test(form)) return null;
+  try { return JSON.parse(readFileSync(join(L2D_ROOT, form, 'meta.json'), 'utf8')); } catch { return null; }
+}
 
 // ── 桌宠页面（从 pet-panel v5 页面适配：素材走 /media 静态，404 回退中继）──
 import { PAGE_HTML, loginHtml } from './gate-page.mjs';
@@ -195,6 +216,29 @@ const server = http.createServer(async (req, res) => {
     const buf = readFileSync(p);
     const ext = mMedia[2].split('.').pop();
     return reply(res, 200, buf, MEDIA_TYPE[ext] || 'video/webm', { 'cache-control': 'private, max-age=3600' });
+  }
+
+  // ── 2D 表情素材：/ll2d-pose/<motion>.webm 与 /ll2d-char/<pose>.png（也要登录）──
+  const mPose = /^\/ll2d-pose\/([a-z0-9_]+)\.webm$/.exec(u.pathname);
+  if (mPose) {
+    const sid = authCookie(req);
+    if (!sid || !seats.has(sid)) return reply(res, 401, { ok: false, message: '请先登录' });
+    const form = String(req.headers['x-pet-form'] || u.searchParams.get('form') || 'xiaolan');
+    const meta = readL2dMeta(form);
+    const hit = meta && Object.values(meta.poses || {}).find((x) => x.anim === mPose[1]);
+    const p = hit ? join(L2D_ROOT, form, 'pose', hit.file) : '';
+    if (!p || !existsSync(p)) return reply(res, 404, { ok: false, message: 'no such pose' });
+    const buf = readFileSync(p);
+    return reply(res, 200, buf, 'video/webm', { 'cache-control': 'private, max-age=86400', 'access-control-allow-origin': '*' });
+  }
+  const mChar = /^\/ll2d-char\/([a-z0-9_-]+)\.png$/.exec(u.pathname);
+  if (mChar) {
+    const sid = authCookie(req);
+    if (!sid || !seats.has(sid)) return reply(res, 401, { ok: false, message: '请先登录' });
+    const want = L2D_PORTRAIT.split('|').includes(mChar[1]) ? mChar[1] : 'idle';
+    const p = join(L2D_PORTRAIT_ROOT, want + '.png');
+    if (!existsSync(p)) return reply(res, 404, { ok: false });
+    return reply(res, 200, readFileSync(p), 'image/png', { 'cache-control': 'private, max-age=86400' });
   }
 
   // ── 登录/页面（2026-11-01：页面路径 / → /watch，用换路径的方式破 webview 对旧页面的顽固缓存）──

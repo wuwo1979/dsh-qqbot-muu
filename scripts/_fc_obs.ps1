@@ -1,5 +1,7 @@
-﻿$ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-obs.log'
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+$ErrorActionPreference = 'Continue'
+$log = "$QQBOT_ROOT\logs\fc-obs.log"
 function L($m) { $n = (Get-Date).ToString('HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$n] " + $m) -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 L "===== OBS START ====="
@@ -35,7 +37,7 @@ function Shot($tag) {
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
     $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)
-    $fn = "F:\qqbot\logs\shots\" + $tag + "-" + (Get-Date -Format 'HHmmss') + ".png"
+    $fn = "$QQBOT_ROOT\logs\shots\" + $tag + "-" + (Get-Date -Format 'HHmmss') + ".png"
     $bmp.Save($fn, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose(); L ("shot -> " + $fn)
   } catch { L ("shot fail " + $_.Exception.Message) }
 }

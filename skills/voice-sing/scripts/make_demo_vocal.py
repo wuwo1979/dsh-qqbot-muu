@@ -4,13 +4,48 @@
 没有现成可拆的歌曲，就用这条真人声路线：TTS 出 6~8 句 → 拼接 → 变调排旋律 →
 demucs 拆轨 → RVC 换声 → 混音。报告里要注明这是**链路验证**，不是真唱歌。
 """
+import os
 import json
 import sys
 import urllib.request
 from pathlib import Path
 
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
+
+
+def find_ffmpeg():
+    """找 ffmpeg：环境变量 > 仓库自带 bin/ > venv 里 imageio-ffmpeg 的捆绑版 > PATH。
+
+    P1-d：以前这里写死了 .venv-draw/Lib/site-packages/imageio_ffmpeg/binaries/
+    下面那个带版本号的 exe，换个 venv 或升级 imageio-ffmpeg 文件名就变了。
+    """
+    import glob
+    env = os.environ.get("LOCALAI_FFMPEG") or os.environ.get("FFMPEG")
+    if env and os.path.exists(env):
+        return env
+    bundled = os.path.join(_ROOT, "bin", "ffmpeg", "ffmpeg.exe")
+    if os.path.exists(bundled):
+        return bundled
+    pats = [
+        os.path.join(_ROOT, ".venv-draw", "Lib", "site-packages", "imageio_ffmpeg",
+                     "binaries", "ffmpeg-*.exe"),
+        os.path.join(_ROOT, ".venv*", "Lib", "site-packages", "imageio_ffmpeg",
+                     "binaries", "ffmpeg-*.exe"),
+    ]
+    for pat in pats:
+        hits = sorted(glob.glob(pat))
+        if hits:
+            return hits[-1]
+    return "ffmpeg"
+
 ADAPTER = "http://127.0.0.1:19884/v1/audio/speech"
-OUT = Path(r"F:\qqbot\tmp\sing-demo2\lines")
+OUT = Path(_ROOT + "/" + 'tmp/sing-demo2/lines')
 LINES = [
     "啦，啦啦啦",
     "啊～啦啦",
@@ -21,7 +56,6 @@ LINES = [
     "啦～啊～",
     "啦啦 啦～",
 ]
-
 
 def speak(text, idx):
     body = json.dumps({"model": "gsv", "input": text, "voice": "xiaolan_cute",
@@ -38,12 +72,11 @@ def speak(text, idx):
           f"pitch={meta.get('X-Pitch')} src={meta.get('X-Voice-Source')}", flush=True)
     return dst
 
-
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     files = [speak(t, i) for i, t in enumerate(LINES)]
     # 拼成一条 vocal.wav：每句之间插 0.25s 静音
-    ff = r"F:\qqbot\.venv-draw\Lib\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v7.1.exe"
+    ff = find_ffmpeg()
     import subprocess
     lst = OUT / "concat.txt"
     parts = []
@@ -59,7 +92,6 @@ def main():
         return 1
     print("vocal:", out, out.stat().st_size, "bytes")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

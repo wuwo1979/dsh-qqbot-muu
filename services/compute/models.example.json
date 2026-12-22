@@ -1,0 +1,29 @@
+{
+  "_说明": "本地模型登记表 = dsh「模型」下拉框的内容。这是干净模板：拷成 models.json 再用。context 就是上文长度（8k/32k/64k/128k）；idle_sec 是空置多少秒后卸载释放显存；kind 以后接生图/视频模型用（chat/image/video）。改完重启代理生效。",
+  "_代理": "http://127.0.0.1:8081/v1（dsh 的 Base URL 填这个，模型名从下拉框选）",
+  "_路径": "start/stop 里的 <REPO> 请替换成你自己的仓库绝对路径；stop 若留空，代理会按 STRATA_HOME 或本机 Strata 默认安装位自动找最新版。",
+  "idle_sec": 1800,
+  "default": "local-chat-8k",
+  "sidecars": [
+    {
+      "id": "gateway",
+      "port": 8090,
+      "start": "<REPO>\\services\\gateway\\start-gateway.bat",
+      "_说明": "本地算力网关（OpenAI 聚合，local-first）。代理启动时若 8090 不通就拉起它，每 2 分钟复查一次；它本身 0 显存。"
+    }
+  ],
+  "models": [
+    {
+      "id": "local-chat-8k",
+      "kind": "chat",
+      "port": 8180,
+      "context": "8k",
+      "enabled": true,
+      "_实探": "最小可用项：只占几 G 显存，跑得起来、切得快。想上大模型就照样子加条目。",
+      "start": "<REPO>\\services\\compute\\start_strata_qwen4.bat {context}",
+      "stop": "",
+      "engine_name": "local-chat-8k",
+      "aliases": ["local-8k", "小模型"]
+    }
+  ]
+}

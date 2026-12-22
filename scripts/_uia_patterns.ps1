@@ -1,6 +1,8 @@
 # Elevated: list supported UIA patterns of key elements + raise window to front
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-uia.log'
+$log = "$QQBOT_ROOT\logs\fc-uia.log"
 function L($m) { $n = (Get-Date).ToString('HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$n] " + $m) -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 L "===== PATTERN PROBE START ====="

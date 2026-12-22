@@ -1,3 +1,5 @@
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference='Continue'
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -17,6 +19,6 @@ Start-Sleep -Milliseconds 900
 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
 $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)
-$fn = "F:\qqbot\logs\shots\restore-" + (Get-Date -Format 'HHmmss') + ".png"
+$fn = "$QQBOT_ROOT\logs\shots\restore-" + (Get-Date -Format 'HHmmss') + ".png"
 $bmp.Save($fn, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
-Add-Content -LiteralPath 'F:\qqbot\logs\fc-show.log' -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] shot " + $fn) -Encoding UTF8
+Add-Content -LiteralPath "$QQBOT_ROOT\logs\fc-show.log" -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] shot " + $fn) -Encoding UTF8

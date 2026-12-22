@@ -70,7 +70,7 @@
       "config": null,
       "surfaces": { "dock": ["video"] },
       "desc": "文生视频 / 图生视频 / 分镜，落 out/video/<yyyy-MM>/",
-      "effect": "关掉后浮窗不显示创作台标签，视频流水线不再被调用"
+      "effect": "关掉后浮窗不显示创作台标签；会占显存的创作路径全部在动手前拒绝（comfyui_video 生成视频、storyboard 小剧场逐帧调用 draw），不给「界面藏了但工具还能调」的漏网机会；只上传/投稿/评论、不生成的运营路径属 bili 模块，不受这里影响"
     },
     {
       "id": "voice",

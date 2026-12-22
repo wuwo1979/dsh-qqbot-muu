@@ -18,9 +18,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
+
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -29,8 +38,7 @@ import mix as mix_mod  # noqa: E402
 import split as split_mod  # noqa: E402
 from common import Step, file_size, human_size, log, reconfigure_io  # noqa: E402
 
-DEFAULT_WORKROOT = Path(r"F:\qqbot\tmp\sing-work")
-
+DEFAULT_WORKROOT = Path(_ROOT + "/" + 'tmp/sing-work')
 
 def _call(name: str, fn, argv: list[str]) -> None:
     try:
@@ -42,7 +50,6 @@ def _call(name: str, fn, argv: list[str]) -> None:
         raise RuntimeError(f"{name} 失败: {msg}") from None
     if rc:
         raise RuntimeError(f"{name} 返回 {rc}")
-
 
 def main(argv: list[str] | None = None) -> int:
     reconfigure_io()
@@ -182,7 +189,6 @@ def main(argv: list[str] | None = None) -> int:
                                                "workdir": str(workdir), "steps": steps},
                                               ensure_ascii=False, indent=2), encoding="utf-8")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

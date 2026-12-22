@@ -13,10 +13,11 @@
  * 硬约束（主人 2026-10-31）：只要动作，不要碎碎念 —— 零模型调用，
  * 不碰 LLM、不产生会话轮次；失败也不抛异常，把 {ok:false} 原样回给浮窗。
  */
-import { FORMS, FORM_IDS, PET_ANIMS, PET_ID, petAnim, randomAnim, animByLabel, switchForm, currentForm, loadFormPreference, webEndpoint, ensurePetMenu, petVisibility, hideAllPets, showPet, stateAnim, stateList, formRev } from '../lib/pet-anim.mjs';
+import { FORMS, FORM_IDS, PET_ANIMS, PET_ID, petAnim, randomAnim, animByLabel, switchForm, currentForm, loadFormPreference, webEndpoint, ensurePetMenu, stopPetMenu, petVisibility, hideAllPets, showPet, stateAnim, stateList, formRev } from '../lib/pet-anim.mjs';
 import { summary as outfitSummary, setOutfit, outfitInfo, previewPath as outfitPreviewPath } from '../lib/pet-outfits.mjs';
 import { listBackgrounds, setBackground, addDir, removeDir, resolveImage, contentTypeOf } from '../lib/pet-backgrounds.mjs';
 import { topFamiliarity } from '../lib/profile-core.mjs';
+import { createModuleGate } from '../lib/module-gate.mjs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,15 @@ import { openSync, readSync, fstatSync, closeSync, statSync, readFileSync } from
 
 /** 数据根：本文件在 {dataRoot}/.qqbot-extensions/hooks/ 下，上溯三级（file → hooks → .qqbot-extensions → dataRoot） */
 const DATA_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+
+// 2026-12-20 U1-PET：本 hook 自己持有的东西，卸载时要还回去（不叠加、不残留）。
+let _disposed = false;
+let _selfCorrectTimer = null;
+const _disposers = [];
+// 仅供自检用：把闸门判定钉成关/开，好让关闭态分支在**不碰生产配置**的前提下被真实执行。
+// null = 走真实判定（生产行为）。不要在任何正常流程里设置它。
+let _gateOverride = null;
+export function __setGateOverrideForTest(v) { _gateOverride = v; }
 
 /** harness 日志位置：dsh-desktop/logs/harness.log（pet-anim 的 DSH_HOME 指到 harness/，取其父目录） */
 function harnessLogPath() {
@@ -311,11 +321,37 @@ async function cloudAdmin(sec, path, bodyObj) {
 
 function attach(serverCtx) {
   try {
-    const ws = serverCtx && serverCtx.webServer;
-    if (!ws || typeof ws.register !== 'function') {
+    const realWs = serverCtx && serverCtx.webServer;
+    if (!realWs || typeof realWs.register !== 'function') {
       console.warn('[pet-panel] 宿主没有 webServer，浮窗陪玩页不可用');
       return;
     }
+    // 2026-12-20 U1-PET：把本 hook 的每一次 ws.register 的返回值都收起来，
+    // dispose 时逐个还回去 —— 否则重载一次就多一套 8 个路由。
+    const ws = {
+      register: (...a) => {
+        const d = realWs.register(...a);
+        if (typeof d === 'function') _disposers.push(d);
+        return d;
+      },
+    };
+
+    // ── 模块总闸（2026-12-20 U1-PET）──
+    // 「桌宠」关掉后这 8 个接口一律不许再**拉起动作**（换形态/播动画/开桌宠/改皮肤/加背景目录/改免密钥开关）。
+    // 但有几条必须继续可用，否则会把人卡死：
+    //   · 关闭本身（pet-display off）—— 用户正需要它把桌宠收起来
+    //   · 隐藏与清理（hideAllPets）
+    //   · 静态/无害读取：页面本身、素材代理、皮肤预览、背景图本体、背景清单、
+    //     在线状态（不含 fam）、pet-anim 的 GET（前端靠它画卡片和开关）
+    const gateOpen = () => {
+      if (_gateOverride !== null) return _gateOverride;
+      try { return createModuleGate({ dataRoot: DATA_ROOT }).isOn('pet') } catch { return true }
+    };
+    const closedBody = () => {
+      let msg = '桌宠已关闭：到设置页 → ⑬ 模块中心 → companion → 桌宠 打开即可。';
+      try { msg = createModuleGate({ dataRoot: DATA_ROOT }).message('pet') } catch { /* 用默认话术 */ }
+      return { ok: false, disabled: true, reason: 'module-disabled', message: msg };
+    };
     const dispose = ws.register({
       kind: 'exact',
       path: '/api/qqbot-settings/pet-anim',
@@ -350,6 +386,9 @@ function attach(serverCtx) {
           if (req.method === 'POST') {
             let body = {};
             try { body = await readJsonBody(req); } catch { body = {}; }
+            // 关着时只允许「把桌宠收起来」，其余动作一律拒绝
+            if (!gateOpen() && body.action !== 'pet-display') return sendJson(res, 200, closedBody());
+            if (!gateOpen() && body.action === 'pet-display' && body.on !== false) return sendJson(res, 200, closedBody());
             // 切形态
             if (body.action === 'switch-form') {
               const r = await switchForm(body.target);
@@ -490,6 +529,8 @@ function attach(serverCtx) {
             }
             if (req.method === 'POST') {
               const body = await readJsonBody(req).catch(() => ({}));
+              // 改背景/加目录/删目录都是桌宠动作，关着时不许
+              if (!gateOpen()) return sendJson(res, 200, closedBody());
               if (body.action === 'switch') {
                 return sendJson(res, 200, setBackground(DATA_ROOT, body.id));
               }
@@ -542,14 +583,17 @@ function attach(serverCtx) {
         handler: async (_req, res) => {
           try {
             const fam = await topFamiliarity(DATA_ROOT, { limit: 6 }).catch(() => []);
+            // 桌宠关掉后不再回吐群成员熟悉度（那是个人数据，关着的模块没有理由继续提供）。
+            // 返回脱敏后的同一形状，前端不用改。
+            const famOut = gateOpen() ? fam : [];
             const st = botStatusFromFile();
-            if (st) return sendJson(res, 200, { ok: true, online: st.online, at: st.at, stale: false, fam });
+            if (st) return sendJson(res, 200, { ok: true, online: st.online, at: st.at, stale: false, fam: famOut });
             const last = botOnlineFromLog();
-            if (!last) return sendJson(res, 200, { ok: true, online: false, at: '', stale: true, fam });
+            if (!last) return sendJson(res, 200, { ok: true, online: false, at: '', stale: true, fam: famOut });
             const ageMs = Date.now() - (Date.parse(last.at) || 0);
             // 日志里最后一次 ready 若太久远（>12h 且期间无任何新事件），标 stale 供前端显示"未知"
             const stale = last.ok && ageMs > 12 * 3600 * 1000;
-            sendJson(res, 200, { ok: true, online: !!last.ok && !stale, at: last.at, stale, fam });
+            sendJson(res, 200, { ok: true, online: !!last.ok && !stale, at: last.at, stale, fam: famOut });
           } catch { sendJson(res, 200, { ok: false }); }
         },
       });
@@ -562,6 +606,9 @@ function attach(serverCtx) {
         path: '/api/qqbot-settings/pet-share',
         handler: async (req, res) => {
           try {
+            // ★ 桌宠关掉后不再吐访问凭据、也不再改云端免密钥开关/席位。
+            //   凭据是「邀请别人来看桌宠」用的，桌宠都关了没有任何理由继续给。
+            if (!gateOpen()) return sendJson(res, 200, closedBody());
             const sec = readGateSecrets();
             if (!sec) return sendJson(res, 200, { ok: false, message: 'pet-gate/secrets.json 不存在（网关还没部署过）' });
             if (req.method === 'GET') {
@@ -596,7 +643,9 @@ function attach(serverCtx) {
       });
     } catch { /* 重复注册等，忽略 */ }
 
-    if (typeof dispose === 'function') console.log('[pet-panel] /api/qqbot-settings/pet-anim + /pet + /pet-media + /pet-status + /pet-share 已挂载（v6：邀请共享+四形态）');
+    // 这里不用再 _disposers.push(dispose)：attach 开头的 ws 包装器已经把 pet-anim 的
+    // register 返回值收进去了，再推一次会重复摘除。
+    console.log('[pet-panel] /api/qqbot-settings/pet-anim + /pet + /pet-media + /pet-status + /pet-share 已挂载（v6：邀请共享+四形态）');
     // 桌宠右键菜单「更多」里挂「变小蓝/变大肥鱼」（dsh-pet 官方第三方菜单扩展点，长轮询消费点击）
     ensurePetMenu();
   } catch (e) {
@@ -607,6 +656,8 @@ function attach(serverCtx) {
 export async function run(env = {}) {
   const { ctx } = env;
   if (!ctx) return;
+  // 2026-12-20 U1-PET：重新挂载要把"已卸载"标记复位，否则卸载后再加载会一直是死的。
+  _disposed = false;
   // 首选：等宿主的 webServer 服务就绪再挂（与 llm-panel 同款纪律）
   try {
     ctx.inject(['webServer'], (serverCtx) => attach(serverCtx));
@@ -617,11 +668,21 @@ export async function run(env = {}) {
   } catch { /* ignore */ }
   // 启动自校正：重启 harness 后配置层可能漂移（两形态都在/都不在），等 dsh-pet 起稳后
   // 按用户最后选的形态（偏好落盘）修正一次 —— 同一时刻桌面只显示一只的纪律不因重启而破。
-  setTimeout(() => {
+  //
+  // ★ 2026-12-20 U1-PET：这个定时器必须能被 dispose 取消，否则重载会叠加出多个，
+  //   而且插件卸掉 8 秒后还会去拉一次 dsh-pet、甚至切形态（关不掉的旧工作）。
+  clearTimeout(_selfCorrectTimer);
+  _selfCorrectTimer = setTimeout(() => {
+    _selfCorrectTimer = null;
+    if (_disposed) return;
     (async () => {
+      if (_disposed) return;
+      // 桌宠模块关着就不做自校正：这是"拉起动作"，关掉后不该有。
+      try { if (!createModuleGate({ dataRoot: DATA_ROOT }).isOn('pet')) return; } catch { /* 判定不了就别自作主张 */ return; }
       const pref = loadFormPreference();
       if (!pref) return;
       const cur = await currentForm({ force: true }).catch(() => null);
+      if (_disposed) return;
       if (cur && cur !== pref) {
         const r = await switchForm(pref).catch(() => null);
         console.log(`[pet-panel] 启动形态自校正: ${cur} → ${pref} ${r && r.ok ? '✔' : '✗'}`);
@@ -630,4 +691,15 @@ export async function run(env = {}) {
   }, 8000);
 }
 
-export async function dispose() { /* 宿主随插件卸载，无需手动摘除 */ }
+export async function dispose() {
+  // 2026-12-20 U1-PET：原来这里是空实现，重载会叠加注册与 8 秒自校正定时器。
+  _disposed = true;
+  clearTimeout(_selfCorrectTimer);
+  _selfCorrectTimer = null;
+  // 右键菜单的长轮询循环也要停，否则卸载后它还会继续去连 dsh-pet
+  try { stopPetMenu(); } catch { /* 停不掉也要继续归还注册 */ }
+  const ds = _disposers.splice(0);
+  for (const d of ds) {
+    try { if (typeof d === 'function') d(); } catch { /* 单个摘除失败继续摘下一个 */ }
+  }
+}

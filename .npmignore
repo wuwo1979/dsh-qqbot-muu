@@ -1,0 +1,111 @@
+# ── 隐私闸门：npm 包只允许「代码 + 示例配置」 ─────────────────────────────
+# 任何运行时数据、日志、聊天台账、数据库、媒体、Cookie、人格/世界书真身
+# 都不允许进入包。打包后由 scripts/check-pack-privacy.mjs 逐字节复核。
+
+# 运行时目录
+**/data/
+**/.state/
+**/.qqbot/
+**/msg-history/
+**/tts/
+**/uploads/
+**/sticker-trash/
+
+# 数据库与流水
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite3
+**/*.jsonl
+**/*.log
+**/*.ndjson
+
+# 媒体与成片（视频流水线的产物）
+**/*.mp4
+**/*.webm
+**/*.mov
+**/*.mkv
+**/*.wav
+**/*.mp3
+**/*.m4a
+**/*.srt
+**/*.vtt
+**/cover.jpg
+**/cover.png
+
+# Cookie / 令牌 / 本地密钥
+dshqqbot/bili-cookie.json
+dshqqbot/bili-config.json
+dshqqbot/bili-ops-secret.json
+dshqqbot/bili-ops-config.json
+dshqqbot/douyin-cookie.json
+dshqqbot/*cookie*.json
+dshqqbot/botplay-events.json
+dshqqbot/schedule-state.json
+dshqqbot/tts-failures.log
+secrets/
+
+# 人格 / 世界书：仓库与包里只留 *.example.json
+**/worldbook.json
+!**/worldbook.example.json
+**/character.json
+!**/character.example.json
+qqbot-mod/persona/
+# ★ 2026-12-21（P1）：这一行以前是 `dshqqbot/.qqbot-extensions/*.json`，
+#   它会把 draw-config.json 这类**说明性默认配置**一起踢出包
+#   （package.json 的 files 里明明列了它，也救不回来：npm 是 files ∩ !npmignore）。
+#   于是新用户装完没有 draw-config.json，选 Krea2 实际没生效 / 找不到工作流文件。
+#   2026-12-22 复核：反过来"其余 *.json 全放行"又走过了头 ——
+#   voice/local-llm/memory/live/share/alive-config.json 都是**本机在用的个人配置**
+#   （当前音色、本地模型端点、记忆参数……），不该当默认值发给别人；
+#   需要的公开默认值在 *.example.json 里，真正要带上的运行配置只有 draw-config.json。
+#   注意：根 .npmignore 挡不住 package.json `files` 显式包含的条目（实测 --dry-run 仍会带上），
+#   所以真正的闸门是 package.json 的 `!…/*.json` + 显式放行 example/draw-config（见该文件）。
+dshqqbot/.qqbot-extensions/bili-cookie.json
+dshqqbot/.qqbot-extensions/bili-config.json
+dshqqbot/.qqbot-extensions/bili-ops-config.json
+dshqqbot/.qqbot-extensions/bili-ops-secret.json
+dshqqbot/.qqbot-extensions/douyin-cookie.json
+dshqqbot/.qqbot-extensions/schedule-state.json
+dshqqbot/.qqbot-extensions/lib/.pet-form.json
+
+# 表情包与用户素材
+dshqqbot/表情包/
+assets/char/
+assets/*.png
+
+# 历史打包 / 快照
+**/*.zip
+**/*.tgz
+**/*.tar
+**/*.tar.gz
+**/*.7z
+**/config-snapshots/
+**/__pycache__/
+**/*.pyc
+**/*.map
+
+# ── 2026-12-21（P1）：以下三条会把 package.json files 里明确列出的文件踢掉 ──
+# .gitignore 里的 `docs/`、`tmp/`、`.venv*/` 等**不**参与 npm 打包，npm 只认 files ∩ !.npmignore；
+# 所以这里不能再出现 `docs/`、`**.bak` 这类"一票否决"的目录级规则。
+# 备份/冲突文件靠 package.json files 里的负向模式逐条挡（见该文件），
+# 这样"要发的 config/workflows/*.json"与"不要发的 *.bak-2026xxxx"才能同时成立。
+# （保留一条：绝对不该出现在包里的大件目录）
+node_modules/
+models/
+.hf/
+.ollama/
+.github/
+
+# Windows 快捷方式（本机用，不进包）
+**/*.lnk
+
+# 2026-12-17：冲突/快照文件与备份目录不进包
+**/*.orig
+**/*.orig-*
+**/_backup*/
+**/_backup-*/
+# 2026-12-21（P1）：`**/*.bak`/`**/*.bak-*` 这两行删掉了 ——
+#   它们本来只该挡「本机快照」，结果连 config/workflows 旁边那份 .bak 一起挡，
+#   在 files 已被负向模式收紧之后属于重复且危险的规则（目录级规则改不动排除项）。
+#   现在快照统一靠 package.json files 里的 `!config/**/*.bak*` 等负向模式挡。

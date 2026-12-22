@@ -1,35 +1,7 @@
-import { existsSync as __existsSync } from 'node:fs'
 import { sanitizeForStore } from './sensitive.mjs';
-const __repoRoot = (() => {
-  let cached = ''
-  const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
-  return () => {
-    if (cached) return cached
-    const cands = []
-    const env = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim()
-    if (env) cands.push(norm(env))
-    try {
-      let here = decodeURIComponent(new URL('.', import.meta.url).pathname)
-      if (here[0] === '/' && here[2] === ':') here = here.slice(1)
-      here = norm(here).replace(/\/+$/, '')
-      let d = here
-      for (let i = 0; i < 6; i += 1) {
-        if (!d) break
-        cands.push(d)
-        const k = d.lastIndexOf('/')
-        d = k > 0 ? d.slice(0, k) : ''
-      }
-    } catch { /* noop */ }
-    try { cands.push(norm(process.cwd())) } catch { /* noop */ }
-    for (const c of cands) {
-      try {
-        if (c && (__existsSync(c + '/qqbot-mod/muu-shared.mjs') || __existsSync(c + '/dshqqbot'))) { cached = c; return cached }
-      } catch { /* noop */ }
-    }
-    cached = norm(cands.find(Boolean) || '.')
-    return cached
-  }
-})()
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// 保留 __repoRoot 这个名字，调用点不用改。
+const __repoRoot = repoRoot
 /**
  * memory-db.mjs — 小蓝的长期记忆库（SQLite 版）
  *
@@ -65,6 +37,8 @@ import { join, resolve, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { embedTexts } from './embedder.mjs';
+
+import { repoRoot } from './repo-root.mjs'
 
 // ── 参数（可被 memory-config.json 覆盖）────────────────────────────────
 const DEFAULTS = {
@@ -585,6 +559,22 @@ function handle(dataRoot) {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = NORMAL');
   db.exec('PRAGMA busy_timeout = 5000');
+
+  // 2026-12-18 修：WAL 只在 maintainDb() 里 checkpoint，而那函数只有「记忆面板手动
+  // 按钮」和「chatlog 备份」两条路会调 —— 正常跑很久都不会走到，于是 memory.db-wal
+  // 常驻 4.27MB 从不下沉。这里在开库时做一次检查点收掉。
+  //
+  // 必须用 TRUNCATE，不能用 PASSIVE/FULL —— 实测（4.27MB 真库副本）：
+  //   PASSIVE  4.27MB → 4.27MB  （178 帧全回写了，但文件不缩）
+  //   FULL     4.27MB → 4.27MB  （同上）
+  //   TRUNCATE 4.27MB → 0.00MB  （50ms）
+  // 也就是 PASSIVE「看起来成功了」（checkpointed=178）但一点没省，正是那种
+  // 「打印成功但没干活」的坑。TRUNCATE 要独占锁，所以：库被别的进程占着时会
+  // 返回 busy=1，这时不重试也不报错，等下次开库再说（busy_timeout 已设 5s）。
+  try {
+    const r = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    if (r && Number(r.busy)) { /* 有别人在用，这次收不掉，不影响功能 */ }
+  } catch { /* 检查点失败绝不影响开库 */ }
 
   // 加密状态：配置要 + 密钥就绪才真开；配置没要但密钥文件在，也把钥匙加载好
   //（这样「开关漂移」时老密文照样读得回来，只是新写入不再加密）。

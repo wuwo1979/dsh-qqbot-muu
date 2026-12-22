@@ -751,6 +751,22 @@ export class SessionManager {
         if (existing) {
             existing.replyTarget = replyTarget;
             existing.lastActivity = Date.now();
+            // ★ 活会话也校正一次标题：旧版只在新建/恢复时命名，进程内已经存在的私聊会话
+            //   永远停在第一次的「私聊·…尾号」上；nameSession 会保留用户手改的标题。
+            if (this.config.sessionTitleAuto !== false) {
+                try {
+                    nameSession({
+                        ctx: this.ctx,
+                        session: existing.agent?.session,
+                        dataRoot: (() => { try { return dataRootOf(this.config); } catch { return undefined; } })(),
+                        scope,
+                        peerId,
+                        fresh: false,
+                        logger: this.logger,
+                    });
+                }
+                catch { /* 标题维护失败不影响入站 */ }
+            }
             // 会话已存在且配置一致 → 指纹刷新为当前值(防止误判)
             try {
                 this.modelResolver.setSessionCfg(key, { cwd: wantCwd });

@@ -2,21 +2,37 @@
   watch-network.ps1 — 轮询本机 IPv4，变化时调用 qq-whitelist 更新白名单。
   非提权；用 HKCU Run + start-watch-hidden.vbs 常驻。
   用法：
-    powershell -NoProfile -ExecutionPolicy Bypass -File F:\qqbot\scripts\watch-network.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File <仓库>\scripts\watch-network.ps1
     ... -IntervalSec 120 -Once
-  日志：F:\qqbot\logs\watch-network.log（UTF-8，无 BOM）
+  日志：<仓库>\logs\watch-network.log（UTF-8，无 BOM）
 #>
 param(
     [int]$IntervalSec = 60,
     [switch]$Once,
-    [string]$Python = "E:\Anaconda\envs\ai25\python.exe",
-    [string]$Script = "F:\qqbot\scripts\qq-whitelist.py",
-    [string]$Cmd = "F:\qqbot\scripts\qq-whitelist.cmd",
-    [string]$LastIpFile = "F:/qqbot/data/net/whitelist-applied.txt",
-    [string]$LogFile = "F:\qqbot\logs\watch-network.log",
-    [string]$FailStateFile = "F:/qqbot/data/net/watch-last-fail.txt",
+    # 下面这几个默认值留空，param() 里不能引用 $QQBOT_ROOT（它要到 param 之后才有值）
+    [string]$Python = "",
+    [string]$Script = "",
+    [string]$Cmd = "",
+    [string]$LastIpFile = "",
+    [string]$LogFile = "",
+    [string]$FailStateFile = "",
     [int]$FailBackoffSec = 900
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+
+# 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+$QQBOT_PY = if ($env:QQBOT_PY) { $env:QQBOT_PY }
+    elseif (Test-Path "$QQBOT_ROOT\.venv-draw\Scripts\python.exe") { "$QQBOT_ROOT\.venv-draw\Scripts\python.exe" }
+    else { "python" }
+
+# 参数默认值在这里补（param 块里拿不到 $QQBOT_ROOT / $QQBOT_PY）
+if (-not $Python)       { $Python       = $QQBOT_PY }
+if (-not $Script)       { $Script       = "$QQBOT_ROOT\scripts\qq-whitelist.py" }
+if (-not $Cmd)          { $Cmd          = "$QQBOT_ROOT\scripts\qq-whitelist.cmd" }
+if (-not $LastIpFile)   { $LastIpFile   = "$QQBOT_ROOT\data\net\whitelist-applied.txt" }
+if (-not $LogFile)      { $LogFile      = "$QQBOT_ROOT\logs\watch-network.log" }
+if (-not $FailStateFile){ $FailStateFile= "$QQBOT_ROOT\data\net\watch-last-fail.txt" }
 
 $ErrorActionPreference = "Continue"
 # UTF-8: make PowerShell decode python child stdout as UTF-8 (否则中文日志乱码)
@@ -137,7 +153,15 @@ while ($true) {
                 }
             }
         } else {
-            Write-Log "IP 未变化 ($ip)" "DEBUG"
+            # 2026-12-18 修：原来这里每轮都写一行 "IP 未变化"，间隔 62 秒 ⇒
+            # 一天 1440 行、22 天 28804 行 / 2.6MB，99.9% 是「什么都没发生」，
+            # 真出事（IP 变了）那一行被埋在里面找不着。
+            # 改成：平时不写；每天最多留一条心跳，证明 watcher 还活着。
+            $today = (Get-Date).ToString('yyyy-MM-dd')
+            if ($script:LastHeartbeatDay -ne $today) {
+                $script:LastHeartbeatDay = $today
+                Write-Log "IP 未变化 ($ip)，watcher 正常（每日心跳）" "INFO"
+            }
         }
     }
 

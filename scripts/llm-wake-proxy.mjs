@@ -22,8 +22,14 @@
  */
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// 仓库根：从脚本自身位置推出来（scripts/ 的上一级）。
+// 以前这里写死 F:\qqbot\...，换个 checkout 目录（或别人 npm 装下来）就全指错地方。
+const SELF_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = process.env.QQBOT_ROOT || join(SELF_DIR, '..');
 
 const PORT = Number(process.env.WAKE_PORT || 8080);
 // 同时监听多个端口：8080 是历史约定（dsh 的本地 provider、gateway、插件都指这里），
@@ -32,8 +38,8 @@ const PORTS = String(process.env.WAKE_PORTS || `${PORT},8081`)
   .split(',')
   .map((s) => parseInt(s.trim(), 10))
   .filter((n) => Number.isFinite(n) && n > 0);
-const REGISTRY = process.env.MODELS_JSON || 'F:\\qqbot\\services\\compute\\models.json';
-const LOG = process.env.WAKE_LOG || 'F:\\qqbot\\logs\\wake-proxy.log';
+const REGISTRY = process.env.MODELS_JSON || join(REPO_ROOT, 'services', 'compute', 'models.json');
+const LOG = process.env.WAKE_LOG || join(REPO_ROOT, 'logs', 'wake-proxy.log');
 const WAKE_TIMEOUT_MS = Number(process.env.WAKE_TIMEOUT_MS || 240_000);
 
 function log(msg) {
@@ -58,12 +64,59 @@ const FALLBACK = {
   models: [{
     id: 'qwen4-35b-a3b-compact',
     kind: 'chat',
-    port: 8080,
+    // 2026-12-20 修（Q2-FALLBACK-PORT）：原来写 8080 —— 那是唤醒代理【自己】监听的历史端口。
+    // 后果有两层，第二层更糟：
+    //   1) probe(8080) 探到自己，对根本没启动的引擎报"已就绪"；
+    //   2) /health 这类没有专门分支的路径会「透传给 entry.port」，
+    //      于是代理把请求转发给同一台机器上另一个代理实例，用户拿到别人的模型名。
+    // 真实登记表（services/compute/models.json）和启动脚本（start_strata_*.bat）都是 8180。
+    port: 8180,
+    // 2026-12-20 修：FALLBACK 条目漏了 enabled，而 enabledModels() 用 filter(m => m.enabled)，
+    // undefined 即被过滤 → 兜底表退化成空表（日志里那句"登记 0 个模型"），/v1/models 回 []，
+    // 模型下拉框一个都选不到。文件里的条目经过归一化会补上 enabled，兜底这份是手写的，得自己写全。
+    enabled: true,
     context: '32k',
-    start: 'F:\\qqbot\\services\\compute\\start_strata_qwen4.bat {context}',
-    stop: 'C:\\Users\\Administrator\\AppData\\Local\\Strata\\components\\control\\0.1.74.4\\bin\\strata.cmd launch --stop --preset qwen4-32k',
+    start: join(REPO_ROOT, 'services', 'compute', 'start_strata_qwen4.bat') + ' {context}',
+    // 2026-12-19: strata 不在 PATH；版本目录会被升级删掉，所以运行时动态找最新版
+    // 2026-12-20: 位置优先用环境变量 STRATA_HOME，再退回本机默认安装路径（只在 Win 上有意义）
+    stop: (() => {
+      try {
+        const base = process.env.STRATA_HOME
+          || join(process.env.LOCALAPPDATA || '', 'Strata', 'components', 'control');
+        const vs = readdirSync(base).filter(v => existsSync(join(base, v, 'bin', 'strata.cmd')));
+        vs.sort((a, b) => { const pa = a.split('.').map(Number), pb = b.split('.').map(Number); for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; } return 0; });
+        if (vs.length) return join(base, vs[vs.length - 1], 'bin', 'strata.cmd') + ' launch --stop --preset qwen4-32k';
+      } catch { /* ignore */ }
+      return 'strata launch --stop --preset qwen4-32k';
+    })(),
   }],
 };
+
+/**
+ * 登记表里的 start/stop 可能是**仓库相对路径**（`services/compute/x.bat`）
+ * 或 `<REPO>` 占位（`<REPO>\services\compute\x.bat`，见 models.example.json 的 _路径 说明）。
+ *
+ * 为什么不能直接 spawn 相对路径：run() 走 `spawn('cmd.exe', ['/c', cmd])`，
+ * cmd 拿到的相对路径是按**本代理进程的 cwd** 解析的，而代理是被 `start-gateway.vbs`
+ * 之类从任意目录拉起来的 —— cwd 不一定是仓库根，于是相对路径找不到。
+ * 这里在加载时就把这两种写法钉成 REPO_ROOT 下的绝对路径，spawn 端不用改。
+ * （以盘符/UNC/`%VAR%`/`{context}` 开头的原样保留：那是用户自己写死的绝对命令。）
+ */
+function anchorPath(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s) return s;
+  // 先把 <REPO> / ${REPO} / %REPO% 三种占位统一换成真仓库根
+  const sub = s.replace(/<REPO>|\$\{REPO\}|%REPO%/gi, REPO_ROOT);
+  // 只取命令第一个 token（可能带引号），后面的参数（含 {context}）保持不动
+  const m = sub.match(/^("([^"]+)"|(\S+))(\s[\s\S]*)?$/);
+  if (!m) return sub;
+  const head = m[2] !== undefined ? m[2] : m[3];
+  const tail = m[4] || '';
+  if (/^([A-Za-z]:[\\/]|\\\\|%|\{)/.test(head)) return sub;
+  // 形如 "strata launch ..." 这种靠 PATH 找的裸命令也放过（没有分隔符）
+  if (!/[\\/]/.test(head)) return sub;
+  return `"${join(REPO_ROOT, head)}"` + tail;
+}
 
 function loadRegistry() {
   try {
@@ -75,10 +128,12 @@ function loadRegistry() {
     const models = list.map((m) => ({
       id: String(m.id),
       kind: String(m.kind || 'chat'),
-      port: Number(m.port) || 8080,
+      // 2026-12-20：原来是 `|| 8080`。没写 port 的条目会静默指向代理自己的端口，
+      // 和 FALLBACK 是同一个坑（透传给自己 / 探到自己）。缺 port 就该用推理端口 8180。
+      port: Number(m.port) || 8180,
       context: String(m.context || '32k'),
-      start: String(m.start || '').trim(),
-      stop: String(m.stop || '').trim(),
+      start: anchorPath(m.start),
+      stop: anchorPath(m.stop),
       enabled: m.enabled !== false,
       // 2026-12-08 修：这两项以前在归一化时被丢掉：
       //   aliases 丢了 → byId() 里的别名路由永远匹配不到，dsh 下拉框里的中文名/别名全落到默认模型；
@@ -112,8 +167,18 @@ function ctxTokens(ctx) {
   return Number.isFinite(n) && n > 0 ? n : 32768;
 }
 
+// 2026-12-19 修（执行书 10 行「Q 先让 DSH 选得准」Q1）：
+// 名字写错时必须明确说"不认识"，不能静默换成 default 继续跑。
+// 原行为：只 log 一句就回落 → 调用方拿到 200 和一段正常回答，用户以为在用 A 模型，
+// 其实跑的是 B。DSH 设置页里选了个没登记的条目就是这个现象（"选得不准且不报错"）。
+//
+// 返回约定：
+//   对象 → 找到了（按 id 或别名）
+//   null → want 非空且不认识（调用方必须回 400 unknown_model）
+// want 为空（客户端没带 model）**仍然走默认模型**，这是正常契约，不是错误。
 function byId(id) {
   const want = String(id || '').trim();
+  if (!want) return REG.models.find((m) => m.id === REG.default) || REG.models[0] || null;
   const hit = REG.models.find((m) => m.id === want);
   if (hit) return hit;
   // dsh 的模型下拉框是它自己的固定清单（不读 /v1/models），条目名和真实模型 id 不一定一致，
@@ -121,8 +186,28 @@ function byId(id) {
   const lw = want.toLowerCase();
   const alias = REG.models.find((m) => Array.isArray(m.aliases) && m.aliases.some((a) => String(a).toLowerCase() === lw));
   if (alias) return alias;
-  if (want) log(`模型名 "${want}" 没有登记也没有别名，按默认模型 ${REG.default} 处理`);
-  return REG.models.find((m) => m.id === REG.default) || REG.models[0];
+  log(`模型名 "${want}" 没有登记也没有别名 —— 拒绝（不再静默换成 ${REG.default}）`);
+  return null;
+}
+
+// 名字不认识时的统一 400 回执：点名写错的那个、列出可用的名字，用户能直接对照改。
+function unknownModelPayload(want) {
+  const usable = [];
+  for (const m of REG.models) {
+    if (!m.enabled) continue;
+    usable.push(m.id);
+    for (const a of m.aliases || []) usable.push(a);
+  }
+  return {
+    error: {
+      type: 'unknown_model',
+      message: `本地代理不认识模型名 "${want}"（不是登记 id，也不在任何 aliases 里）。`
+        + `可用的名字：${usable.slice(0, 12).join(' / ')}${usable.length > 12 ? ` 等 ${usable.length} 个` : ''}。`
+        + `默认模型是 ${REG.default}，但要用它得显式传这个名字。`,
+      available: usable,
+      default: REG.default,
+    },
+  };
 }
 
 function enabledModels() {
@@ -172,7 +257,7 @@ function run(cmd) {
  *  文件格式：{"until": <epoch_ms>, "reason": "episode2:images"}
  */
 function vramHold() {
-  const p = 'F:\\qqbot\\logs\\vram.hold';
+  const p = join(REPO_ROOT, 'logs', 'vram.hold');
   try {
     if (!existsSync(p)) return null;
     const j = JSON.parse(readFileSync(p, 'utf8'));
@@ -253,14 +338,29 @@ async function shutdown(entry) {
   return false;
 }
 
-// ── 风扇：真正开始推理时切到 task 档（2026-12-12）──────────────────────
-// 为什么放在这里：以前只有「启动 bat」会切档，可模型是常驻的（空闲 30 分钟才卸），
-// 于是模型已经在显存里时来的后续请求根本不走启动脚本 —— GPU 满负载推理，
-// 风扇还停在日常 22%（或上一次的旧档），热到降频，看起来就是"本地算力跑不满"。
-// 这里在每次真正转发推理前补一刀：3 分钟内只动一次（已在 task 档时 fan-mode 自己也直接返回），
-// 档位数值仍全部来自主人的配置文件。
-const FAN_SCRIPT = process.env.QQBOT_FAN_SCRIPT || 'F:\\qqbot\\scripts\\fan-mode.py';
-const FAN_PY = process.env.QQBOT_PY || 'E:\\Anaconda\\envs\\ai25\\python.exe';
+// ── 风扇：开始推理时「申请」升档（2026-12-19 改）────────────────────────
+// 以前这里是 `--task --force`：每来一次真推理就无条件把风扇压到 task 档（GPU 56%），
+// 哪怕只是问一句「在吗」、GPU 才 40 度 —— 主人原话「小任务、检测类任务也切过去，很吵」，
+// 这条就是主要来源；`--force` 还顺手绕过了 auto-off 这道闸。
+//
+// 现在只发「申请」（--task，不带 --force）：意思是「允许升到 task」，
+// 真正升不升由看门狗按 GPU 温度 + 持续负载决定，凉着就一直 daily。
+// 申请 20 分钟自动过期，所以不会把机器永久允许到最猛那档。
+// 注意别加 --force：它会绕过 auto-off，那是主人在改配置时唯一的安全闸。
+// 2026-12-20：轮询风扇要的 Python 不能写死本机 conda 路径（换机器就是 ENOENT）。
+//   优先级：QQBOT_PY 环境变量 → 仓库自带的 .venv-draw → PATH 上的 python。
+//   都找不到就静默不调（ensureFanTask 里本来就有 existsSync 闸），不影响主流程。
+const FAN_SCRIPT = process.env.QQBOT_FAN_SCRIPT || join(REPO_ROOT, 'scripts', 'fan-mode.py');
+const FAN_PY = (() => {
+  if (process.env.QQBOT_PY) return process.env.QQBOT_PY;
+  const venv = [
+    join(REPO_ROOT, '.venv-draw', 'Scripts', 'python.exe'),
+    join(REPO_ROOT, '.venv-draw', 'bin', 'python'),
+    join(REPO_ROOT, '.venv-ocr6', 'Scripts', 'python.exe'),
+  ];
+  for (const p of venv) { try { if (existsSync(p)) return p; } catch { /* ignore */ } }
+  return 'python';
+})();
 let fanTouchedAt = 0;
 
 function ensureFanTask(reason) {
@@ -270,14 +370,15 @@ function ensureFanTask(reason) {
   try {
     // 直接 spawn（不经 cmd）：路径里没有空格，走 cmd /c 反而会被引号规则打散，
     // 实测报「文件名、目录名或卷标语法不正确」并以 code=1 退出 —— 风扇就永远升不了档。
-    const child = spawn(FAN_PY, [FAN_SCRIPT, '--task', '--force'], { stdio: 'ignore', windowsHide: true });
+    const child = spawn(FAN_PY, [FAN_SCRIPT, '--task', '--minutes', '20', '--job', reason],
+      { stdio: 'ignore', windowsHide: true });
     child.on('error', (e) => log(`[fan] 启动失败：${e instanceof Error ? e.message : String(e)}`));
     child.on('exit', (code) => { if (code) log(`[fan] fan-mode 退出 code=${code}`); });
     child.unref();
   } catch (e) {
-    log(`[fan] 切档失败：${e instanceof Error ? e.message : String(e)}`);
+    log(`[fan] 申请升档失败：${e instanceof Error ? e.message : String(e)}`);
   }
-  log(`[fan] 开始推理（${reason}）→ 已请求切 task 档`);
+  log(`[fan] 开始推理（${reason}）→ 已申请升档（看不看温度由看门狗决定）`);
 }
 
 /** 端口上现在跑的是哪些模型 id（端口不通返回空数组） */
@@ -433,7 +534,14 @@ const server = http.createServer((req, res) => {
       if (!want && body.length) {
         try { want = JSON.parse(body.toString('utf8')).model || ''; } catch { /* 非 JSON 忽略 */ }
       }
-      const entry = (want && byId(want)) || REG.models.find((m) => m.id === REG.default) || REG.models[0];
+      const entry = (want ? byId(want) : null) || REG.models.find((m) => m.id === REG.default) || REG.models[0];
+      // want 非空但 byId 回了 null = 名字不认识（2026-12-19 Q1）。预热接口也一样要拒绝，
+      // 否则会去"预热"一个用户根本没选的模型，白占显存。
+      if (want && !byId(want)) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, ...unknownModelPayload(want) }));
+        return;
+      }
       if (!entry) {
         res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: 'no_model' }));
@@ -493,10 +601,22 @@ const server = http.createServer((req, res) => {
     }
 
     let entry = REG.models.find((m) => m.id === REG.default) || REG.models[0];
+    // 名字写错必须在这里就断掉（2026-12-19 Q1）。以前是静默回落默认模型：
+    // 用户以为在用 A，实际跑 B，而且返回体里看不出任何异常。
+    let wantedName = '';
     if (body.length) {
       try {
         const j = JSON.parse(body.toString('utf8'));
-        if (j && j.model) entry = byId(j.model);
+        if (j && j.model) {
+          wantedName = String(j.model);
+          const picked = byId(j.model);
+          if (!picked) {
+            res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(unknownModelPayload(wantedName)));
+            return;
+          }
+          entry = picked;
+        }
       } catch { /* 非 JSON / 流式体，用默认模型 */ }
     }
 
@@ -551,6 +671,18 @@ const server = http.createServer((req, res) => {
       }
     }
     lastUse.set(entry.id, Date.now());
+    // 2026-12-19 修（Q1 连带）：名字解析出来之后，转发给上游的 body 里必须换成**真实 id**。
+    // 原来是把客户端原始 body 原样透传 —— 别名（如「陪伴向 35B」）到了引擎那边照样是别名，
+    // 引擎不认就只能报错或自己猜。既然代理已经解析出 entry，就别让上游再猜一次。
+    if (wantedName && wantedName !== entry.id && outBody.length) {
+      try {
+        const j = JSON.parse(outBody.toString('utf8'));
+        if (j && j.model !== undefined) {
+          j.model = entry.id;
+          outBody = Buffer.from(JSON.stringify(j), 'utf8');
+        }
+      } catch { /* 非 JSON（流式体等）保持原样 */ }
+    }
     // 马上要真推理了：确保风扇在 task 档（常驻模型不会重跑启动 bat，这里是唯一入口）
     ensureFanTask(entry.id);
 
@@ -625,7 +757,10 @@ adoptRunning();
 {
   let alive = false;
   try {
-    const r = await fetch('http://127.0.0.1:8080/wake/status', { signal: AbortSignal.timeout(1200) });
+    // 2026-12-19 修：原来写死探 8080。用 WAKE_PORT 起在别的端口（隔离测试/多实例）时，
+    // 会因为"8080 上有一个"而误判成重复启动，直接 exit 3，测试根本起不来。
+    // 改成探自己那组端口 —— 守卫的语义本来也是"我这组端口是否已被占用"。
+    const r = await fetch(`http://127.0.0.1:${PORTS[0]}/wake/status`, { signal: AbortSignal.timeout(1200) });
     alive = r.ok;
   } catch { alive = false; }
   if (alive) {

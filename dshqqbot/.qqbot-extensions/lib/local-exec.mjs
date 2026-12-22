@@ -86,10 +86,12 @@ export function trace(rec = {}) {
 }
 
 export function resolveDataRoot(x) {
-  const env = String(process.env.QQBOT_MEMORY_DATA_ROOT || '').trim();
-  if (env) return env;
+  // 2026-12-22（K2）：和 draw-core.dataRootOf 同一优先级 —— 实例显式给的根优先，
+  // 进程级 QQBOT_MEMORY_DATA_ROOT 只能兜底。旧顺序(env 在前)会让同一进程里两个入口写不同根。
   if (typeof x === 'string' && x) return x;
   if (x && typeof x.dataRoot === 'string' && x.dataRoot) return x.dataRoot;
+  const env = String(process.env.QQBOT_MEMORY_DATA_ROOT || '').trim();
+  if (env) return env;
   return join(REPO, 'dshqqbot');
 }
 

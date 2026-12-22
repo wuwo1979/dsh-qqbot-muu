@@ -1,5 +1,13 @@
-﻿$ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-probe-cfg.log'
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+
+# 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+$QQBOT_PY = if ($env:QQBOT_PY) { $env:QQBOT_PY }
+    elseif (Test-Path "$QQBOT_ROOT\.venv-draw\Scripts\python.exe") { "$QQBOT_ROOT\.venv-draw\Scripts\python.exe" }
+    else { "python" }
+
+$ErrorActionPreference = 'Continue'
+$log = "$QQBOT_ROOT\logs\fc-probe-cfg.log"
 function L($m) { $n = (Get-Date).ToString('HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$n] " + $m) -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 L "===== APPLY START ====="
@@ -34,11 +42,11 @@ public class WA {
   }
 }
 "@ -ReferencedAssemblies System.Drawing
-$py = 'E:\Anaconda\envs\ai25\python.exe'
+$py = '$QQBOT_PY'
 $args2 = ''
 if ($env:FC_PY_ARGS) { $args2 = $env:FC_PY_ARGS }
 L ("--- python fc_curves.py " + $args2 + " ---")
-$out = & $py 'F:\qqbot\scripts\fc_curves.py' probe 2>&1
+$out = & $py "$QQBOT_ROOT\scripts\fc_curves.py" probe 2>&1
 foreach ($l in $out) { L ("  " + $l) }
 $exe = 'C:\Program Files (x86)\FanControl\FanControl.exe'
 L "--- restart fancontrol ---"
@@ -56,7 +64,7 @@ foreach ($w in [WA]::Ls([uint32]$p.Id)) { L ("  win: " + $w); $parts = $w.Split(
 if (-not $main) { L "no main window"; exit 1 }
 [WA]::Front($main)
 Start-Sleep -Milliseconds 900
-try { [WA]::Shot($main, "F:\qqbot\logs\shots\apply-" + (Get-Date -Format 'HHmmss') + ".png"); L "printwindow ok" } catch { L ("shot fail " + $_.Exception.Message) }
+try { [WA]::Shot($main, "$QQBOT_ROOT\logs\shots\apply-" + (Get-Date -Format 'HHmmss') + ".png"); L "printwindow ok" } catch { L ("shot fail " + $_.Exception.Message) }
 $AE = [System.Windows.Automation.AutomationElement]
 $root = $AE::FromHandle($main)
 $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)

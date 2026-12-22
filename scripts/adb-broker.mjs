@@ -22,7 +22,8 @@ import { execFile } from 'node:child_process'
 
 const HOST = '127.0.0.1'
 const PORT = Number(process.env.ADB_BROKER_PORT || 4355)
-const ADB = process.env.ADB_PATH || 'F:/tools/pt/platform-tools/adb.exe'
+// 2026-12-22：默认走 PATH 上的 adb；需要指定就设 ADB_PATH（不再写死作者机的 F: 目录）。
+const ADB = process.env.ADB_PATH || 'adb'
 /** 同一时刻只允许一次重建；重建很重，且会把所有通道的隧道清掉 */
 const REBUILD_COOLDOWN_MS = 60_000
 

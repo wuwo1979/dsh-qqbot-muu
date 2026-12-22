@@ -15,6 +15,12 @@ jobs:
         with:
           node-version: 22
 
+      - name: 安装依赖
+        run: npm install --no-audit --no-fund
+
+      - name: 发版门检查（打包清单 / 隐私扫描 / 兼容性 / 默认人设）
+        run: node scripts/release-check.mjs
+
       - name: 语法检查（入口与安装器）
         run: |
           node --check index.js
@@ -27,23 +33,9 @@ jobs:
       - name: npm 包隐私自检
         run: node scripts/check-pack-privacy.mjs
 
-      # 2026-12-13：排队合并 / 入站去重 / 梗信号的纯逻辑自测（不会连 QQ、不碰真实数据根）
-      - name: 自测（队列 / 去重 / 梗）
-        run: node scripts/selftest-queue-meme.mjs
-
-      # 2026-12-13：伤人话兜底 / 注入块清洗 / 心疼意图（纯逻辑，不连 QQ）
-      - name: 自测（伤人话 / 上下文块）
-        run: node scripts/selftest-safety.mjs
-
-      # 2026-12-14：新会话连续性（含 peerId 回归）+ 网关定时器生命周期
-      - name: 自测（会话连续性 / peerId）
-        run: node scripts/selftest-session-continuity.mjs
-
-      - name: 自测（网关生命周期 / timer 泄漏）
-        run: node scripts/selftest-lifecycle.mjs
-
-      - name: 自测（浮窗版本 / 硬件状态契约）
-        run: node scripts/selftest-ui-contract.mjs
-
-      - name: 自测（本地代答 / 识图 / 表情打标链路）
-        run: node scripts/selftest-local-pipeline.mjs
+      # 2026-12-19：不再按脚本名逐条手抄，改成一次跑 scripts/flows.mjs 的 SUITES 表
+      #   —— 本地（npm run selftest）、发版闸门（release-all）、CI 现在读同一张表，不会再漂。
+      #   这里跑 -g core,local,privacy,style：默认离线组（device 组需真机，不选）。
+      #   备注：local 组里含 selftest-local-models（用假后端，只监听 127.0.0.1），不含 selftest-local-llm（device 组）。
+      - name: 自测（core / local / privacy / style 全量离线）
+        run: node scripts/flows.mjs selftest -g core,local,privacy,style

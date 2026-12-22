@@ -29,7 +29,7 @@ const add = (level, id, title, detail) => rows.push({ level, id, title, detail: 
 // 扫它会误报里面的 token 文本，把 CI 卡死。备份/.cache 同理。
 const SKIP_DIRS = new Set(['.git', '.models', 'node_modules', '.pnpm-store', 'out', 'logs', 'secrets', 'archive', '.trae', '.workbuddy', '.venv-draw', '.upload', '.uploads', 'dist-cache', '.tools', 'tmp', '.qqbot', '.cache', '.tmp-img', 'backups'])
 // 允许清单：本机网关 key 文件、文档里的示例、测试夹具、以及"拼出来"的令牌不当作泄漏
-const ALLOW_FILES = [/^services\/gateway\/clients\.json$/, /^docs\//, /\.md$/, /-test\.mjs$/, /^scripts\/(release-all|check-secrets|archive-secrets)\.mjs$/, /^qqbot-mod\/scripts\/(privacy|bili-ops)-test\.mjs$/]
+const ALLOW_FILES = [/^services\/gateway\/clients\.json$/, /^docs\//, /\.md$/, /\.(test|spec)\.mjs$/, /^scripts\/(release-all|check-secrets|archive-secrets)\.mjs$/, /^qqbot-mod\/scripts\/(privacy|bili-ops)-test\.mjs$/]
 const TEXT_EXT = /\.(mjs|js|cjs|ts|json|md|yml|yaml|py|ps1|sh|txt|example|toml)$/i
 
 function walk(dir, depth = 0, out = []) {

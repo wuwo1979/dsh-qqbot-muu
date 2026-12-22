@@ -13,7 +13,7 @@
  *   ③ 纯 npm 发布包：没有真仓库，REPO_ROOT 回落到 PKG_ROOT（包内自带 scripts/**）
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
@@ -112,7 +112,15 @@ function localPythonCandidates() {
         try {
             const j = JSON.parse(readFileSync(join(root, 'config', 'local-python.json'), 'utf8'));
             if (Array.isArray(j?.candidates))
-                for (const c of j.candidates) if (typeof c === 'string' && c.trim()) out.push(c.trim());
+                for (const c of j.candidates) {
+                    if (typeof c !== 'string' || !c.trim())
+                        continue;
+                    const v = c.trim();
+                    // 2026-12-19：只有带路径分隔符的相对值才按仓库根展开；
+                    // 裸命令名（python / py -3）保持原样交给 PATH 解析
+                    const isBare = !/[\\/]/.test(v);
+                    out.push(isBare || isAbsolute(v) ? v : join(root, v));
+                }
         }
         catch { /* 没配置就用系统 python */ }
     }
@@ -126,7 +134,10 @@ function localPythonCandidates() {
  */
 export function pythonCandidates(extra = []) {
     const env = String(process.env.QQBOT_PYTHON || '').trim();
-    const list = [env, ...extra, ...localPythonCandidates(), 'python3', 'python'].filter(Boolean);
+    // 2026-12-19：仓库自带的 .venv-draw 优先，本机配置次之，PATH 最后
+    const venv = [join(REPO_ROOT, '.venv-draw', 'Scripts', 'python.exe'), join(REPO_ROOT, '.venv-draw', 'bin', 'python')]
+        .filter((p) => { try { return existsSync(p); } catch { return false; } });
+    const list = [env, ...extra, ...venv, ...localPythonCandidates(), 'python3', 'python'].filter(Boolean);
     return [...new Set(list)];
 }
 

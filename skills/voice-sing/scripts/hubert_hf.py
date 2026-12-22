@@ -14,12 +14,20 @@ HF 的 HubertModel 与 fairseq HuBERT 结构一一对应，把权重转过去即
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
-CKPT = Path(r"F:\qqbot\.models\rvc-assets\hubert_base.pt")
-OUT = Path(r"F:\qqbot\.models\rvc-assets\hubert-hf")
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
 
+CKPT = Path(_ROOT + "/" + '.models/rvc-assets/hubert_base.pt')
+OUT = Path(_ROOT + "/" + '.models/rvc-assets/hubert-hf')
 
 def _install_fairseq_shim() -> None:
     """torch.load 这个 ckpt 会 pick 出 fairseq 的类（fairseq.data.Dictionary 等）。
@@ -60,7 +68,6 @@ def _install_fairseq_shim() -> None:
             pass
 
     sys.meta_path.insert(0, _Finder())
-
 
 def convert(ckpt: Path = CKPT, out: Path = OUT) -> Path:
     import torch
@@ -164,7 +171,6 @@ def convert(ckpt: Path = CKPT, out: Path = OUT) -> Path:
     print(f"已保存 HF hubert: {out}", flush=True)
     return out
 
-
 class HubertHF:
     """模仿 fairseq HuBERT 的最小接口，供 patch 后的 load_hubert 使用。"""
 
@@ -204,7 +210,6 @@ class HubertHF:
         h = out.hidden_states[int(output_layer)]
         return (h, padding_mask)
 
-
 def check() -> int:
     import numpy as np
     import torch
@@ -218,7 +223,6 @@ def check() -> int:
     feats, _ = hb.extract_features(source=src, padding_mask=pm, output_layer=12)
     print("feats:", tuple(feats.shape), feats.dtype, float(feats.abs().mean()))
     return 0
-
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()

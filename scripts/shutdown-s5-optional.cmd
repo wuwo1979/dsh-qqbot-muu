@@ -1,21 +1,24 @@
 @echo off
 REM ============================================================
-REM  ¿ÉÑ¡½Å±¾£ºÍêÈ«¹Ø»ú shutdown /s  ¡ª¡ª Ä¬ÈÏ²»ÒªÓÃ£¡
+REM  Ñ¡Å±È«Ø» shutdown /s   Ä¬Ï²ÒªÃ£
 REM
-REM  ¡¾ÎªÊ²Ã´Ä¬ÈÏ²»ÓÃ /s¡¿
-REM  /s ½øÈëµÄÊÇ S5£¨Èí¹Ø»ú£©¡£S5 ×´Ì¬ÏÂ Windows µçÔ´¹ÜÀíÍêÈ«ÍË³ö£¬
-REM  ¼Æ»®ÈÎÎñÀïµÄ WakeToRun¡¢powercfg /waketimers ¶¼²»»á±»µçÔ´¹ÜÀíÖ´ÐÐ£¬
-REM  07:30 µÄ»½ÐÑ¶¨Ê±Æ÷µÈÓÚ°ÚÉè¡£S5 ÏÂÏë×Ô¶¯¿ª»úÖ»ÄÜ¿¿ BIOS µÄ RTC
-REM  alarm£¬¶øÄÇÍæÒâÒªÔÚ BIOS Àï°´ F2 ÉèÖÃ£¬½Å±¾¸Ä²»ÁË¡£
+REM  ÎªÊ²Ã´Ä¬Ï² /s
+REM  /s  S5Ø»S5 ×´Ì¬ Windows Ô´È«Ë³
+REM  Æ» WakeToRunpowercfg /waketimers á±»Ô´Ö´Ð£
+REM  07:30 Ä»Ñ¶Ê±Ú°è¡£S5 Ô¶Ö»Ü¿ BIOS  RTC
+REM  alarmÒª BIOS ï°´ F2 Ã£Å±Ä²Ë¡
 REM
-REM  ËùÒÔ£ºÆ½Ê±ÓÃ sleep-2325.cmd£¨S4 ÐÝÃß + »½ÐÑ¶¨Ê±Æ÷£©¡£
-REM  Ö»ÓÐÏÂÃæÕâÖÖÇé¿ö²ÅÊÖ¹¤ÅÜÕâ¸ö½Å±¾£º
-REM    - ÄãÈËÔÚ»úÆ÷ÅÔ±ß£¬ÔçÉÏ»áÊÖ¶¯°´µçÔ´¼ü£»
-REM    - »òÕßÒª³¤Ê±¼ä¶Ïµç¡¢Î¬»¤Ó²¼þ£¬²»ÐèÒª×Ô¶¯¿ª»ú¡£
+REM  Ô£Æ½Ê± sleep-2325.cmdS4  + Ñ¶Ê±
+REM  Ö»Ö¹Å±
+REM    - Ú»Ô±ß£Ï»Ö¶Ô´
+REM    - ÒªÊ±Ïµç¡¢Î¬Ó²ÒªÔ¶
 REM
-REM  ¡¾¾ø¶Ô²»Òª°Ñ±¾½Å±¾½Ó½ø¶¨Ê±ÈÎÎñ¡¿£¬·ñÔò 07:30 ½Ð²»ÐÑ¡£
+REM  Ô²ÒªÑ±Å±Ó½Ê±ñ¡¿£ 07:30 Ð²Ñ¡
 REM ============================================================
-set "LOG=F:\qqbot\logs\sleep.log"
-if not exist "F:\qqbot\logs" mkdir "F:\qqbot\logs" >nul 2>&1
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
+set "LOG=%QQBOT_ROOT%\logs\sleep.log"
+if not exist "%QQBOT_ROOT%\logs" mkdir "%QQBOT_ROOT%\logs" >nul 2>&1
 >>"%LOG%" echo [%date% %time%] MANUAL shutdown /s /f /t 0 (S5, will NOT auto-wake)
 shutdown /s /f /t 0

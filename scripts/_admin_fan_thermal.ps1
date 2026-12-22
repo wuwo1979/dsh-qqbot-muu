@@ -1,12 +1,20 @@
-# 提权任务：FanControl 打开温度传感器 + 降功耗墙 + 清 standby
+﻿# 提权任务：FanControl 打开温度传感器 + 降功耗墙 + 清 standby
 # 由非提权会话通过 Start-Process -Verb RunAs 触发，日志写 F:\qqbot\logs\admin-fan-thermal.log
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+
+# 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+$QQBOT_PY = if ($env:QQBOT_PY) { $env:QQBOT_PY }
+    elseif (Test-Path "$QQBOT_ROOT\.venv-draw\Scripts\python.exe") { "$QQBOT_ROOT\.venv-draw\Scripts\python.exe" }
+    else { "python" }
+
 $ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\admin-fan-thermal.log'
+$log = "$QQBOT_ROOT\logs\admin-fan-thermal.log"
 function L($m) { $t = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$t] " + $m) -Encoding UTF8 }
 
 L "===== START elevated=$((([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))) ====="
 
-$py = 'E:\Anaconda\envs\ai25\python.exe'
+$py = '$QQBOT_PY'
 $cfg = 'C:\Program Files (x86)\FanControl\Configurations\userConfig.json'
 $bak = "C:\Program Files (x86)\FanControl\Configurations\userConfig.bak-thermal-$(Get-Date -Format 'yyyyMMdd-HHmmss').json"
 
@@ -45,7 +53,7 @@ for c in d["FanControl"]["Controls"]:
 json.dump(d, io.open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
 print("patched")
 '@
-$patchFile = 'F:\qqbot\scripts\_patch_fan_thermal.py'
+$patchFile = "$QQBOT_ROOT\scripts\_patch_fan_thermal.py"
 Set-Content -LiteralPath $patchFile -Value $patch -Encoding UTF8
 & $py $patchFile
 if ($LASTEXITCODE -ne 0) { L "PATCH FAILED rc=$LASTEXITCODE" }

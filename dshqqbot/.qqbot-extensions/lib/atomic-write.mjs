@@ -1,34 +1,6 @@
-import { existsSync as __existsSync } from 'node:fs'
-const __repoRoot = (() => {
-  let cached = ''
-  const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
-  return () => {
-    if (cached) return cached
-    const cands = []
-    const env = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim()
-    if (env) cands.push(norm(env))
-    try {
-      let here = decodeURIComponent(new URL('.', import.meta.url).pathname)
-      if (here[0] === '/' && here[2] === ':') here = here.slice(1)
-      here = norm(here).replace(/\/+$/, '')
-      let d = here
-      for (let i = 0; i < 6; i += 1) {
-        if (!d) break
-        cands.push(d)
-        const k = d.lastIndexOf('/')
-        d = k > 0 ? d.slice(0, k) : ''
-      }
-    } catch { /* noop */ }
-    try { cands.push(norm(process.cwd())) } catch { /* noop */ }
-    for (const c of cands) {
-      try {
-        if (c && (__existsSync(c + '/qqbot-mod/muu-shared.mjs') || __existsSync(c + '/dshqqbot'))) { cached = c; return cached }
-      } catch { /* noop */ }
-    }
-    cached = norm(cands.find(Boolean) || '.')
-    return cached
-  }
-})()
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// 保留 __repoRoot 这个名字，调用点不用改。
+const __repoRoot = repoRoot
 // [qqbot-mod] atomic-write 2026-10-27：原子写盘（学自 ops-handoff-design 02 号文档 §5.6 并发契约）
 // 纪律：临时文件 → fs.renameSync（同目录内 rename 是原子的），绝不直接 writeFileSync(目标)。
 // Windows 上目标被占用时 rename 会抛 EPERM/EBUSY —— 按 50/150/400ms 重试 3 次，绝不退化为直接写。
@@ -36,6 +8,8 @@ import { writeFileSync, renameSync, unlinkSync, existsSync, statSync } from 'nod
 import { dirname, join, basename, resolve } from 'node:path'
 import { mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+
+import { repoRoot } from './repo-root.mjs'
 
 // ── 覆盖前留底（2026-11-11 主人要求：动手前先保留源文件，可回溯、可撤销、可一键清理）──
 // 这里是全项目写盘的**唯一喉点**，所以留底挂在这：目标已存在 → 先把旧字节存进快照，再 rename 覆盖。

@@ -16,13 +16,14 @@ Data sources
   * CPU package temp -> needs LHM's ring0 driver. Without it the value is
     None and goes into the CSV as an empty cell. Never invent it.
 
-Output: F:/qqbot/logs/fan-bench-<ts>.csv  (UTF-8-BOM, Excel friendly)
+Output: <仓库根>/logs/fan-bench-<ts>.csv  (UTF-8-BOM, Excel friendly)
 
 Usage:
   python bench-fans.py
   python bench-fans.py --idle 30 --load 60 --cooldown 30 --out x.csv
 """
 
+from pathlib import Path
 import argparse
 import csv
 import ctypes
@@ -34,13 +35,14 @@ import subprocess
 import threading
 import time
 import urllib.request
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 NV = r"C:\Windows\System32\nvidia-smi.exe"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The long-lived LHM streamer is unstable (StackOverflowException in
 # AssemblyResolve); this one-shot script is the proven path. We poll it.
 LHM_ONCE = os.path.join(HERE, "_lhm_all.ps1")
-LOG_DIR = r"F:\qqbot\logs"
+LOG_DIR = str(REPO / "logs")
 API = "http://127.0.0.1:8080"          # direct Strata; --api overrides
 API_KEY = ""                            # gateway would need a bearer token
 MODEL = "qwen3.6-35b-a3b-ud-q4_k_xl"

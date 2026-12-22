@@ -7,7 +7,7 @@ chcp 936 >nul
 setlocal
 set "ROOT=%~dp0.."
 if not defined QQBOT_PYTHON (
-  if exist "E:\Anaconda\envs\ai25\python.exe" (set "QQBOT_PYTHON=E:\Anaconda\envs\ai25\python.exe") else (set "QQBOT_PYTHON=python")
+  if exist "%QQBOT_PYTHON%" (set "QQBOT_PYTHON=%QQBOT_PYTHON%") else (set "QQBOT_PYTHON=python")
 )
 set "S=%ROOT%\scripts\qq-whitelist.py"
 echo ============================================================

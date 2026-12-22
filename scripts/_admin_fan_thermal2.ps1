@@ -1,8 +1,16 @@
-# 提权 v2：先停 FanControl 再改配置（避免被运行实例覆盖），然后启动并验证温度传感器
+﻿# 提权 v2：先停 FanControl 再改配置（避免被运行实例覆盖），然后启动并验证温度传感器
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+
+# 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+$QQBOT_PY = if ($env:QQBOT_PY) { $env:QQBOT_PY }
+    elseif (Test-Path "$QQBOT_ROOT\.venv-draw\Scripts\python.exe") { "$QQBOT_ROOT\.venv-draw\Scripts\python.exe" }
+    else { "python" }
+
 $ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\admin-fan-thermal.log'
+$log = "$QQBOT_ROOT\logs\admin-fan-thermal.log"
 function L($m) { $t = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$t] " + $m) -Encoding UTF8 }
-$py = 'E:\Anaconda\envs\ai25\python.exe'
+$py = '$QQBOT_PY'
 L "===== v2 START ====="
 
 Get-Process FanControl -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -35,8 +43,8 @@ for c in d["FanControl"]["Controls"]:
 json.dump(d, io.open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=4)
 print("PATCHED")
 '@
-Set-Content -LiteralPath 'F:\qqbot\scripts\_patch_fan_thermal.py' -Value $patch -Encoding UTF8
-$out = & $py 'F:\qqbot\scripts\_patch_fan_thermal.py' 2>&1
+Set-Content -LiteralPath "$QQBOT_ROOT\scripts\_patch_fan_thermal.py" -Value $patch -Encoding UTF8
+$out = & $py "$QQBOT_ROOT\scripts\_patch_fan_thermal.py" 2>&1
 L "patch: $out (rc=$LASTEXITCODE)"
 
 Start-Process -FilePath 'C:\Program Files (x86)\FanControl\FanControl.exe' -WindowStyle Minimized

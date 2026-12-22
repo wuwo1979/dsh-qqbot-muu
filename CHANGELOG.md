@@ -1,5 +1,165 @@
 # 更新日志
 
+## 0.1.31 — 2026-12-22
+
+### Windows 启动器 / 隐私闸门 / 发布前清点（12-22 晚追加）
+
+- **出图反复弹「无法找到脚本文件」**：`services/comfyui/start_comfyui_8191.vbs` 里的
+  `Dim _fso` 是 VBScript 非法变量名（WSH 报“无效字符”），且中文注释为 UTF-8、WSH 按 ANSI
+  解析会吞行。`start_comfyui_8191.bat` 又信任父进程的 `QQBOT_ROOT`（测试里是临时目录），
+  于是 `wscript` 指向不存在的临时 `.vbs`，每次出图重试弹一个框。现在：
+  启动器全部纯 ASCII、`_fso`→`fso`、`Option Explicit` 放在可执行语句之前；bat 先确认
+  `.vbs` 存在否则回落到自身所在仓库；`draw-core` 检查 `.vbs` 并给启动 bat 注入正确根；
+  `wscript` 加 `//B` 不再弹窗；`selftest-draw-jobgate` 把资源根指向空目录，不再 spawn 真实启动器。
+  另修 `scripts/start-strata.vbs` 里被误改坏的 `ps1` 路径拼接、`boot-tasks-hidden.vbs` 的
+  `Option Explicit` 顺序，并给 `gateway/localai/deveco/桥接` 等启动器补上仓库根推导。
+  新增 `scripts/selftest-windows-launchers.mjs`（ASCII / 非法变量名 / 根定义 / cscript 编译 64 项）。
+- **隐私闸门这次真的跑起来了**：修好 `secrets/privacy-blocklist.json` 的 ACL 后，真名扫描首次跑通，
+  清掉 7 个随包文件里的真实姓名/账号（代码注释、测试 fixture、`script-lint.py` 的写死黑名单）；
+  `script-lint.py` 改为从本机 `secrets/privacy-blocklist.json` / `QQBOT_LINT_BANNED` 读取名单。
+  同时把 1×1 PNG 测试常量的 hex 拆段，避免被 openid 扫描误报；内部两份中文文档移出 npm 包并本地忽略。
+- **补回 git 白名单**：`services/**` 源码、`config/` 默认配置与 `.npmignore` 等按包清单纳入版本库；
+  同时把不该公开的东西挡在 git 外：扩展 `archive/` 配置备份、个人服务器运维脚本
+  （`restart-stelle.ps1` / `stelle-add-key.sh`）、聊天导出与 QQ 库探测工具（`scripts/chat-archive/`）、
+  由脚本生成的 live2d `.webm` 媒体。微信桥是可选本机组件，其两条离线测试标为 optional，
+  干净 checkout 自动跳过；有桥时本地照跑。
+- **仍未改**：`services/compute/strata-*.json` 的模型/分词器路径仍是 `F:/Ollama/...`，
+  `services/compute/config.json` 的 ISLC 路径与若干测试 fixture 里的盘符是有意保留的本机值；
+  真机画质/听感、真实 QQ/微信投递仍只做了离线回归。
+
+### 复核上一轮改动（12-17 ~ 12-21）：保留合理部分，修正越界与未收口项
+
+这一轮不改设计方向（模块闸门 / 隐私 / Krea2 K1-K4 / 歌曲 S1-S6 / profile 判据 /
+`repo-root` 收拢都保留），处理的是「上一轮改得不对/没收口」的地方：
+
+- **打包范围收紧**（`package.json` files）：`config/**` 不再把本机私产带上 ——
+  排除 `config/portrait-cards.json`（文件自己写着"禁止写进任何对外公开的内容"，含家人长相卡）、
+  `config/local-python.json`（作者机 E:/Anaconda 解释器候选）、`config/models.registry.json`
+  （`model-registry.py` 扫作者 `.models` 的 470GB 生成缓存）；`.qqbot-extensions/*.json`
+  恢复「只发 `*.example.json` + `draw-config.json`」，本机在用的
+  voice/local-llm/memory/live/share/alive-config.json 不再当默认值发出去。
+  `services/**` 随包，但 `services/gateway/config.json` 里日志/配额路径改成 `<REPO>` 占位、
+  `app.py` 读取时还原；`strata-qwen4-ud-fast.json` 的 cwd/log 改成 `<STRATA:control>`/`<REPO>`
+  （`restore_strata_profile` 运行时还原）。`scripts/` 排除 `diag-* / e2e-* / verify-* / fix_* / stelle-*`，
+  并把 76 个未跟踪的一次性 dbg/diag/e2e/verify/fix 脚本归档到 `tmp/archive-scripts-12-22/`。
+- **硬编码路径清理**：`scripts/flows.mjs` 的 `E:\Anaconda\...` 解释器默认改为复用
+  `dist/shared/paths.js` 的 `pickPython()`；`services/control/panel.py` 的 `ROOT` 改用
+  `qqbot_paths.under_root()`；`services/comfyui/run_comfy.py`、`client/qqbot-settings.js`
+  的安装提示、`scripts/deps-comfy-tts.py`（`--comfy-python/--tts-python` 默认）、
+  `scripts/adb-broker.mjs`、`skills/voice-sing/scripts/sing-deliver.mjs`、
+  `dshqqbot/.qqbot-extensions/lib/pet-anim.mjs` 的盘符回退逐条改成 env → 仓库内推导 → PATH。
+- **调试探针清理**：`dist/transport/inbound.js`、`dist/gateway/middleware-setup.js`、
+  `dist/gateway/bootstrap.js` 里 12-19 加的 `[DIAG-1219]` 探针会把每条入站消息的
+  群/发送者/正文前 50-60 字落进 `.qqbot/*-probe-1219.log`，已删除（连带删掉不再使用的 import）。
+- **唱歌链路收口**：`sing.py --start>0` 裁切失败时不再继续用整曲（返回 5）；
+  `_pick_child_python()` 始终复用 Node 选定的解释器；`meta.json` 记 `pitchSource/autoShift`；
+  子进程日志按 pid 分文件；ffmpeg 定位不再写死 `ffmpeg-win-x86_64-v7.1.exe`（env → 目录扫描 → PATH，
+  Node/Python 顺序对齐）；`sing.mjs` 的 `action=check` 检查 `rvc_python`、宿主发送能力与
+  真实 htdemucs 权重；`full` 判定统一走 `isFull()`；短试听秒数取「探测时长/请求秒数」较大值；
+  `action=last` 按当前会话（appId+scope+peerId，任务目录 `owner.json`）过滤，不再枚举别人的成品。
+- **配置删除的副作用修正**：`local-llm-config.json` 删掉 `stopCmd` 后，`model-policy` 的空闲卸载会
+  回落到默认 11434 去卸 **Ollama** 模型；`local-llm.mjs` 现在把当前端点 baseUrl 传给 watch，非 Ollama
+  端点 `/api/ps` 404 即不动作（Strata 的空闲回收继续由 `llm-wake-proxy` + `models.json` 负责）。
+- **多账号/隐私**：`settings-host.js` 模块开关 POST 优先取 body.ns（客户端把 ns 放 body、URL 没 ?ns=，
+  否则 B 账号的开关会写到默认账号）；`bootstrap.js` 隐私闸门与 caps 的 owners 合并
+  `config.owners` 与 `config.groupAdmin.owners`（schema 里 owners 在 groupAdmin 下）。
+- **出图 K1-K4 复核补漏**（12-22，读代码 + 假 ComfyUI 实测发现）：
+  · K3：摘 LoRA（强度 0/未配）时文本编码器被接回 `['2', 1]`，而 ComfyUI `CLIPLoader` 只有 slot 0 →
+    必 400。改为 `['2', 0]`，同步模板 `_lora_note` 与测试期望；选档/解析路径保留。
+  · K4：重启认领/取图（`claimTaskFromLedger` / `downloadHistoryImage`）误用 SD 的 `baseUrl`(7861)
+    而不是 `comfyUrl`(8191)，真实配置下必失败；改 `comfyBase(cfg)`，测试配置补 `comfyUrl`。
+  · K1：面板返回 200+`{ok:false}`、5xx、以及 200+`{ok:true}` 但缺 token 以前会被当授权/降级放行；
+    现在只有带有效 token 才算授权，其余一律拒绝；面板连不上（fetch 抛错/超时）默认也拒绝，
+    离线独立出图需在 draw-config.json 显式 `allowStandalone:true`（v5 要求，不能由网络失败隐式触发）。
+    直接调 `draw()` 时 `enabled=false` 也在申请资源前拒绝。
+  · K4：提交超时（无 prompt_id）留下的 unknown 任务，同输入重试以前会被判 absent 再排一次；
+    现在 `submitted:'unknown'` / `status:'submitting'` 判 unknown 拦住（测试场景改成各自 seed 避免互相污染）。
+  · K2：单次切档以 `raw` 顶层为基准（`rebuildForProfile`），共享字段 `comfySteps` 等不再从上个档继承
+    （实测 flux-draft 曾按 krea2 的 8 步跑）；`tools/draw.mjs` 调 `draw()` 只传 `{dataRoot}`。
+  · `local-exec.resolveDataRoot` 与 `draw-core.dataRootOf` 统一为「实例显式 > 进程环境变量 > 兜底」；
+    `draw-core` 不再内嵌旧隐私关键词表（弱词 爸爸/妈妈/家人/学校 曾被重新当强词，与 privacy-media 的 12-19 修正冲突）。
+- **测试隔离**：`selftest-local-models.mjs` 用已有 `QQBOT_FAKE_VRAM_FREE_MB` 钩子、假服务秒回
+  `/tts/unload`，不再读真卡显存 / 调真算力面板停后端；`selftest-draw-terminal.mjs` 的假服务补上
+  `/api/job/acquire` 与 `/object_info` 并设 `COMPUTE_PANEL`，不再打真面板（原会挂 180s 并可能真占 GPU）；
+  `selftest-sing-env.mjs` 的「解释器对齐」断言去掉恒真分支。K4 的 `selftest-draw-claim/ledger/terminal`
+  三个测试修正过期源码断言后接入 `flows.mjs` SUITES。
+- **已知未解决（发布前请确认）**：
+  · （12-22 晚已处理）`services/**`、`config/` 下 7 个默认配置、`.npmignore` 与 45+ 个 SUITES 测试文件
+    已按包清单补进 git；个人 / 可选组件仍然不进公开仓库，详见本节上方。
+  · `services/compute/strata-*.json` 的模型/分词器路径仍是 `F:/Ollama/...`（模型位置随机器变，
+    留给用户配置）；`services/compute/config.json` 的 ISLC 路径同理。
+  · 真机画质/听感、真实 QQ/微信投递均未验证（本轮只做离线回归与静态核对）。
+
+## 未发布 — 2026-12-20
+
+### profile 依赖绝对路径：判据补全 + 发版检查不再写死 web
+
+起因是复查「web profile 里还有没有绝对路径」时，一条 `--check` 报了「✓ 已经是期望状态」，
+而那个 profile 的 `package.json` 里明明有 5 处 `F:` 开头的依赖。**连着被骗了两层**：
+
+- **第一层：查错了 home。** `dsh-profile-links.mjs` / `dsh-profile-preflight.mjs` 默认查
+  `%APPDATA%\dsh-desktop\harness`，而这台机器上还有一套 `C:\Users\<用户>\.dsh`。
+  不传 `--home` 就只查前者 —— 前者恰好干净，于是「全绿」。
+- **第二层：判据只认 `file:`。** 剩下两处写的是 `link:F:/...`，正则 `/^file:[a-zA-Z]:/` 一个字母都不沾。
+  而且原来只遍历 `dependencies`，`devDependencies` 完全不看；早先的版本甚至只检查 `PLUGINS`
+  白名单里的 3 个自家包，**表外的第三方插件一律不检查**。
+
+修了这些：
+
+- **`scripts/dsh-profile-links.mjs`**：判据改成 `/^(file|link):[a-zA-Z]:/`，
+  并且 `dependencies` 与 `devDependencies` 都扫、**扫全部依赖而不是白名单**。
+  `[a-zA-Z]` 不用 `[a-z]` —— Windows 盘符不分大小写。
+- **`scripts/release-check.mjs`**：那条「profile 依赖写法」原来硬编码 `profiles\web`（运行中的通常是
+  `desktop`），读不到就静默跳过。现在扫**所有** profile：运行中的有绝对路径判红，未启用的只提醒；
+  读失败如实报出来；一个 profile 都没有时明说「未执行」，不再当成通过。
+  同一个文件里另一处「读本机 DSH 版本」也写死了 `web`，一并改掉。
+- **真修 profile**：`.dsh` 下 `web` / `desktop` / `headless` 三套全部改成
+  `file:./local-plugins/<name>` + `local-plugins` junction，绝对路径 0 处。
+  鲸鱼组件原来那条 `link:` 指向的是 zip 解压的**外层容器目录**（那里没有 `package.json`），
+  改指内层真包；同名的残留依赖 `DeepSeek-Balance-Whale-Widget-main` 三条都确认过
+  （无 package.json / 不在 bundles / 全仓无引用）后删除。
+- **新增 `scripts/selftest-profile-links.mjs`（15 项）**：`links.mjs` 的判据此前**零测试覆盖**，
+  这正是 `link:` 漏检能藏这么久的原因。用例覆盖白名单外插件、`devDependencies`、
+  相对写法与 `github:`/`workspace:`/`npm:` 不许误判、大写盘符，外加一条「源码里不许再出现只认
+  `file:` 的正则」的自检。变异验证 4/4。
+- **新增 `scripts/selftest-release-profile-paths.mjs`（11 项）**：发版检查那一段的行为
+  （运行中判红 / 未启用只提醒 / 干净时说明扫了几个 / 一个都没有时明说未执行 / 源码不许写死 web），
+  面对 `release-check.mjs` 的真实源码跑。
+
+**已知未解决**：`.dsh\profiles\web\pnpm-lock.yaml` 里还留着 16 处旧的绝对路径，与已修好的
+`package.json` 不一致。没有跑 `pnpm install` —— `.dsh` 这套已停用，为它联网重装依赖风险大于收益，
+且 manifest 已正确，将来真要启用时 DSH 启动会自己 install。**这一条不算已解决。**
+
+## 未发布 — 2026-12-19
+
+### 风扇自动调档重做（温度区间 + 持续负载）
+- **修「小任务/检测类任务也切 task 档、很吵」**：以前任何脚本一跑 `--task` / `--lock` 就**无条件**切到 task 档（GPU 56%），跑个 `nvidia-smi`、出张图、问一句模型都算。现在 `--task` / `--lock` 只是**申请**（写 `config/fan/request.json`，表示「这一档是上限，可以有」），真正升不升由看门狗按 **GPU 温度区间 + 持续负载**决定。
+- **判定内核拆出来**：新增 `scripts/fanlogic.py`（纯函数状态机，不碰硬件）+ `tests/test_fanlogic.py`（16 项全过）。升档要「温度到 + 负载够重 + 持续够久」三条同时成立；降档要温度持续凉下来；每次只跳一级、有 90s 最小驻留，抖动不会横跳。
+- **修「不会自己降档」**：凉到 `t_mid_down`(56) / `t_high_down`(68) 并持续 `calm_sec`(90) 就逐级回落，直到 daily。实测：GPU 100% 负载 63℃ → 风扇 28%→40%（medium），负载停后约 2 分钟 → 回 22%（daily）。
+- **修「手动调没用」**：新增 `--manual/--pin <档> [分钟]` 手动覆盖（写 `config/fan/manual.json`），**优先级最高**，看门狗不推翻；`--auto` 交还自动。只有熔断（GPU≥88 / CPU≥92 / ≥80）能压过手动——保硬件。
+- **作废 `--task --force` 绕过 auto-off 的漏洞**：`llm-wake-proxy.mjs`（每次真推理都 `--task --force`，是误触主因）、`gen-image.py`（每张图都压一次）、`gpu-mode.py`、`services/compute/start_strata_*.bat` 全部改成只申请，不再带 `--force`。
+- **下发方式**：改为子进程做管理员操作 + 校验转速是否真的跟上，没跟上才重发（限次退避，不连环重启 FanControl）；`profile_target` 排序修正——`train` 的 GPU 22% 比 `medium` 40% 安静，不能按 `PROFILE_NAMES` 顺序当高低（原来会导致「该升不升」）。
+- 新增 `--doctor`（权限/可写性/看门狗心跳自检）、`--once`（看门狗单轮调试）、看门狗心跳 `config/fan/health.json` 与断点续接 `config/fan/controller.json`。
+- 门限可在 `config/fan/policy.json` 覆盖（默认：medium≥62/降56，task≥74/降68，负载≥70% 或 ≥150W 持续 45s，每 15s 采样）。
+
+## 未发布 — 2026-12-17
+
+### 出图隐私 / 特别关心鉴权
+- **人给命令 → 出图 → 发出来**：新增 `/画`（别名 `/画图`、`/draw`）命令，直接走同一套出图/发送逻辑，不靠模型自己决定调工具。
+- **私密图只给主人 + 特别关心的人**（`group-tiers.json` 的 `priorityPeople`）：涉及隐私的内容（自拍/家人/地址/病历/聊天记录等关键词，或显式 `privacy:"private"`）落 `<dataRoot>/.qqbot/private/`，**只私聊发给请求者本人，绝不发到群里**；普通用户要私密图直接拒绝。群是特别关心群不代表群里每个人都能看。
+- **第二道硬闸门**：`sender.sendMedia`（所有出站媒体的唯一咽喉）对 `.qqbot/private/**` 再拦一次——只有主人/特别关心的人的 c2c 能收，群聊与非特别关心的私聊一律抛错。模型绕过 draw 用 `[MEDIA]` / `qq_send` 硬发也发不出去。
+- 小剧场工具 `storyboard` 同样支持 `privacy` 入参：私密画面落私密目录，视频只私聊发。
+- 修的根因：全局扩展工具（`expose:'all'`）的 `caps.user.openid` 原来取 `replyTarget.openid`（该字段不存在，恒空）→ 所有"特别关心/主人"鉴权认不出请求者；现在取会话记录里的真实 `senderId`，并补 `scope/peerId/agent`。
+- 命令能力包的 sender 改用 `manager.channelSender`（`ctx.bot` 是 SDK 单参 `sendMedia`，原来命令里的 `caps.image` 发不出去）。
+- 特别关心名单缓存 `access-care.readCareLists` 改为按 `dataRoot` 分桶（原来只按时间、不区分数据根，同进程多账号会串用名单 5 秒）。
+- 媒体发送补上「被动 msgId 失效 → 去 msgId 转主动重试一次」（与文本一致）：高清出图/小剧场跑几分钟后原 msgId 常已过期，原来会直接失败、图白画。
+
+### 安全闸门（采纳 docs/下一步修改建议.md 的部分项）
+- **P0-10 面试独立服务**：默认只绑 `127.0.0.1`；非回环必须带口令才允许启动；启动器去掉写死的 `xiaolan`，改为每次随机口令（可用 `INTERVIEW_KEY` 固定），并显式传 `--host`。
+- **P0-5**：修掉 `release-check.mjs` 里被退格符污染的纯数字 ID 隐私正则。
+- **P0-6/P1-5/P1-8/P1-18**：`.gitignore`/`.npmignore`/`package.json files` 补齐 `*.orig`、`*.lnk`、`_backup*/`；两个 `.orig`、`.lnk`、两个 `_backup_*` 目录从 git 索引移除（磁盘保留）；发布隐私检查补 `.orig/.rej/.lnk/_backup` 规则。
+- 新增 `scripts/selftest-draw-privacy.mjs` 并接进 `npm run selftest` 与 GitHub Actions。
+
 ## 0.1.30 — 2026-12-14
 
 ### 云 / 本地算力链路
@@ -243,7 +403,7 @@
 ## 0.1.8
 
 ### 修复
-- **彻底去掉写死的本机绝对路径**：`dist/`、`client/`、`dshqqbot/.qqbot-extensions/`、`scripts/` 里所有 `F:/qqbot/...`、`C:/Users/Administrator/...`、`D:/...` 改成运行期推导（环境变量 → 从模块自身位置往上找仓库根 → cwd），别人机器上不会再指向不存在的目录。
+- **彻底去掉写死的本机绝对路径**：`dist/`、`client/`、`dshqqbot/.qqbot-extensions/`、`scripts/` 里所有 `F:/qqbot/...`、`<本机用户目录>/...`、`D:/...` 改成运行期推导（环境变量 → 从模块自身位置往上找仓库根 → cwd），别人机器上不会再指向不存在的目录。
 - `settings-host.js` 里 Chrome 调试实例的 `--user-data-dir=F:\qqbot	mp\chrome-dy` 原来会被 JS 解析成制表符 + 相对路径，已改成按仓库根拼接。
 - `tts-core.mjs` 的 Python 兜底不再写死 `E:\Anaconda\python.exe`，改成 `QQBOT_PYTHON` → `python`。
 - `embedder.mjs` 找插件目录不再写死某个用户目录，改成 `USERPROFILE` / `APPDATA` + `DSH_HOME` 推导。

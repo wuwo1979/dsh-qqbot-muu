@@ -46,6 +46,7 @@ BASE = Path(os.environ.get("QQBOT_REPO_ROOT") or Path(__file__).resolve().parent
 DATA_NET = BASE / "data" / "net"
 LOG_DIR = BASE / "logs"
 SHOT_DIR = LOG_DIR / "qq-whitelist-shots"
+SHOT_KEEP_RUNS = 20                             # 截图只留最近 20 次运行（见 prune_shots）
 LAST_IP_FILE = DATA_NET / "last-ip.txt"          # 最近一次探测到的 IP（boot-tasks 也会写）
 APPLIED_IP_FILE = DATA_NET / "whitelist-applied.txt"  # 最近一次「确认已在白名单」的 IP（只有本脚本写）
 PROFILE_DIR = BASE / "data" / "edge-profile"      # 专用配置目录，不碰日常 Edge
@@ -153,9 +154,59 @@ def log(step: str, msg: str, level: str = "INFO", shot: str | None = None) -> No
         print(line.encode("utf-8", "replace").decode("utf-8", "replace"))
 
 
+def prune_shots(keep_runs: int = SHOT_KEEP_RUNS) -> None:
+    """只留最近 keep_runs 次运行的截图。
+
+    2026-12-18 修：这个目录原来只写不删。到 12-18 已经攒了 1424 张 / 230.9MB，
+    而截图只在排障时有用 —— 22 天前的白名单截图没人会看。
+    按文件名里的「运行时间戳」分组（一次运行 = 一组），保证不会删掉半次运行
+    的截图，也不会删掉正在跑的这次。
+    """
+    try:
+        files = [p for p in SHOT_DIR.iterdir() if p.is_file() and p.suffix.lower() == ".png"]
+    except OSError:
+        return
+    if len(files) <= 1:
+        return
+    groups: dict[str, list] = {}
+    legacy: list = []          # 没有运行戳的老文件（早期 bug 留下的）
+    for p in files:
+        # 文件名形如 20261218-174017-01-need-login.png，运行戳 = 前两段（日期-时分秒）。
+        # 2026-12-18 修：一开始只取第一段（split("-",1)[0]），结果同一天的所有运行
+        # 都被并成一组 —— 一天跑 10 次只保留 1 次，粒度错了。必须取两段。
+        m = re.match(r"^(\d{8}-\d{6})-", p.name)
+        if m:
+            groups.setdefault(m.group(1), []).append(p)
+        else:
+            legacy.append(p)
+    # 老文件没有时间戳可排序，用文件 mtime 造一个「更早」的组，让它们排在最后、
+    # 优先被清掉 —— 别让它们永久占位（那样每次清理都少留一次真运行）。
+    if legacy:
+        legacy.sort(key=lambda x: x.stat().st_mtime)
+        groups["\x00legacy"] = legacy
+    keys = sorted(groups.keys(), reverse=True)  # 时间戳前缀，倒序 = 新的在前
+    dropped_files = 0
+    dropped_bytes = 0
+    for key in keys[keep_runs:]:
+        for p in groups[key]:
+            try:
+                dropped_bytes += p.stat().st_size
+                p.unlink()
+                dropped_files += 1
+            except OSError:
+                pass
+    if dropped_files:
+        log("shot", f"清理旧截图 {dropped_files} 张 / {dropped_bytes / 1048576:.1f}MB（保留最近 {keep_runs} 次运行）", "INFO")
+
+
 def take_shot(page, tag: str) -> str:
-    global _shot_no
+    global _shot_no, _run_ts
     _shot_no += 1
+    # 2026-12-18 修：_run_ts 在主流程里赋值，但历史上有一段调用顺序颠倒，
+    # 生成了 "-01-02-dashboard.png" 这种没有时间戳的名字 —— 清理时就分不了组。
+    # 这里兜底：万一还是空的，现场补一个，保证文件名永远带运行戳。
+    if not _run_ts:
+        _run_ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     name = f"{_run_ts}-{_shot_no:02d}-{tag}.png"
     path = SHOT_DIR / name
@@ -165,6 +216,8 @@ def take_shot(page, tag: str) -> str:
         log("shot", f"截图失败 {tag}: {e}", "WARN")
         return ""
     log("shot", f"截图 {name}", "DEBUG", shot=name)
+    if _shot_no == 1:  # 每次运行只扫一次目录，别每张图都扫
+        prune_shots()
     return name
 
 

@@ -1,6 +1,7 @@
 # 白名单式 .gitignore：只放扩展源码 / 补丁 / 文档，运行时数据一律不进仓库
 *
 !/.gitignore
+!/.npmignore
 !/README.md
 !/LICENSE
 !/package.json
@@ -22,7 +23,26 @@
 # 模块注册表（2026-11-28）：设置页 ⑬ 模块开关 / 浮窗 dock 标签 / host 的 /modules 路由
 #   都读这一份，属于源码不是运行时数据，必须入库（models.registry.json 是扫描产物，仍然忽略）
 !/config/
-!/config/modules.json
+!/config/**
+# 默认配置入库，本机私产/运行时状态不进库:
+#   local-python.json=本机解释器候选；models.registry.json=扫描缓存；
+#   portrait-cards.json=家人长相卡；fan/、episodes/ 是运行态；*.bak/*.orig 见文末全局规则。
+/config/local-python.json
+/config/models.registry.json
+/config/portrait-cards.json
+/config/fan/
+/config/episodes/
+
+# 本地服务源码（与 package.json files 对齐）：
+#   ComfyUI 本体（几十 GB 运行时）、.venv/__pycache__/日志/模型缓存不进库。
+#   常规 .venv*、*.log、__pycache__、*.pyc、*.bak、*.orig 由后面/文末的全局规则兜底。
+!/services/
+!/services/**
+/services/comfyui/ComfyUI/
+/services/*/state.json
+/services/*/models.json
+/services/*/clients.json
+/services/**/*.pid
 
 # README 截图 / 图标（插件市场 icon 与 screenshots.json 都指向这里）
 !/assets/
@@ -195,3 +215,25 @@ skills/video-frame-render/remotion/node_modules/
 
 # 2026-12-02: 模型注册表是 scripts/model-registry.py 生成的缓存（含本机绝对路径），只留本地
 config/models.registry.json
+
+# 2026-12-17（P0-6/P1-5/P1-8/P1-18）：规则必须是"目录级 + 文件级"两层，
+# 且写在所有 ! 白名单之后（后面的规则才能压住前面的放行）。
+*.orig
+*.orig-*
+*.lnk
+**/_backup*/
+**/_backup-*/
+**/backup/
+
+# 2026-12-22：本机隐私/个人运维脚本不进公开仓库
+#   archive/ 是配置备份（含个人配置，npm 包也已排除）；
+#   restart-stelle.ps1 含个人服务器地址与私钥路径，stelle-add-key.sh 含服务器 SSH 公钥与引导。
+/dshqqbot/.qqbot-extensions/archive/
+/scripts/restart-stelle.ps1
+/scripts/stelle-add-key.sh
+# 个人聊天导出/训练 + QQ 数据库密钥探测工具：只在本地用，绝不进公开仓库
+/scripts/chat-archive/
+# 服务目录里的内部工作文档（带本机链路/路径），只留本地，不进仓库和 npm 包
+/services/**/*.md
+# 桌宠 live2d 动画（webm）由 build-live2d-poses.py 从 pet-outfits 生成；媒体文件不进仓库/包
+/assets/pet-live2d/

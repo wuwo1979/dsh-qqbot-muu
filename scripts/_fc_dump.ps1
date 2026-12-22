@@ -1,5 +1,7 @@
-﻿$ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-dump.log'
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+$ErrorActionPreference = 'Continue'
+$log = "$QQBOT_ROOT\logs\fc-dump.log"
 function L($m) { Add-Content -LiteralPath $log -Value ((Get-Date).ToString('HH:mm:ss') + " " + $m) -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 L "===== DUMP START ====="

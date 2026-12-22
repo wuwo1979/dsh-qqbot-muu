@@ -56,10 +56,21 @@ npm run release   # 一条龙：体检 → 提交 → 推 main → tag/Release �
 |---|---|---|
 | 打包内容 | `npm pack --dry-run` 的清单里不能有 `data/`、`.state/`、`*.bak*`、`*.lnk`、`*.db`、`.ndjson`、`tmp/`、`logs/`、`secrets/`、cookie / token / 私聊库 / 微信密钥脚本 | 直接 fail |
 | 包内文本 | 扫描所有文本文件：`sk-` / `ghp_` / `AWS Key` / 私钥 / `_authToken` / 长 Bearer；再从本机 `.qqbot/private-people.json` 读真实账号与姓名，命中即 fail | 直接 fail |
-| 兼容性 | 必需文件齐全；入口语法 `node --check`；本机 profile 是否出现 `file:F:/...` 绝对盘符依赖（会让 DSH 进安全模式） | fail / 警告 |
+| 兼容性 | 必需文件齐全；入口语法 `node --check`；本机**所有** profile 是否出现 `file:`/`link:` 绝对盘符依赖（会让 DSH 进安全模式）。运行中的 profile 命中 → fail；仅未启用的 profile 有残留 → 警告。报告里没有「扫了 N 个 profile」而是「未执行」时，**等于没查**，不能放行 | fail / 警告 |
 | 新用户可用性 | `live/persona.mjs` 必须自带默认名字、种族、性格兜底——没有 `character.json` 的机器也要有个有情绪、有世界观的小蓝 | 直接 fail |
 
 额外**警告项**（不拦发布，但每次都会列出来）：代码里写死的本机绝对路径（目前 65 个文件，正在逐步改成从 `import.meta.url` 推）。
+
+> 2026-12-22 复核补充：
+> - `config/**` 里**不进包**的本机私产：`portrait-cards.json`（家人长相卡）、`local-python.json`（作者机解释器候选）、
+>   `models.registry.json`（`model-registry.py` 扫本机 `.models` 生成的缓存）；`.qqbot-extensions/` 下在用的
+>   `voice/local-llm/memory/live/share/alive-config.json` 也不进包，公开默认值在对应 `*.example.json`，
+>   运行配置只带 `draw-config.json`。要改这条规则请同时改 `package.json files` 的负向模式（根 `.npmignore`
+>   挡不住 `files` 显式包含项，实测过）并跑 `scripts/selftest-pack-contents.mjs`。
+> - `scripts/check-pack-privacy.mjs` 必须先读到 `secrets/privacy-blocklist.json`（真实账号/姓名）；读不到会
+>   **fail-closed**。遇到 EPERM 是 ACL 问题，按提示修权限后复跑，**不要删文件或关检查**。
+> - 发布前还要确认「干净 clone 能否打包」：本仓库 `.gitignore` 是白名单式，`services/**`、`config/` 默认配置、
+>   `.npmignore` 与大量 selftest 需显式 `git add -f`；否则本地能 pack、CI/新 clone 缺件。
 
 ## 2. 发布流程
 
@@ -93,7 +104,10 @@ pnpm 会把它当相对路径拼成 `<profile>\F:\qqbot`，scandir 失败 → �
 
 1. **依赖写法**：用 `scripts/dsh-profile-links.mjs` 把依赖改成 `file:./local-plugins/<包名>`（相对路径 + junction）。
 2. **启动自检**：`dist/gateway/bootstrap.js` 启动时检测绝对盘符依赖，命中就写日志 + 落标记 `.qqbot/profile-fix-needed.json`，并在日志里给出修复命令。
-3. **发布闸门**：`release-check.mjs --strict` 在本机 profile 还有绝对盘符依赖时直接 fail，不让你带着这个雷发版。
+3. **发布闸门**：`release-check.mjs --strict` 在**运行中的** profile 还有绝对盘符依赖时直接 fail，不让你带着这个雷发版。2026-12-20 修：这道闸门以前硬编码只看 `profiles\web`（运行中的通常是 `desktop`），读不到就静默跳过；而且判据只认 `file:`。现在扫全部 profile，`link:` 与 `devDependencies` 一起管。
+
+**闸门自己的判据也有测试了**（以前是零覆盖，正是 `link:` 漏检能藏这么久的原因）：
+`node scripts\selftest-profile-links.mjs`（15 项）、`node scripts\selftest-release-profile-paths.mjs`（11 项）都已进 `flows.mjs selftest`。
 
 另一个坑（跨包相对 import）：插件被 pnpm 复制到 `.pnpm/<包名>/node_modules/<包名>` 后，`import '../qqbot-mod/x.mjs'` 会 `ERR_MODULE_NOT_FOUND`。现在三个插件都用 `pickRepoRoot()`（环境变量 → 入口文件上一级 → 工作目录）解析仓库根，装在哪都能找到。
 

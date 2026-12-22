@@ -3,7 +3,7 @@
 
 用法:
     python scripts/check_env.py
-    python scripts/check_env.py --json F:\\qqbot\\tmp\\voice-sing-env.json
+    python scripts/check_env.py --json tmp/voice-sing-env.json
 
 退出码: 0 = 整条管线可跑（含降级模式）；2 = 连降级模式都缺东西。
 """
@@ -23,6 +23,14 @@ from common import (  # noqa: E402
     reconfigure_io, run, torch_info,
 )
 
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
+
 # RVC 推理必需权重（HF 上实测真实字节数，hf-mirror 可下）
 RVC_ASSETS = {
     "hubert_base.pt": 189_507_909,
@@ -34,21 +42,19 @@ RVC_TRAIN_ASSETS = {
     "pretrained_v2/f0D40k.pth": 142_875_703,
 }
 MODEL_ROOTS = [
-    Path(r"F:\qqbot\.models\rvc"),
-    Path(r"F:\qqbot\.models\rvc-assets"),
-    Path(r"F:\qqbot\.models\rvc-voices"),   # 2026-12-06：以前没扫这里，自检会报「音色模型 没有」其实是 4 个
-    Path(r"F:\qqbot\.models\demucs"),
+    Path(_ROOT + "/" + '.models/rvc'),
+    Path(_ROOT + "/" + '.models/rvc-assets'),
+    Path(_ROOT + "/" + '.models/rvc-voices'),   # 2026-12-06：以前没扫这里，自检会报「音色模型 没有」其实是 4 个
+    Path(_ROOT + "/" + '.models/demucs'),
 ]
 # 必须和 demo_pipeline / sing.py 里 setdefault 的 TORCH_HOME 同一个值，否则自检看得见、
 # 运行看不见（以前一个查用户目录、一个用仓库 tmp）。
-DEMUCS_TORCH_HUB = Path(os.environ.get("TORCH_HOME", r"F:\qqbot\tmp\torch-home")) / "hub" / "checkpoints"
+DEMUCS_TORCH_HUB = Path(os.environ.get("TORCH_HOME", _ROOT + "/" + 'tmp/torch-home')) / "hub" / "checkpoints"
 DEMUCS_CKPT_SIZE = 84_141_911  # htdemucs 955717e8-8726e21a.th
-
 
 def head(title: str) -> None:
     log("")
     log(f"== {title} ==")
-
 
 def main() -> int:
     reconfigure_io()
@@ -85,9 +91,9 @@ def main() -> int:
         log(f"{mod:<9}: {'有' if pkgs[mod] else '缺'}")
 
     if not pkgs["torch"]:
-        missing_install.append("E:\\Anaconda\\python.exe -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu118")
+        missing_install.append(f'"{sys.executable}" -m pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu118')
     if not pkgs["torchaudio"]:
-        missing_install.append("E:\\Anaconda\\python.exe -m pip install torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu118")
+        missing_install.append(f'"{sys.executable}" -m pip install torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu118')
 
     # ---------- 2. GPU ----------
     head("GPU")
@@ -165,7 +171,7 @@ def main() -> int:
         for m in user_models:
             log(f"音色模型  {m['pth']}  {m['mb']}MB  index={'有' if m['index'] else '无'}")
     else:
-        log("音色模型  没有（F:\\qqbot\\.models\\rvc\\<名字>\\<名字>.pth 放这里）")
+        log(f"音色模型  没有（{MODEL_ROOTS[0]}/<名字>/<名字>.pth 放这里）")
     report["rvc_models"] = user_models
 
     # ---------- 5. Demucs 权重 ----------
@@ -220,16 +226,16 @@ def main() -> int:
     log("[精确安装命令]")
     install_cmds = list(missing_install)
     if not pkgs["demucs"]:
-        install_cmds.append("E:\\Anaconda\\python.exe -m pip install -U demucs")
+        install_cmds.append(f'"{sys.executable}" -m pip install -U demucs')
         log("  # demucs 4.1.0 实测冲突警告：它会把 torchaudio 拉版本，建议装在独立 venv")
-        install_cmds.append("python -m venv F:\\qqbot\\.venv-sing ; F:\\qqbot\\.venv-sing\\Scripts\\python.exe -m pip install torch==2.1.1 torchaudio==2.1.1 --index-url https://download.pytorch.org/whl/cu118")
+        install_cmds.append(f'python -m venv "{_ROOT}/.venv-sing" ; "{_ROOT}/.venv-sing/Scripts/python.exe" -m pip install torch==2.1.1 torchaudio==2.1.1 --index-url https://download.pytorch.org/whl/cu118')
     if not pkgs["rvc_python"]:
-        install_cmds.append("E:\\Anaconda\\python.exe -m pip install rvc-python   # 或装进独立 venv（推荐，见 SKILL.md）")
+        install_cmds.append(f'"{sys.executable}" -m pip install rvc-python   # 或装进独立 venv（推荐，见 SKILL.md）')
     if not asset_ok:
         log("  # RVC 权重（hf-mirror，实测可连通；直连 huggingface.co 在本机会失败）")
         for fname in RVC_ASSETS:
             install_cmds.append(
-                f"curl -L -o F:\\qqbot\\.models\\rvc\\{fname} https://hf-mirror.com/lj1995/VoiceConversionWebUI/resolve/main/{fname}")
+                f"curl -L -o \"{MODEL_ROOTS[0]}/{fname}\" https://hf-mirror.com/lj1995/VoiceConversionWebUI/resolve/main/{fname}")
     if not user_models:
         log("  # 小蓝音色 RVC 模型：需要自己训练（见 SKILL.md「训练」一节）")
 
@@ -253,7 +259,6 @@ def main() -> int:
         return 0
     log("\n结论：还差东西，见上面 [精确安装命令]")
     return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -4,7 +4,9 @@
 2) ISLC 配置 —— 常驻、最小化、待机列表/空闲内存阈值自动清理
 不改任何别的文件。
 """
+from pathlib import Path
 import io, json, os, shutil, subprocess, time, datetime
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 FC_DIR = r"C:\Program Files (x86)\FanControl\Configurations"
 FC = os.path.join(FC_DIR, "userConfig.json")
@@ -91,4 +93,4 @@ except Exception as e:
 
 line = " | ".join(rep)
 print(line)
-io.open(r"F:\qqbot\logs\fix-all-py.log", "w", encoding="utf-8").write(line + "\n")
+io.open(str(REPO / "logs" / "fix-all-py.log"), "w", encoding="utf-8").write(line + "\n")

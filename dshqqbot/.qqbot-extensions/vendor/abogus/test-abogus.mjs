@@ -1,39 +1,13 @@
-import { existsSync as __existsSync } from 'node:fs'
-const __repoRoot = (() => {
-  let cached = ''
-  const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
-  return () => {
-    if (cached) return cached
-    const cands = []
-    const env = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim()
-    if (env) cands.push(norm(env))
-    try {
-      let here = decodeURIComponent(new URL('.', import.meta.url).pathname)
-      if (here[0] === '/' && here[2] === ':') here = here.slice(1)
-      here = norm(here).replace(/\/+$/, '')
-      let d = here
-      for (let i = 0; i < 6; i += 1) {
-        if (!d) break
-        cands.push(d)
-        const k = d.lastIndexOf('/')
-        d = k > 0 ? d.slice(0, k) : ''
-      }
-    } catch { /* noop */ }
-    try { cands.push(norm(process.cwd())) } catch { /* noop */ }
-    for (const c of cands) {
-      try {
-        if (c && (__existsSync(c + '/qqbot-mod/muu-shared.mjs') || __existsSync(c + '/dshqqbot'))) { cached = c; return cached }
-      } catch { /* noop */ }
-    }
-    cached = norm(cands.find(Boolean) || '.')
-    return cached
-  }
-})()
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// 保留 __repoRoot 这个名字，调用点不用改。
+const __repoRoot = repoRoot
 // 实测：abogus 签名 + 真实 cookie 能不能拉到抖音作品列表和评论（只读）
 import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 const douyin = await import(pathToFileURL(join(__repoRoot(), "dshqqbot/.qqbot-extensions/lib/platforms/douyin.mjs")).href)
 import { createRequire } from 'node:module'
+import { repoRoot } from '../../lib/repo-root.mjs'
+
 const require = createRequire(import.meta.url)
 const AB = require(__repoRoot() + "/dshqqbot/.qqbot-extensions/vendor/abogus/node_modules/abogus")
 

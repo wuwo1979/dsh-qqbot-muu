@@ -293,7 +293,7 @@ export function listPersons(dataRoot) {
 
 /**
  * 统一回忆检索：按「人」跨 QQ / 微信 / 抖音 一起取，而不是只查某一个 scope。
- * 这是"把两套台账统一起来"的入口——问「我和启星聊过什么」时不该分平台。
+ * 这是"把两套台账统一起来"的入口——问「我和某人聊过什么」时不该分平台。
  */
 export function recallUnified(dataRoot, {
   person = '', query = '', limit = 30, afterTs = 0, beforeTs = 0, scopes = null,

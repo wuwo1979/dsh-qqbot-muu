@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """给 services/compute/config.json 增加本地维护段（纯本地，不耗云 token）。"""
+from pathlib import Path
 import io, json
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
-P = r"F:\qqbot\services\compute\config.json"
+P = str(REPO / "services" / "compute" / "config.json")
 d = json.load(io.open(P, encoding="utf-8"))
 d["maintenance"] = {
     "enabled": True,

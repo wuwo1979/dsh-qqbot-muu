@@ -1,3 +1,5 @@
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference='Continue'
 Add-Type @"
 using System; using System.Text; using System.Runtime.InteropServices;
@@ -15,4 +17,4 @@ public class S {
   }
 }
 "@
-Add-Content -LiteralPath 'F:\qqbot\logs\fc-show.log' -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] STATE " + [S]::Info([IntPtr]::new(524750))) -Encoding UTF8
+Add-Content -LiteralPath "$QQBOT_ROOT\logs\fc-show.log" -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] STATE " + [S]::Info([IntPtr]::new(524750))) -Encoding UTF8

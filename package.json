@@ -1,6 +1,6 @@
 {
   "name": "dsh-qqbot-muu",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "description": "独立的 DSH QQ 桌宠助手插件：统一记忆库/印象卡、人格注入、表情包视觉打标、三形态桌宠+公网受限链接、逐帧视频流水线、B站运营（自持底盘，零 @zaofan 依赖）",
   "type": "module",
   "main": "./entry.js",
@@ -37,24 +37,46 @@
     "package.json",
     "settings-host.js",
     "voice-convert.mjs",
+
     "dist/**",
-    "!dist/_backup*/**",
-    "!dist/**/*.bak*",
-    "!dist/**/*.map",
     "client/**",
-    "config/modules.json",
+
+    "config/**",
+    "!config/fan/**",
+    "!config/episodes/**",
+    "!config/local-python.json",
+    "!config/models.registry.json",
+    "!config/portrait-cards.json",
+    "!config/**/*.bak*",
+    "!config/**/*.orig-*",
+    "!config/**/*.orig",
+
+  "services/**",
+  "!services/**/*.md",
+  "!services/comfyui/ComfyUI/**",
+    "!services/**/.venv*/**",
+    "!services/**/__pycache__/**",
+    "!services/**/*.pyc",
+    "!services/**/*.bak*",
+    "!services/**/*.orig",
+    "!services/**/*.orig-*",
+    "!services/deveco-proxy/watchdog.log",
+    "!services/gateway/*.pid",
+    "!services/*/state.json",
+    "!services/*/models.json",
+    "!services/*/clients.json",
+
     "scripts/**",
-    "dshqqbot/.qqbot-extensions/**",
-    "!dshqqbot/.qqbot-extensions/vendor/**/node_modules/**",
-    "!dshqqbot/.qqbot-extensions/lib/.pet-form.json",
-    "!dshqqbot/.qqbot-extensions/data/**",
-    "!dshqqbot/.qqbot-extensions/*.json",
-    "dshqqbot/.qqbot-extensions/*.example.json",
-    "!dshqqbot/.qqbot-extensions/**/*.bak*",
-    "!dshqqbot/.qqbot-extensions/**/*.lnk",
     "!scripts/*.bak*",
+    "!scripts/dbg-*",
+    "!scripts/diag-*",
+    "!scripts/e2e-*",
+    "!scripts/verify-*",
+    "!scripts/fix-*",
+    "!scripts/fix_*",
+    "!scripts/probe-*",
+    "!scripts/stelle-*",
     "!scripts/_*",
-    "!scripts/llm-wake-proxy.mjs",
     "!scripts/__pycache__/**",
     "!scripts/**/*.pyc",
     "!scripts/train/**",
@@ -62,15 +84,46 @@
     "!scripts/secure-room/**",
     "!scripts/tests/**",
     "!scripts/private-people*.json",
-    "!dshqqbot/.qqbot-extensions/**/.state/**",
     "!scripts/wx4-*.ps1",
     "!scripts/wx4-*.cmd",
-    "!tmp/**",
-    "!data/**",
     "!scripts/publish-npm.mjs",
+    "!scripts/*.ps1",
+
+    "qqbot-mod/scripts/sd_server.py",
+    "qqbot-mod/scripts/scene_bg.py",
+    "qqbot-mod/scripts/text_render.py",
+    "qqbot-mod/scripts/sticker_label.py",
+    "skills/voice-sing/**",
+    "!skills/voice-sing/**/__pycache__/**",
+    "!skills/voice-sing/**/*.pyc",
+    "!skills/voice-sing/**/*.bak*",
+
+    "dshqqbot/.qqbot-extensions/**",
+    "!dshqqbot/.qqbot-extensions/vendor/**/node_modules/**",
+    "!dshqqbot/.qqbot-extensions/lib/.pet-form.json",
+    "!dshqqbot/.qqbot-extensions/data/**",
+    "!dshqqbot/.qqbot-extensions/archive/**",
+    "!dshqqbot/.qqbot-extensions/*.json",
+    "dshqqbot/.qqbot-extensions/*.example.json",
+    "dshqqbot/.qqbot-extensions/draw-config.example.json",
+    "dshqqbot/.qqbot-extensions/draw-config.json",
+    "!dshqqbot/.qqbot-extensions/**/*.bak*",
+    "!dshqqbot/.qqbot-extensions/**/*.orig",
+    "!dshqqbot/.qqbot-extensions/**/*.orig-*",
+    "!dshqqbot/.qqbot-extensions/**/*.lnk",
+    "!dshqqbot/.qqbot-extensions/**/.state/**",
+
     "docs/RELEASE_CHECKLIST.md",
     "!docs/README.md",
-    "!scripts/*.ps1"
+
+    "!dist/_backup*/**",
+    "!dist/**/*.bak*",
+    "!dist/**/*.map",
+    "!dist/**/*.orig*",
+    "!**/_backup*/**",
+    "!**/*.lnk",
+    "!**/.DS_Store",
+    "!**/Thumbs.db"
   ],
   "dsh": {
     "bundle": {
@@ -84,15 +137,10 @@
       ],
       "immediately": true
     },
-    "engines": {
-      "dsh": ">=0.1.5-rc.2"
-    },
     "manifestVersion": 1
   },
   "dependencies": {
-    "@deepseek-ai/dsh-client-ui-settings": "0.1.7-rc.1",
-    "@deepseek-ai/dsh-client-ui-slots": "0.1.7-rc.1",
-    "@deepseek-ai/schemastery": "3.18.4",
+    "@deepseek-ai/schemastery": "^3.18.4",
     "@tencent-connect/qqbot-connector": "1.2.0",
     "@tencent-connect/qqbot-nodejs": "^1.0.4",
     "js-yaml": "^4.1.0",
@@ -102,7 +150,8 @@
     "silk-wasm": "^3.7.1"
   },
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.5",
+    "dsh": ">=0.1.5-rc.2"
   },
   "keywords": [
     "qqbot",
@@ -130,6 +179,6 @@
     "storage": "node scripts/storage.mjs stats",
     "clean": "node scripts/storage.mjs clean",
     "sync": "node scripts/flows.mjs sync",
-    "selftest": "node scripts/selftest-queue-meme.mjs && node scripts/selftest-safety.mjs && node scripts/selftest-session-continuity.mjs && node scripts/selftest-lifecycle.mjs && node scripts/selftest-ui-contract.mjs && node scripts/selftest-local-pipeline.mjs"
+    "selftest": "node scripts/flows.mjs selftest"
   }
 }

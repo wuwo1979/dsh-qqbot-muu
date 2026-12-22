@@ -11,14 +11,20 @@
  * 为什么限流：视觉推理是 10s 级的重活，群里连发九张图会把队列堵住；
  *   所以每 scope 每分钟最多 maxPerMin 张，超出的这一轮就当没看见（不报错、不排队）。
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { dataRootOf } from '../lib/local-llm.mjs';
-import { describeImage, imageRefsOf } from '../lib/vision.mjs';
+// 同 00-vision：静态 import 的 lib 不会跟着 ?v= 换代，按 mtime 拼版本号才能改完就生效（2026-12-17）
+const VISION_MTIME = (() => {
+  try { return String(Math.round(statSync(fileURLToPath(new URL('../lib/vision.mjs', import.meta.url))).mtimeMs)); }
+  catch { return '0'; }
+})();
+const { describeImage, imageRefsOf } = await import(`../lib/vision.mjs?v=${VISION_MTIME}`);
 
 export const name = 'ac-image-see';
 
-const FALLBACK = { enabled: true, model: 'qwen3-vl:8b', maxPerMin: 3, timeoutMs: 90000 };
+const FALLBACK = { enabled: true, model: 'qwen3-vl:8b', maxPerMin: 3, timeoutMs: 90000, endpoint: 'http://127.0.0.1:11434' };
 // 只有“图片”占位才提示没看清；表情包由入站归一成一句人话，不需要看图
 const IMG_PLACEHOLDER_RE = /(对方发来一张图片|\[图片\]|\[image\])/i;
 
@@ -32,6 +38,9 @@ function readCfg(root) {
       enabled: v.enabled !== false,
       model: String(v.model || FALLBACK.model),
       maxPerMin: Math.max(1, Math.min(6, Number(v.maxPerMin) || FALLBACK.maxPerMin)),
+      // 2026-12-17：00-vision 会带 endpoint，这里原来只传 model 不传 endpoint，
+      // 配了自定义端点时两个钩子会跑到**不同地址**上。统一口径：env > memory-config > 默认。
+      endpoint: String(process.env.QQBOT_VISION_URL || v.endpoint || FALLBACK.endpoint),
       timeoutMs: Math.max(10000, Number(v.timeoutMs) || FALLBACK.timeoutMs),
     };
   } catch { return FALLBACK; }
@@ -81,7 +90,7 @@ export async function onInbound(ctx, next) {
 
     const seen = [];
     for (const ref of refs) {
-      const r = await describeImage(root, ref, { model: cfg.model, timeoutMs: cfg.timeoutMs });
+      const r = await describeImage(root, ref, { model: cfg.model, endpoint: cfg.endpoint, timeoutMs: cfg.timeoutMs });
       if (r.ok && r.text) {
         seen.push(r.text);
         ctx?.logger?.info?.(`[vision] 看懂了（${r.cached ? '缓存' : r.ms + 'ms'}）：${r.text.slice(0, 40)}…`);

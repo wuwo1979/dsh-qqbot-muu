@@ -26,6 +26,7 @@ import {
   spinTruth, rollDice, startSession, finishSession, applyMove, loadStore, saveStore,
   IDLE_MINUTES, idiomCount,
 } from './lib/game-lib.mjs';
+import { createModuleGate } from '../lib/module-gate.mjs';
 
 const TOOL = 'game';
 const KINDS_TIP = 'guess=猜数字 / bomb=数字炸弹 / idiom=成语接龙 / bj=21点 / rps=石头剪刀布 / soup=海龟汤 / story=故事接龙 / quiz=你问我答（后三种会临时叫醒本地模型，玩完自动放显存）';
@@ -59,6 +60,25 @@ export default {
     const dataRoot = dataRootOf(env);
     if (!dataRoot) return { ok: false, msg: '拿不到数据根（env.dataRoot 为空）' };
     const { scope, peerId } = chatKeyOf(env);
+
+    // ── 模块总闸（2026-12-20 U1-GAME）──
+    // 关掉后**不许有新动作**：开局、出招裁决（会推进状态、还可能叫醒本地模型）、
+    // 抽题、掷骰子、看对局，一律明确拒绝并解释去哪里打开。
+    // 但**允许**收摊/清理：那是把已经存在的局面收干净，不是新玩法。
+    //   · end  → 合法收摊（结算并释放）
+    //   · list → 只读，用来让人看见还剩哪些局（不碰状态文件之外的东西）
+    let gate;
+    try { gate = createModuleGate({ dataRoot }); } catch { gate = null; }
+    if (gate && !gate.isOn('games')) {
+      const CLEANUP_OK = new Set(['end', 'list']);
+      if (!CLEANUP_OK.has(action)) {
+        return {
+          ok: false,
+          disabled: true,
+          msg: gate.message('games') + '（关着的时候开局/出招/抽题/掷骰子都不会执行；要收掉旧局可以用 action=end）',
+        };
+      }
+    }
 
     // ── 无状态小游戏 ──
     if (action === 'truth') {

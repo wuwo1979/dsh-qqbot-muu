@@ -8,13 +8,15 @@
 需管理员权限（计划任务以 Highest 运行）。日志: F:\\qqbot\\logs\\standby-purge.log
 用法: python purge-standby.py [--quiet] [--min-gb 4]
 """
+from pathlib import Path
 import ctypes
 import os
 import sys
 import time
 from ctypes import wintypes
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
-LOG = r"F:\qqbot\logs\standby-purge.log"
+LOG = str(REPO / "logs" / "standby-purge.log")
 STATUS_SUCCESS = 0
 MB = 1048576.0
 

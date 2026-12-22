@@ -28,8 +28,33 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# 真实身份信息黑名单：主人本名/网名/协助者 QQ 等，旁白里一律不许出现
-BANNED_LITERALS = ["张毅权", "木囿", "启星", "2905608061"]
+# 真实身份信息黑名单：主人本名/网名/协助者 QQ 等，旁白里一律不许出现。
+# 2026-12-22：名单不再写死在源码里（会连同脚本一起进 npm 包 / 仓库）。
+# 从本机 secrets/privacy-blocklist.json 读（该文件永不进仓库/包），
+# 也可用环境变量 QQBOT_LINT_BANNED（逗号/分号/换行分隔）临时补充。
+def _load_banned_literals():
+    vals = []
+    p = os.path.join(ROOT, "secrets", "privacy-blocklist.json")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        for key in ("names", "accounts", "extra"):
+            for x in (j.get(key) or []):
+                s = str(x).strip()
+                if len(s) >= 2:
+                    vals.append(s)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print("[script-lint] 读不了 %s: %s（真名检查不完整）" % (p, e), file=sys.stderr)
+    for s in re.split(r"[,，;；\n]+", os.environ.get("QQBOT_LINT_BANNED", "")):
+        s = s.strip()
+        if s:
+            vals.append(s)
+    return sorted(set(vals))
+
+
+BANNED_LITERALS = _load_banned_literals()
 BANNED_PATTERNS = [
     (re.compile(r"\b\d{5,11}\b"), "疑似 QQ 号/手机号（纯数字 5~11 位）"),
     (re.compile(r"[一-龥]{2,4}(?:省|市|区|县)[一-龥]{2,6}(?:路|街|巷|号)"), "疑似具体住址"),

@@ -1,4 +1,6 @@
 # Waits for a UAC consent prompt (consent.exe) then presses ENTER to approve it.
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 Add-Type @"
 using System; using System.Runtime.InteropServices;
 public class KBY {
@@ -6,7 +8,7 @@ public class KBY {
   public static void Tap(byte vk) { keybd_event(vk,0,0,IntPtr.Zero); System.Threading.Thread.Sleep(90); keybd_event(vk,0,2,IntPtr.Zero); }
 }
 "@
-$out = 'F:\qqbot\logs\uac.log'
+$out = "$QQBOT_ROOT\logs\uac.log"
 $deadline = (Get-Date).AddSeconds(30)
 while ((Get-Date) -lt $deadline) {
   $c = Get-Process consent -ErrorAction SilentlyContinue

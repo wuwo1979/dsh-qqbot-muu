@@ -1,7 +1,9 @@
-﻿$ErrorActionPreference = 'Continue'
-$root = 'F:\qqbot\queue'
-$alive = 'F:\qqbot\logs\agent-alive.txt'
-function L($m) { Add-Content -LiteralPath 'F:\qqbot\logs\agent.log' -Value ((Get-Date).ToString('HH:mm:ss') + " " + $m) -Encoding UTF8 }
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+$ErrorActionPreference = 'Continue'
+$root = "$QQBOT_ROOT\queue"
+$alive = "$QQBOT_ROOT\logs\agent-alive.txt"
+function L($m) { Add-Content -LiteralPath "$QQBOT_ROOT\logs\agent.log" -Value ((Get-Date).ToString('HH:mm:ss') + " " + $m) -Encoding UTF8 }
 L ("agent start pid " + $PID)
 $id = (New-Object System.Security.Principal.WindowsIdentity).Name
 L ("identity: " + $id + " elevated=" + (New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator))
@@ -14,12 +16,12 @@ while ($true) {
   foreach ($f in $files) {
     $tag = $f.BaseName
     L ("run " + $f.Name)
-    $outLog = 'F:\qqbot\logs\queue-' + $tag + '.log'
+    $outLog = "$QQBOT_ROOT\logs\queue-" + $tag + '.log'
     try {
       & powershell -NoProfile -ExecutionPolicy Bypass -File $f.FullName *>&1 | ForEach-Object { Add-Content -LiteralPath $outLog -Value $_ -Encoding UTF8 }
       L ("done " + $f.Name)
     } catch { L ("ERR " + $f.Name + ": " + $_.Exception.Message) }
-    Move-Item -LiteralPath $f.FullName -Destination ('F:\qqbot\queue\done\' + $f.Name) -Force
+    Move-Item -LiteralPath $f.FullName -Destination ("$QQBOT_ROOT\queue\done\" + $f.Name) -Force
   }
   Start-Sleep -Milliseconds 900
 }

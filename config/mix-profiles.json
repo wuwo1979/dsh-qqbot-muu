@@ -1,0 +1,23 @@
+{
+  "_doc": "混音参数表（唯一口径）。唱歌与短片共用一套 schema，不再各脚本里写死数字。单位：LUFS/TP 为 dB，gain 为 dB，比例无量纲。改这里的值就行，别再改代码。",
+  "_schema": {
+    "vocal": {"target_lufs": "人声响度目标", "true_peak": "峰值上限", "lra": "响度范围", "eq_highpass_hz": "去低频泥的 HPF", "deess": "齿音抑制强度 0~1", "compression": "压缩器 0~1（轻）"},
+    "music": {"target_lufs": "垫底音乐响度", "gain_db": "相对人声的额外增益", "ducking_ratio": "sidechain 压缩比", "ducking_depth_db": "人声出现时想把伴奏压低多少 dB（门限由它反推）", "ducking_attack_ms": "", "ducking_release_ms": ""},
+    "master": {"target_lufs": "成片整体", "true_peak": "", "sample_rate": "输出采样率", "fade_in_s": "", "fade_out_s": ""},
+    "voice": {"ref": "参考音/音色（统一音色看这个）", "pitch": "半音；singing 段写 auto 表示试听版由 --style 决定", "speed": ""}
+  },
+  "video": {
+    "name": "短片旁白（小蓝旁白 + 水下垫底）",
+    "voice": {"ref": "zh_female", "speed": 1.0, "pitch": 0},
+    "vocal": {"target_lufs": -16.0, "true_peak": -1.5, "lra": 11, "eq_highpass_hz": 80, "deess": 0.3, "compression": 0.2},
+    "music": {"target_lufs": -38.0, "gain_db": 0.0, "ducking_ratio": 4.0, "ducking_depth_db": 4.0, "ducking_attack_ms": 30, "ducking_release_ms": 350},
+    "master": {"target_lufs": -16.0, "true_peak": -1.5, "sample_rate": 48000, "fade_in_s": 0.6, "fade_out_s": 0.8}
+  },
+  "singing": {
+    "name": "唱歌（拆轨 + RVC 换声 + 伴奏垫底）",
+    "voice": {"ref": "luomi", "pitch": "auto", "speed": 1.0, "formant_shift": 0.0, "sample_rate": 48000},
+    "vocal": {"target_lufs": -15.0, "true_peak": -1.5, "lra": 9, "eq_highpass_hz": 90, "deess": 0.4, "compression": 0.35},
+    "music": {"target_lufs": -21.0, "gain_db": 0.0, "ducking_ratio": 2.5, "ducking_depth_db": 2.5, "ducking_attack_ms": 25, "ducking_release_ms": 250},
+    "master": {"target_lufs": -15.0, "true_peak": -1.5, "sample_rate": 48000, "fade_in_s": 0.0, "fade_out_s": 1.5}
+  }
+}

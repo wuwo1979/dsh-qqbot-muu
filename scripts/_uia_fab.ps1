@@ -1,6 +1,8 @@
 # Elevated: physically click the FAB (+), then dump popup menu tree
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-uia.log'
+$log = "$QQBOT_ROOT\logs\fc-uia.log"
 function L($m) { $n = (Get-Date).ToString('HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$n] " + $m) -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 L "===== FAB CLICK START ====="
@@ -44,7 +46,7 @@ try {
   $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)
-  $fn = "F:\qqbot\logs\shots\fab-" + (Get-Date -Format 'HHmmss') + ".png"
+  $fn = "$QQBOT_ROOT\logs\shots\fab-" + (Get-Date -Format 'HHmmss') + ".png"
   $bmp.Save($fn, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
   L ("shot -> " + $fn)
 } catch { L "shot fail: $($_.Exception.Message)" }

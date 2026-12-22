@@ -1,11 +1,12 @@
 """Generate images / video through the qqbot ComfyUI instance (port 8191).
 
 Usage:
-  python comfy_gen.py image  --prompt "..." --width 768 --height 768 --steps 4 --out F:/qqbot/media/samples/x.png
-  python comfy_gen.py video  --prompt "..." --width 832 --height 480 --length 49 --steps 30 --out F:/qqbot/media/samples/x.mp4
+  python comfy_gen.py image  --prompt "..." --width 768 --height 768 --steps 4 --out media/samples/x.png
+  python comfy_gen.py video  --prompt "..." --width 832 --height 480 --length 49 --steps 30 --out media/samples/x.mp4
 
 Prints one JSON line with real measured numbers (bytes / seconds / peak VRAM).
 """
+from pathlib import Path
 import argparse
 import json
 import os
@@ -16,8 +17,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
-FFMPEG = r"F:\qqbot\bin\ffmpeg\ffmpeg.exe"
+FFMPEG = str(REPO / "bin" / "ffmpeg" / "ffmpeg.exe")
 HOST = "127.0.0.1"
 PORT = int(__import__("os").environ.get("COMFY_PORT", "8191"))
 

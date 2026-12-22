@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import statistics
 import subprocess
@@ -25,7 +26,7 @@ import threading
 import time
 import urllib.request
 
-ROOT = r"F:\qqbot"
+ROOT = str(Path(__file__).resolve().parent.parent)  # 2026-12-19: 从脚本位置推仓库根，换盘也不会断
 ENGINE = os.environ.get("STRATA_URL", "http://127.0.0.1:8180")
 MODEL = os.environ.get("STRATA_MODEL", "qwen4-35b-a3b-ud-fast")
 LOG = os.path.join(ROOT, "logs", "strata-qwen4-ud.log")

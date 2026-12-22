@@ -3,10 +3,17 @@ REM ============================================================================
 REM  One-click repair: FanControl autostart + QQ boot/sleep tasks + ISLC
 REM  2026-12-01 rewritten (the old file was 283 bytes of NUL and did nothing).
 REM  Needs Administrator: it will re-launch itself elevated (UAC).
-REM  Log: F:\qqbot\logs\fan-tasks-repair.log
+REM  Log: %QQBOT_ROOT%\logs\fan-tasks-repair.log
 REM ============================================================================
 setlocal
-set "LOG=F:\qqbot\logs\fan-tasks-repair.log"
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
+REM 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+if not defined QQBOT_PY if exist "%QQBOT_ROOT%\.venv-draw\Scripts\python.exe" set "QQBOT_PY=%QQBOT_ROOT%\.venv-draw\Scripts\python.exe"
+if not defined QQBOT_PY set "QQBOT_PY=python"
+
+set "LOG=%QQBOT_ROOT%\logs\fan-tasks-repair.log"
 
 net session >nul 2>&1
 if not "%errorlevel%"=="0" (
@@ -18,13 +25,13 @@ if not "%errorlevel%"=="0" (
 echo ==== start %DATE% %TIME% ==== >> "%LOG%"
 
 echo [1] register FanControlQuiet / ISLC / QQ tasks >> "%LOG%"
-powershell -NoProfile -ExecutionPolicy Bypass -File "F:\qqbot\scripts\fix_admin_tasks.ps1" >> "%LOG%" 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -File "%QQBOT_ROOT%\scripts\fix_admin_tasks.ps1" >> "%LOG%" 2>&1
 
 echo [2] restore fan curve (GPU only) >> "%LOG%"
-if exist "E:\Anaconda\envs\ai25\python.exe" (
-  "E:\Anaconda\envs\ai25\python.exe" "F:\qqbot\scripts\fan_restore_manual.py" >> "%LOG%" 2>&1
+if exist "%QQBOT_PY%" (
+  "%QQBOT_PY%" "%QQBOT_ROOT%\scripts\fan_restore_manual.py" >> "%LOG%" 2>&1
 ) else (
-  echo skip: E:\Anaconda\envs\ai25\python.exe not found >> "%LOG%"
+  echo skip: %QQBOT_PY% not found >> "%LOG%"
 )
 
 echo [3] make sure FanControl is running >> "%LOG%"

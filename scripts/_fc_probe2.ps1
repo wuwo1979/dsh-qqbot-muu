@@ -1,5 +1,7 @@
-﻿$ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-probe.log'
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+$ErrorActionPreference = 'Continue'
+$log = "$QQBOT_ROOT\logs\fc-probe.log"
 function L($m) { $n = (Get-Date).ToString('HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$n] " + $m) -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 L "===== PROBE2 START ====="
@@ -38,7 +40,7 @@ L ("pid " + $p.Id)
 $main = $null
 foreach ($w in [W10]::Ls([uint32]$p.Id)) { L ("  win: " + $w); $parts = $w.Split('|'); if ($parts[3] -like 'Fan Control V*') { $main = [IntPtr]::new([int64]$parts[0]) } }
 if (-not $main) { L "no main"; exit }
-try { [W10]::Shot($main, "F:\qqbot\logs\shots\pw-" + (Get-Date -Format 'HHmmss') + ".png"); L "printwindow ok" } catch { L ("shot fail " + $_.Exception.Message) }
+try { [W10]::Shot($main, "$QQBOT_ROOT\logs\shots\pw-" + (Get-Date -Format 'HHmmss') + ".png"); L "printwindow ok" } catch { L ("shot fail " + $_.Exception.Message) }
 $root = $AE::FromHandle($main)
 $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 L ("descendants: " + $all.Count)

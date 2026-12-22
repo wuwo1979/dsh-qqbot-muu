@@ -40,11 +40,13 @@ param(
     [switch]$NoUnlockTrigger,
     [int]$BootWaitTimeoutSec = 2700
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 
 $ErrorActionPreference = 'Continue'
 
 # ------------------------------------------------------------------ 常量 / 日志
-$QQROOT = 'F:\qqbot'
+$QQROOT = "$QQBOT_ROOT"
 $SCRIPTS = Join-Path $QQROOT 'scripts'
 $LOGDIR = Join-Path $QQROOT 'logs'
 $LOGFILE = Join-Path $LOGDIR 'fix-schedule.log'

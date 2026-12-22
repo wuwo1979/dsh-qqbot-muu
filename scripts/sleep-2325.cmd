@@ -1,33 +1,56 @@
 @echo off
 REM ============================================================
-REM  23:25 ¶¨Ê±ĞİÃß£¨S4 hibernate£©
-REM  ¼Æ»®ÈÎÎñ£ºQQSleep2325£¨Ã¿Ìì 23:25£¬Ö÷Ìå=µ±Ç°ÓÃ»§ InteractiveToken£©
+REM  23:25 Ê±ß£S4 hibernate
+REM  Æ»QQSleep2325Ã¿ 23:25=Ç°Ã» InteractiveToken
 REM  Exception: no hibernate on Fri(5)/Sat(6) -- dorm keeps power on weekend nights.
 REM
-REM  ÎªÊ²Ã´ÊÇ shutdown /h ¶ø²»ÊÇ /s£º
-REM    /s ×ß S5 ÍêÈ«¹Ø»ú¡£S5 ÏÂÖ÷°åÖ»±£Áô 5VSB£¬Windows µÄ»½ĞÑ¶¨Ê±Æ÷
-REM    £¨WakeToRun / powercfg /waketimers£©¸ù±¾²»»á±»Ö´ĞĞ£¬»úÆ÷Ö»ÄÜ¿¿
-REM    BIOS µÄ RTC ÄÖÖÓ¿ª»ú£»¶ø BIOS µÄ alarm Ã»·¨´ÓÏµÍ³Àï¸Ä¡£
-REM    ÓÃ S4 ĞİÃß£ºÄÚ´æ¾µÏñĞ´½ø hiberfil.sys£¬µçÔ´¹ÜÀíÈÔÈ»¡°»î×Å¡±£¬
-REM    ACPI µÄ»½ĞÑ¶¨Ê±Æ÷ÄÜ°Ñ»úÆ÷À­ÆğÀ´£¬07:30 µÄ QQBootWake ²ÅÄÜ
-REM    ×Ô¼ºĞÑ¹ıÀ´½Ó×ÅÅÜ¿ª»úÈÎÎñ¡£
+REM  ÎªÊ²Ã´ shutdown /h  /s
+REM    /s  S5 È«Ø»S5 Ö» 5VSBWindows Ä»Ñ¶Ê±
+REM    WakeToRun / powercfg /waketimersá±»Ö´Ğ£Ö»Ü¿
+REM    BIOS  RTC Ó¿ BIOS  alarm Ã»ÏµÍ³Ä¡
+REM     S4 ß£Ú´æ¾µĞ´ hiberfil.sysÔ´È»Å¡
+REM    ACPI Ä»Ñ¶Ê±Ü°Ñ»07:30  QQBootWake 
+REM    Ô¼Ñ¹Ü¿
 REM
-REM  Ç°ÖÃÌõ¼ş£¨ÓÉ install-schedule-tasks.ps1 ×öÒ»´Î£©£º
-REM    powercfg /hibernate on      -> Éú³É C:\hiberfil.sys£¬/h ²Å¿ÉÓÃ
-REM    powercfg RTCWAKE = 1        -> ÔÊĞí»½ĞÑ¶¨Ê±Æ÷£¨½»Á÷µç£©
+REM  Ç° install-schedule-tasks.ps1 Ò»Î£
+REM    powercfg /hibernate on      ->  C:\hiberfil.sys/h Å¿
+REM    powercfg RTCWAKE = 1        -> Ñ¶Ê±ç£©
 REM
-REM  ÍË³öÂë£º0 Õı³££¨S4 Ö®ºó½Å±¾Î²²¿Ò»°ãÅÜ²»µ½£¬ÊôÕı³£ÏÖÏó£©
+REM  Ë³ë£º0 S4 Ö®Å±Î²Ò»Ü²
 REM ============================================================
 setlocal
-set "LOG=F:\qqbot\logs\sleep.log"
-if not exist "F:\qqbot\logs" mkdir "F:\qqbot\logs" >nul 2>&1
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
+set "LOG=%QQBOT_ROOT%\logs\sleep.log"
+if not exist "%QQBOT_ROOT%\logs" mkdir "%QQBOT_ROOT%\logs" >nul 2>&1
 
 call :log "================ SLEEP 23:25 begin ================"
 call :log "host=%COMPUTERNAME% user=%USERNAME%"
-REM ---- Ê±¼ä´°ÊØÎÀ£¨2026-11-26 ¸´ÅÌĞÂÔö£©----------------------------------
-REM  ÈÎÎñ´ø StartWhenAvailable=true Ê±£¬´í¹ıµÄ 23:25 »áÔÚÏÂ´Î¿ª»úºó²¹ÅÜ£»
-REM  Ã»ÓĞÕâ²ãÊØÎÀ£¬ÔçÉÏ¿ª»ú¾Í»á±»Ö±½ÓĞİÃßµô£¨½ñÌìµÄ¿Ó£©¡£
-REM  Ö»ÔÊĞí 23 µãÖ´ĞĞ£»ÒªÊÖ¶¯²âÊÔ¾Í½¨ F:\qqbot\data\sleep-allow-anytime.flag
+REM ---- one-night skip flag (2026-12-16) -----------------------------------
+REM  The 23:20 reminder window has a "skip tonight" button; it writes
+REM  %QQBOT_ROOT%\data\sleep-skip-tonight.flag whose content is yyyy-MM-dd.
+REM  Only a flag whose date equals today skips tonight; the flag is deleted
+REM  once consumed, so tomorrow's 23:25 hibernate behaves as usual.
+set "SKIPFLAG=%QQBOT_ROOT%\data\sleep-skip-tonight.flag"
+if not exist "%SKIPFLAG%" goto :skip_check_done
+set "TODAY="
+for /f "usebackq delims=" %%d in (`powershell -NoProfile -Command "(Get-Date).ToString('yyyy-MM-dd')"`) do set "TODAY=%%d"
+set "FLAGDATE="
+set /p FLAGDATE=<"%SKIPFLAG%"
+if not "%FLAGDATE%"=="%TODAY%" goto :skip_flag_stale
+call :log "SKIP: user chose skip tonight at 23:20 reminder (flag=%FLAGDATE%)"
+del "%SKIPFLAG%" >nul 2>&1
+call :log "================ SLEEP 23:25 skip ================"
+endlocal & exit /b 0
+:skip_flag_stale
+call :log "stale skip flag ignored and removed (flag=%FLAGDATE% today=%TODAY%)"
+del "%SKIPFLAG%" >nul 2>&1
+:skip_check_done
+REM ---- Ê±ä´°2026-11-26 ----------------------------------
+REM   StartWhenAvailable=true Ê± 23:25 Â´Î¿Ü£
+REM  Ã»Ï¿Í»á±»Ö±ßµÄ¿Ó£
+REM  Ö» 23 Ö´Ğ£ÒªÖ¶Ô¾Í½ %QQBOT_ROOT%\data\sleep-allow-anytime.flag
 REM ---- weekend skip (2026-11-27): no hibernate on Fri/Sat nights --------------
 REM  Dorm power stays on Fri/Sat; keep the box awake for long model jobs.
 REM  Sun..Thu unchanged: 23:25 -> S4, 07:30 QQBootWake.
@@ -40,29 +63,29 @@ for /f "tokens=1,2 delims= " %%h in ("%HD%") do (
     set "DOW=%%i"
 )
 call :log "hour=%HH% dow=%DOW% (0=Sun 5=Fri 6=Sat) allowed=23, skip=5/6"
-if exist "F:\qqbot\data\sleep-allow-anytime.flag" (
+if exist "%QQBOT_ROOT%\data\sleep-allow-anytime.flag" (
     call :log "override flag present -> ignore time window"
     goto :do_sleep
 )
 if "%DOW%"=="5" (
-    call :log "SKIP weekend: ÖÜÎåËŞÉá²»¶Ïµç£¬²»×Ô¶¯ĞİÃß"
+    call :log "SKIP weekend: á²»Ïµç£¬Ô¶"
     call :log "================ SLEEP 23:25 skip ================"
     endlocal & exit /b 0
 )
 if "%DOW%"=="6" (
-    call :log "SKIP weekend: ÖÜÁùËŞÉá²»¶Ïµç£¬²»×Ô¶¯ĞİÃß"
+    call :log "SKIP weekend: á²»Ïµç£¬Ô¶"
     call :log "================ SLEEP 23:25 skip ================"
     endlocal & exit /b 0
 )
 if "%HH%"=="23" goto :do_sleep
-call :log "SKIP out-of-window: ²»ÔÚ 23 µã£¬¾Ü¾øĞİÃß£¨·ÀÖ¹²¹ÅÜ°Ñ°×ÌìĞİÃßµô£©"
+call :log "SKIP out-of-window:  23 ã£¬Ü¾ß£Ö¹Ü°Ñ°ßµ"
 call :log "================ SLEEP 23:25 skip ================"
 endlocal & exit /b 0
 
 :do_sleep
 call :log "action=shutdown /h /f  (S4 hibernate; wake timer QQBootWake 07:30)"
 
-REM ÏÈÂäÈÕÖ¾ÔÙĞİÃß£º½øÁË S4 Ö®ºóÏÂÃæÕâĞĞ²»Ò»¶¨Ğ´µÃÍê£¬ÊôÕı³£
+REM Ö¾ß£ S4 Ö®Ğ²Ò»Ğ´ê£¬
 call :log "requesting hibernate now"
 shutdown /h /f
 set "RC=%errorlevel%"

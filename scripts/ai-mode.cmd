@@ -1,6 +1,13 @@
 @echo off
-REM 本地算力总开关：ai-mode status ^| hybrid ^| local ^| lite ^| restart
+REM 芸兀ai-mode status ^| hybrid ^| local ^| lite ^| restart
 setlocal
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
+REM 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+if not defined QQBOT_PY if exist "%QQBOT_ROOT%\.venv-draw\Scripts\python.exe" set "QQBOT_PY=%QQBOT_ROOT%\.venv-draw\Scripts\python.exe"
+if not defined QQBOT_PY set "QQBOT_PY=python"
+
 set PYTHONIOENCODING=utf-8
-"E:\Anaconda\envs\ai25\python.exe" F:\qqbot\scripts\ai-mode.py %*
+"%QQBOT_PY%" %QQBOT_ROOT%\scripts\ai-mode.py %*
 endlocal

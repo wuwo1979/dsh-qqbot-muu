@@ -1,6 +1,8 @@
 # Elevated: click the "+" button in the Curves section, dump dialog tree + screenshot
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 $ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\fc-uia.log'
+$log = "$QQBOT_ROOT\logs\fc-uia.log"
 function L($m) { $n = (Get-Date).ToString('HH:mm:ss'); Add-Content -LiteralPath $log -Value ("[$n] " + $m) -Encoding UTF8 }
 trap { L ("TRAP: " + $_.Exception.Message); exit 1 }
 L "===== CLICK CURVE START ====="
@@ -33,8 +35,8 @@ try {
   $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)
-  New-Item -ItemType Directory -Force -Path 'F:\qqbot\logs\shots' | Out-Null
-  $fn = "F:\qqbot\logs\shots\curve-add-" + (Get-Date -Format 'HHmmss') + ".png"
+  New-Item -ItemType Directory -Force -Path "$QQBOT_ROOT\logs\shots" | Out-Null
+  $fn = "$QQBOT_ROOT\logs\shots\curve-add-" + (Get-Date -Format 'HHmmss') + ".png"
   $bmp.Save($fn, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
   L ("shot -> " + $fn)
 } catch { L "shot fail: $($_.Exception.Message)" }

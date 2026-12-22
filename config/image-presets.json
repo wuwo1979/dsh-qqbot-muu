@@ -1,0 +1,30 @@
+{
+  "_doc": "生图固定方案：把认可的样张参数钉死（模型/分辨率/种子/提示词/后处理），下次同一条命令可复现。",
+  "style_anchor": "Render everything in a highly atmospheric and cinematic anime style with delicate thin clean lineart, crisp cel shading, and fine linework on both the character and the background.",
+  "character": "A young whale girl with long wavy deep blue-purple hair and violet eyes, a white frilled headband with a large navy bow, cream white frills and a navy dress.",
+  "presets": {
+    "rooftop-dusk-1536": {
+      "model": "krea2", "width": 1536, "height": 864, "seed": 2026121302,
+      "prompt": "{anchor} {character} She stands at the edge of a rooftop at dusk above a neon-lit city, looking back over her shoulder, wind lifting her hair, warm sunset rim light, city lights below, individual hair strands catching the light, a soft highlight in her eyes.",
+      "post": "none",
+      "sample": "out/samples/2026-12-13/krea2-sample-1536.png"
+    },
+    "rooftop-dusk-2k": {
+      "model": "krea2", "width": 2304, "height": 1296, "seed": 2026121302,
+      "base": "rooftop-dusk-1536", "init": "out/samples/2026-12-13/_upscaled.png",
+      "denoise": 0.35,
+      "post": "lanczos-1.5 + img2img 0.35",
+      "sample": "out/samples/2026-12-13/krea2-sample-2k.png"
+    },
+    "night-room-1024": {
+      "model": "krea2", "width": 1024, "height": 1024, "seed": 2026121301,
+      "prompt": "{anchor} {character} She sits at a wooden desk at night, leaning on one hand toward a glowing monitor showing pale chat bubbles, a warm amber desk lamp behind her, cream white frills catching the lamp light.",
+      "sample": "out/samples/2026-12-13/krea2-test-01.png"
+    },
+    "shallow-water-portrait": {
+      "model": "krea2", "width": 1024, "height": 1536, "seed": 2026121305,
+      "prompt": "{anchor} {character} She stands in shallow water at night, dress hem soaked, a huge dark whale tail rising behind her, moonlight and teal bioluminescence on the water, cold rim light on her hair.",
+      "sample": "out/samples/2026-12-13/krea2-portrait-1024x1536.png"
+    }
+  }
+}

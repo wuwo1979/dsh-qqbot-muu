@@ -1,18 +1,22 @@
-# strata-bench.ps1 -- measure prefill / decode of a Strata profile on this box.
+﻿# strata-bench.ps1 -- measure prefill / decode of a Strata profile on this box.
 # ASCII only: PowerShell 5 reads .ps1 in the OEM codepage, non-ASCII literals break parsing.
 # Usage: powershell -NoProfile -File F:\qqbot\scripts\strata-bench.ps1 -Profile <json> -Tag A
 param(
-  [string]$Profile = "F:\qqbot\services\compute\strata-qwen4-ud-fast.json",
+  [string]$Profile = "",
   [string]$Tag = "A",
   [int[]]$Tokens = @(4000, 32000, 120000),
   [switch]$SkipPrefill
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+# param() 里拿不到 $QQBOT_ROOT，默认值在这里补
+if (-not $Profile) { $Profile = "$QQBOT_ROOT\services\compute\strata-qwen4-ud-fast.json" }
 $ErrorActionPreference = "Stop"
 $Root = "C:\Users\Administrator\AppData\Local\Strata\components\control\0.1.74.4"
 $Py   = Join-Path $Root "python\python.exe"
 $Sp   = Join-Path $Root "strata.py"
-$Log  = "F:\qqbot\logs\strata-qwen4-ud.log"
-$Out  = "F:\qqbot\logs\bench-$Tag.json"
+$Log  = "$QQBOT_ROOT\logs\strata-qwen4-ud.log"
+$Out  = "$QQBOT_ROOT\logs\bench-$Tag.json"
 $Tmp  = Join-Path $env:TEMP "strata-bench-prompt.json"
 $Unit = "The quick brown fox jumps over the lazy dog while the benchmark reads a long prompt. "
 

@@ -21,6 +21,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,7 +30,24 @@ from pathlib import Path
 # 以前这里写死 F:\qqbot，仓库一搬家音色/ffmpeg/权重全断。
 REPO = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
-FFMPEG = REPO / ".venv-draw" / "Lib" / "site-packages" / "imageio_ffmpeg" / "binaries" / "ffmpeg-win-x86_64-v7.1.exe"
+# 2026-12-22：不再写死 imageio-ffmpeg 的版本文件名；顺序同 common.find_ffmpeg / Node 侧。
+_FF_DIR = REPO / ".venv-draw" / "Lib" / "site-packages" / "imageio_ffmpeg" / "binaries"
+def _resolve_ffmpeg() -> Path:
+    for c in (os.environ.get("VOICE_SING_FFMPEG"), os.environ.get("FFMPEG_BIN")):
+        if c and os.path.isfile(c):
+            return Path(c)
+    exact = _FF_DIR / "ffmpeg-win-x86_64-v7.1.exe"
+    if exact.exists():
+        return exact
+    try:
+        hits = sorted(p for p in _FF_DIR.glob("ffmpeg*") if p.is_file())
+        if hits:
+            return hits[-1]
+    except Exception:  # noqa: BLE001
+        pass
+    w = shutil.which("ffmpeg")
+    return Path(w) if w else exact
+FFMPEG = _resolve_ffmpeg()
 ASSETS = REPO / ".models" / "rvc-assets"
 TORCH_HOME = REPO / "tmp" / "torch-home"
 HF_HOME = REPO / "tmp" / "hf-cache"
@@ -67,7 +85,10 @@ def to_wav(src: Path, dst: Path, sr=44100, mono=True):
     subprocess.run([str(c) for c in cmd], check=True, stdin=subprocess.DEVNULL)
 
 
-PROBE_LOG = REPO / "tmp" / "sing-probe.log"
+# ★ S6 · 2026-12-21：以前和 sing.py 共用固定文件 tmp/sing-probe.log。
+#   嵌套调用时（sing.py 起 demo_pipeline.py，两边都要探时长）后手会把前手的日志截断；
+#   两个任务并发更乱。改成进程私有文件名，用完即删。
+PROBE_LOG = REPO / "tmp" / f"sing-probe-{os.getpid()}.log"
 
 
 def probe_seconds(path: Path) -> float:
@@ -80,6 +101,11 @@ def probe_seconds(path: Path) -> float:
         text = PROBE_LOG.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return 0.0
+    finally:
+        try:
+            PROBE_LOG.unlink()
+        except OSError:
+            pass
     for line in text.splitlines():
         if "Duration:" in line:
             hh, mm, ss = line.split("Duration:")[1].split(",")[0].strip().split(":")
@@ -91,7 +117,9 @@ def estimate_shift(vocals: Path, target_hz: float, lo: int, hi: int) -> tuple:
     """用 yin 估原曲人声的中位基频，算出「往目标基频靠」需要几个半音。
 
     RVC 只移调、不搬共振峰，所以升得越多越尖——这里把上限定死，宁可不那么童。
-    返回 (半音, 原曲中位 Hz)；估不出来就 (0, 0)。
+    返回 (半音, 原曲中位 Hz)。
+    估不出来/样本太少返回 **(None, 0.0)**：None 是"没把握"，调用方必须回落档位固定值
+    并明说（不能当成 0 半音——那是"算出来就该不动"，两回事）。
     """
     try:
         import numpy as np
@@ -100,13 +128,72 @@ def estimate_shift(vocals: Path, target_hz: float, lo: int, hi: int) -> tuple:
         f0 = librosa.yin(y, fmin=80, fmax=800, sr=sr)
         f0 = f0[np.isfinite(f0) & (f0 > 80) & (f0 < 800)]
         if f0.size < 50:
-            return 0, 0.0
+            # ★ S7：以前这里返回 (0, 0.0)，调用方当成"算出来就是 0 半音"，
+            #   于是既不打日志也不留痕 —— 纯噪声/纯伴奏的音频会被静默判成"不用移调"。
+            #   样本点太少等于没估准，统一按 (None, 0.0) 报"没把握"。
+            print(f"  [auto-pitch] 可用的音高样本只有 {f0.size} 个（<50），当没估准处理")
+            return None, 0.0
         med = float(np.median(f0))
         shift = 12.0 * math.log2(target_hz / med)
         return int(max(lo, min(hi, round(shift)))), med
     except Exception as exc:  # noqa: BLE001
         print(f"  [auto-pitch] 估音高失败（{type(exc).__name__}: {exc}），回落固定半音")
         return None, 0.0
+
+
+def resolve_pitch(vocals: Path, auto_pitch: float, lo: int, hi: int) -> tuple:
+    """决定这次换声用几个半音，并说清这个数是**怎么来的**。
+
+    返回 (半音 or None, pitchSource)。pitchSource 取值：
+      "auto"     半音是按原曲中位基频算出来的；
+      "fallback" 想按原曲算但没估准 —— 调用方回落档位固定值，**并且必须说出来**；
+      "fixed"    本来就没开自动音高。
+
+    以前这段逻辑内联在 main() 里，估不准时一行日志都没有，
+    听感不对根本查不出是"算歪了"还是"本来就该这么高"。
+    """
+    if not (auto_pitch and auto_pitch > 0):
+        return None, "fixed"
+    shift, med_hz = estimate_shift(vocals, auto_pitch, lo, hi)
+    if shift is not None:
+        print(f"  自动音高：原曲人声中位 {med_hz:.0f}Hz → 目标 {auto_pitch:.0f}Hz"
+              f" = {shift:+d} 半音（夹在 {lo:+d}~{hi:+d}）", flush=True)
+        return shift, "auto"
+    print("  ! 自动音高没估准，这张按档位固定 pitch 处理"
+          "（不是按原曲算出来的，听感偏了先怀疑这里）", flush=True)
+    return None, "fallback"
+
+
+def pick_vocal_window(vocals: Path, seconds: int) -> float:
+    """挑人声最足的一段：按秒算 RMS，滑窗求和取最大。挑不出来返回 0。
+
+    以前默认从 0 秒切，碰到长前奏整条语音条全是伴奏（2026-12-18 爸爸点名的问题）。
+    """
+    try:
+        import numpy as np
+        import librosa
+        y, sr = librosa.load(str(vocals), sr=8000, mono=True)
+        if y.size == 0:
+            return 0.0
+        rms = librosa.feature.rms(y=y, frame_length=sr, hop_length=sr)[0]
+        frames = len(rms)
+        k = min(int(seconds), frames)
+        if k <= 0 or frames <= k:
+            return 0.0
+        sums = np.convolve(rms, np.ones(k, dtype=float), mode="valid")
+        return float(int(np.argmax(sums)))
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [segment] 自动选段失败（{type(exc).__name__}: {exc}），从 0 开始", flush=True)
+        return 0.0
+
+
+def trim_audio(src: Path, dst: Path, start: float, seconds: int) -> bool:
+    cmd = [str(FFMPEG), "-y", "-hide_banner", "-loglevel", "error",
+           "-ss", f"{start:.3f}", "-i", str(src), "-t", str(seconds),
+           "-ar", "44100", "-c:a", "pcm_s16le", str(dst)]
+    cp = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return cp.returncode == 0 and dst.exists()
 
 
 def _write_report(args, work, pitches, extra=None):
@@ -148,6 +235,10 @@ def main(argv=None) -> int:
                     help="自动音高：目标人声基频 Hz（0=关闭，用 --pitch 的固定值）")
     ap.add_argument("--auto-lo", type=int, default=-2, help="自动音高下限（半音）")
     ap.add_argument("--auto-hi", type=int, default=4, help="自动音高上限（半音）")
+    ap.add_argument("--max-seconds", type=int, default=0,
+                    help="取人声最足的一段 N 秒（0=整首）；避免默认从 0 秒切到长前奏")
+    ap.add_argument("--start", type=float, default=0.0,
+                    help="显式起点秒；0=自动挑（需配 --max-seconds）")
     # 混音口径：给了就调 mix.py 走参数表（config/mix-profiles.json），不给保持旧的内联滤镜。
     ap.add_argument("--profile", default="", help="混音参数表段名（如 singing）；空=旧的写死混音")
     ap.add_argument("--mix-config", default="", help="参数表路径（默认 <repo>/config/mix-profiles.json）")
@@ -188,21 +279,52 @@ def main(argv=None) -> int:
     if inst and inst.exists():
         print(f"  伴奏: {inst} ({probe_seconds(inst):.2f}s)", flush=True)
 
+    # ---- 1.5 裁段：自动挑人声最足的一段 ----
+    seg_start, seg_end = 0.0, 0.0
+    if args.max_seconds and args.max_seconds > 0:
+        total = probe_seconds(vocals)
+        start = args.start if args.start and args.start > 0 else pick_vocal_window(vocals, args.max_seconds)
+        if total > 0 and start + args.max_seconds > total:
+            start = max(0.0, total - args.max_seconds)
+        if start > 0.01 or total > args.max_seconds + 1:
+            cut_v = work / "vocals-cut.wav"
+            cut_i = work / "inst-cut.wav"
+            if trim_audio(vocals, cut_v, start, args.max_seconds):
+                # ★ S3 · 2026-12-21 修：以前这里的返回值被丢掉。
+                #   伴奏裁失败时 inst 还是**整首**，人声却是裁过的几十秒 —— 混出来直接错位，
+                #   而流程一路绿灯报成功（用户只听到"人声和伴奏对不上"的怪东西）。
+                #   现在要么两边都切成功，要么两边都不切（宁可长一点也不许错位）。
+                inst_ok = True
+                if inst and inst.exists():
+                    inst_ok = trim_audio(inst, cut_i, start, args.max_seconds)
+                if inst_ok:
+                    if inst and inst.exists():
+                        inst = cut_i
+                    vocals = cut_v
+                    seg_start, seg_end = start, start + args.max_seconds
+                    print(f"  取段 {seg_start:.1f}s~{seg_end:.1f}s（人声最足窗口）", flush=True)
+                else:
+                    print("  取段失败：伴奏裁不出来，退回不裁段（宁可长也不许人声/伴奏错位）",
+                          flush=True)
+                    seg_start, seg_end = 0.0, 0.0
+            else:
+                print("  取段失败：人声裁不出来，保持原曲不裁", flush=True)
+                seg_start, seg_end = 0.0, 0.0
+
     # ---- 2. RVC 换声 ----
     pitches = dict(x.split("=", 1) for x in args.pitch)
     used_pitches = {}
     outs = []
+    # ★ S7 · 2026-12-21：音高到底是怎么来的，必须留痕。
+    #   抽成 resolve_pitch() 是为了让回归测试能**直接调这一个函数**，
+    #   而不是去复制一份调用方逻辑（复制出来的那份改源码就跟不上，等于没测）。
+    auto_shift, pitch_source = resolve_pitch(
+        vocals, args.auto_pitch, args.auto_lo, args.auto_hi)
     for spec in args.voice:
         name, rest = spec.split("=", 1)
         model, _, index = rest.partition("|")
         dst = work / f"conv-{name}.wav"
-        pitch = pitches.get(name, "0")
-        if args.auto_pitch and args.auto_pitch > 0:
-            auto, med = estimate_shift(vocals, args.auto_pitch, args.auto_lo, args.auto_hi)
-            if auto is not None:
-                pitch = str(auto)
-                print(f"  自动音高：原曲人声中位 {med:.0f}Hz → 目标 {args.auto_pitch:.0f}Hz"
-                      f" = {auto:+d} 半音（夹在 {args.auto_lo:+d}~{args.auto_hi:+d}）", flush=True)
+        pitch = str(auto_shift) if auto_shift is not None else pitches.get(name, "0")
         try:
             used_pitches[name] = int(pitch)
         except (TypeError, ValueError):
@@ -292,6 +414,11 @@ def main(argv=None) -> int:
         "inst": str(inst) if inst else "",
         "out": [str(p) for p in made],
         "auto_pitch": args.auto_pitch or 0,
+        # S7：音高来源留痕（auto/fallback/fixed）。听感不对时先看这个字段，
+        # 不用再靠猜"是算歪了还是本来就这样"。
+        "pitchSource": pitch_source,
+        "autoShift": auto_shift,
+        "segment": [round(seg_start, 2), round(seg_end, 2)] if seg_end else None,
         "method": args.method,
         "mixProfile": args.profile if use_profile else "",
         "mixConfig": str(mix_cfg) if use_profile else "",

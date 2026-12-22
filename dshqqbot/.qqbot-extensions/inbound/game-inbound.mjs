@@ -23,6 +23,7 @@ import {
   applyMove, startSession, finishSession, activeOf, spinTruth, rollDice,
   gameKinds, gameTitle, engineOf, IDLE_MINUTES,
 } from '../tools/lib/game-lib.mjs';
+import { createModuleGate } from '../lib/module-gate.mjs';
 
 export const name = 'game-inbound';
 
@@ -84,12 +85,16 @@ function dataRootOf(ctx) {
 }
 
 async function localReply(ctx, text, why) {
-  const sent = await ctx?.caps?.text?.(text);
-  if (sent !== false) {
-    try { ctx.annihilate({ reason: why, ownerAck: true }); } catch { /* 放行也无妨 */ }
-    return true;
-  }
-  return false; // 发送能力缺失 → 放行走正常链路（AI 能兜住）
+  // ★ 2026-12-20 U1-GAME：没有发送函数 ≠ 发成功。
+  //   旧代码 `sent !== false` 把 undefined 也当成功 → 群里什么也没发出去，
+  //   却照样截断了消息链（模型再也接不到这条），用户只看到"我说话她不理我"。
+  const send = ctx?.caps?.text;
+  if (typeof send !== 'function') return false;
+  let sent;
+  try { sent = await send(text); } catch { return false; }
+  if (sent === false) return false;   // 宿主明确说没发出去 → 放行走正常链路
+  try { ctx.annihilate({ reason: why, ownerAck: true }); } catch { /* 放行也无妨 */ }
+  return true;
 }
 
 export async function onInbound(ctx, next) {
@@ -99,6 +104,20 @@ export async function onInbound(ctx, next) {
     const { scope, peerId, key } = chatOf(ctx);
     const dataRoot = dataRootOf(ctx);
     if (!dataRoot || !peerId) return next();
+
+    // ── 0. 模块总闸（2026-12-20 U1-GAME）──
+    // 必须排在一切游戏逻辑**之前**：activeOf/applyMove 会懒清理过期对局并写档，
+    // 开关关着还去碰档 = 关了还在动数据。关着就纯放行，只当一次普通聊天消息。
+    let gate;
+    try {
+      gate = createModuleGate({ dataRoot });
+      if (!gate.isOn('games')) return next();
+    } catch {
+      // 判定本身炸了：按"关闭"处理更安全？不 —— 那会让一次磁盘抖动全局禁玩游戏。
+      // 这里选择放行给 AI（AI 仍能正常聊天），并由工具侧的同样判定兜住写操作。
+      return next();
+    }
+
     const now = Date.now();
 
     // ── 1. 出招裁决（有对局且消息长得像招）——最高优先 ──

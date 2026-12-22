@@ -1,0 +1,258 @@
+{
+  "version": 1,
+  "updated": "2026-12-19",
+  "note": "qqbot 的「数据分区表」：和 config/models.registry.json 一样，用一份声明说清每类文件放哪、能留多久、能不能自动删。globs 相对仓库根；以 @data/ 开头表示相对数据根（默认 {仓库根}/dshqqbot，可用 QQBOT_DATA_ROOT 覆盖）。keepNewest=不管多旧都至少留最新 N 份。scripts/storage.mjs 只认这一份；doctor 也会读它做体检。加新流程（截图/OCR/转码/合成）时先在这里登记目录，别再各自往仓库根或系统 temp 乱丢。",
+  "areas": [
+    {
+      "id": "models",
+      "name": "模型权重",
+      "globs": [
+        ".models/**"
+      ],
+      "fromRegistry": true,
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "所有大模型权重，只由 scripts/model-registry.py 扫描登记，绝不自动删（统计直接读注册表，不遍历几十万个分片）"
+    },
+    {
+      "id": "out",
+      "name": "产出（图片/视频/音频/皮肤）",
+      "globs": [
+        "out/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "用户真正要的东西（含 out/pet-skins、out/reports），只统计不自动删"
+    },
+    {
+      "id": "vision",
+      "name": "截图 / OCR 识别缓存",
+      "globs": [
+        ".qqbot/*/vision-cache/**",
+        ".qqbot/vision-cache/**"
+      ],
+      "ttlDays": 2,
+      "autoClean": true,
+      "desc": "微信 / 小天才 / qqbot 换 IP 等场景截图后 OCR 的中间产物，识别完就没用了，默认留 2 天"
+    },
+    {
+      "id": "qqbot-data-cache",
+      "name": "机器人过程缓存（数据根）",
+      "globs": [
+        "@data/.qqbot/vision-cache/**",
+        "@data/.qqbot/referenced/**",
+        "@data/.qqbot/video-card/**",
+        "@data/.qqbot/style/*.bak-*"
+      ],
+      "ttlDays": 7,
+      "autoClean": true,
+      "desc": "换 IP/看图时的 OCR 截图缓存、被引用的图片、视频卡封面、改词表留下的 .bak 快照；全部可再生，默认留 7 天（@data/ = 相对数据根）"
+    },
+    {
+      "id": "qqbot-assets",
+      "name": "机器人产物（只统计）",
+      "globs": [
+        "@data/.qqbot/draw/**",
+        "@data/.qqbot/tts/**",
+        "@data/表情包/**",
+        "@data/.qqbot/msg-history/**",
+        "@data/.qqbot/private/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "AI 画的图 / 合成的语音 / 表情包图库 / 聊天台账 / 私聊归档：都是资产，永不自动删"
+    },
+    {
+      "id": "db-backups",
+      "name": "记忆库备份",
+      "globs": [
+        "@data/.qqbot/backups/**",
+        "@data/.qqbot/memory.db.bak-*"
+      ],
+      "ttlDays": 30,
+      "autoClean": true,
+      "keepNewest": 6,
+      "desc": "每日 VACUUM INTO 快照 + 维护前的手工备份；只清超过 30 天、且不在最新 6 份里的（keepNewest），既不清空回滚点也不无限堆积"
+    },
+    {
+      "id": "screenshots",
+      "name": "临时截图",
+      "globs": [
+        ".screenshots/**"
+      ],
+      "ttlDays": 2,
+      "autoClean": true,
+      "desc": "工具/调试期间落盘的截图，默认留 2 天"
+    },
+    {
+      "id": "tmp",
+      "name": "仓库临时区",
+      "globs": [
+        "tmp/**"
+      ],
+      "ttlDays": 1,
+      "autoClean": true,
+      "desc": "一次性产物（gate.json 之类）；新代码请统一往 tmp/<流程名>/ 放"
+    },
+    {
+      "id": "cache",
+      "name": "仓库缓存",
+      "globs": [
+        ".cache/**"
+      ],
+      "ttlDays": 7,
+      "autoClean": true,
+      "desc": "可重建的缓存（缩略图、下载镜像等），默认留 7 天"
+    },
+    {
+      "id": "logs",
+      "name": "日志",
+      "globs": [
+        "logs/**"
+      ],
+      "ttlDays": 14,
+      "autoClean": true,
+      "desc": "运行日志，默认留 14 天；排查完可以手动清"
+    },
+    {
+      "id": "os-temp",
+      "name": "系统临时目录里的 qqbot 文件",
+      "osTemp": [
+        "qqbot-*",
+        "lm-selftest-*",
+        "qqmem-*",
+        "qqs-*",
+        "dsh-restart-*",
+        "muu-model-*",
+        "bedrock-test-*",
+        "game-test-*",
+        "lo-profile-*",
+        "dsh-hmr-clock-*",
+        "wb-test-*"
+      ],
+      "ttlDays": 1,
+      "autoClean": true,
+      "desc": "ffmpeg 转码日志、TTS 临时 wav、自检沙箱等；默认留 1 天，避免 %TEMP% 越堆越大"
+    },
+    {
+      "id": "archive",
+      "name": "归档（旧备份）",
+      "globs": [
+        "archive/**"
+      ],
+      "ttlDays": 90,
+      "autoClean": false,
+      "desc": "历史备份集中在这里，只统计不自动删"
+    },
+    {
+      "id": "secrets",
+      "name": "本地凭证",
+      "globs": [
+        "secrets/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "cookie / token 等，永久保留且不入库；任何时候都不许自动删"
+    },
+    {
+      "id": "backups",
+      "name": "本地备份",
+      "globs": [
+        "backups/**"
+      ],
+      "ttlDays": 30,
+      "autoClean": false,
+      "desc": "脚本写的本地快照/回滚包。2026-12-19 实测 2.4GB / 5.3k 文件，之前完全没登记；保留 30 天，不自动删"
+    },
+    {
+      "id": "snapshots",
+      "name": "运行时快照",
+      "globs": [
+        "snapshots/**"
+      ],
+      "ttlDays": 14,
+      "autoClean": false,
+      "desc": "服务状态/内存快照，实测约 140MB；保留 14 天"
+    },
+    {
+      "id": "media",
+      "name": "媒体素材",
+      "globs": [
+        "media/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "配音/音频/视频原素材，实测约 125MB；属于源素材，不自动删"
+    },
+    {
+      "id": "tools",
+      "name": "随仓工具链",
+      "globs": [
+        ".tools/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "下载的便携工具（ffmpeg 等），实测约 3.1GB；能按需重下，但删了会打断运行，先不自动清"
+    },
+    {
+      "id": "venv-draw",
+      "name": "出图虚拟环境",
+      "globs": [
+        ".venv-draw/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "出图/网关专用 venv，实测约 300MB；缺依赖会直接起不来，不自动删"
+    },
+    {
+      "id": "voices",
+      "name": "音色库",
+      "globs": [
+        "voices/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "TTS 音色样本，属于不可再生资产"
+    },
+    {
+      "id": "tmp-img",
+      "name": "出图临时区",
+      "globs": [
+        ".tmp-img/**"
+      ],
+      "ttlDays": 1,
+      "autoClean": true,
+      "desc": "出图过程中的中间图，可随时重生成"
+    },
+    {
+      "id": "acl-recovery",
+      "name": "ACL 修复留档",
+      "globs": [
+        ".acl-recovery/**"
+      ],
+      "ttlDays": 7,
+      "autoClean": true,
+      "desc": "沙盒/ACL 修复时的元数据备份，成功后即可清"
+    },
+    {
+      "id": "workbuddy",
+      "name": "外部工具缓存",
+      "globs": [
+        ".workbuddy/**"
+      ],
+      "ttlDays": 7,
+      "autoClean": true,
+      "desc": "第三方工作台缓存，可重新生成"
+    },
+    {
+      "id": "pnpm-store",
+      "name": "pnpm 全局存储",
+      "globs": [
+        ".pnpm-store/**"
+      ],
+      "ttlDays": 0,
+      "autoClean": false,
+      "desc": "pnpm 内容寻址仓库；删了要重新下载全部依赖"
+    }
+  ]
+}

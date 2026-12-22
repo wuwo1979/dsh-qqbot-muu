@@ -13,11 +13,15 @@
  *   页面和接口的路径前缀保持一致（/api/qqbot-settings/interview），page.html 一个字都不用改。
  *
  * 用法：
- *   node interview/standalone.mjs                    # 0.0.0.0:4321，局域网可访问
+ *   node interview/standalone.mjs                    # 127.0.0.1:4321，仅本机
+ *   node interview/standalone.mjs --host 0.0.0.0 --key <口令>   # 分享到局域网必须同时给口令
  *   node interview/standalone.mjs --port 4321 --host 127.0.0.1
  *   node interview/standalone.mjs --key abc123       # 要求 ?k=abc123 才能进
  *
  * 环境变量同名等价：INTERVIEW_PORT / INTERVIEW_HOST / INTERVIEW_KEY
+ *
+ * ★ 2026-12-17 安全默认（P0-10）：默认只绑回环；要绑非回环必须同时提供 --key/INTERVIEW_KEY，
+ *   否则拒绝启动 —— 录音/转写都在 secrets/interview/，不能"默认全网卡 + 无口令"。
  */
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -64,8 +68,18 @@ function arg(name, def) {
 }
 
 const PORT = Number(arg('port', process.env.INTERVIEW_PORT || 4321));
-const HOST = String(arg('host', process.env.INTERVIEW_HOST || '0.0.0.0'));
+const HOST = String(arg('host', process.env.INTERVIEW_HOST || '127.0.0.1'));
 const KEY = String(arg('key', process.env.INTERVIEW_KEY || ''));
+
+const isLoopbackHost = (h) => /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|localhost)$/i.test(String(h || '').trim());
+if (!isLoopbackHost(HOST) && !KEY) {
+  console.error('[小蓝面试·独立] 拒绝启动：监听非回环地址 ' + HOST + ' 时必须有口令。');
+  console.error('  请同时传 --key <口令>（或设 INTERVIEW_KEY）；只想本机用就别传 --host（默认 127.0.0.1）。');
+  process.exit(1);
+}
+if (!KEY) {
+  console.warn('[小蓝面试·独立] 未设置口令，仅本机 127.0.0.1 可访问。（要分享给局域网请加 --key 并把 --host 设为 0.0.0.0）');
+}
 
 const routes = new Map();
 
@@ -155,7 +169,8 @@ const main = async () => {
 
   server.listen(PORT, HOST, () => {
     log(`已启动 http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}${BASE}${KEY ? '?k=***' : ''}`);
-    log('局域网/分享：把上面地址里的 127.0.0.1 换成这台机器的内网 IP');
+    if (HOST === '0.0.0.0') log('局域网/分享：把上面地址里的 127.0.0.1 换成这台机器的内网 IP（已带口令）');
+    else log('仅本机可访问（要分享请显式 --host 0.0.0.0 并同时给 --key）');
   });
 
   const bye = () => { try { server.close(); } catch { /* ignore */ } process.exit(0); };

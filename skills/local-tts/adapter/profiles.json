@@ -1,10 +1,15 @@
 {
   "_comment": "voice 名 -> 后端 + 参考音频/参考文本。backend: gsv|breeze|index（三个本地后端，端口 9880/7860/9890）。gsv 的 ref_audio_path 是 api_v2 能读到的绝对路径；breeze 的 ref_audio 由适配层读进 multipart 上传。prompt_text 必须和参考音频逐字一致。改完本文件**不用重启适配层**（mtime 热加载；拿不准就 POST /admin/reload）。",
   "_params": "每个 voice 可带 speed(基准语速,请求里的 speed 乘上去,夹在 0.5~2.0)、pitch(半音,ffmpeg 真变调)、temperature(仅 gsv/breeze 有意义)。想换个语速音高不用复制整段，写到下面的 custom 里派生即可。",
-  "default": "xiaolan_cute",
+  "default": "xiaolan_vox",
   "default_backend": "gsv",
   "_曲库说明": "curated 是浮窗「本地模型」页里给人试听的四个主力音色（主人 2026-10-27 定的四类：少女风 / 软糯 / 飒爽 / 呆萌机器人）。浮窗只列这四个，其余音色仍可手填 voice-config.json。",
   "curated": [
+    {
+      "voice": "xiaolan_vox",
+      "label": "小女孩 · 软甜（默认）",
+      "hint": "VoxCPM2 文字描述音色，2026-12-18 爸爸定下的默认"
+    },
     {
       "voice": "xiaolan",
       "label": "少女风 · 清亮",
@@ -44,9 +49,22 @@
       "port": 9890,
       "vram_mb": 4600,
       "note": "IndexTTS-2.5，情感向量 + 时长控制，启动最慢"
+    },
+    "voxcpm": {
+      "default_voice": "xiaolan_vox",
+      "port": 8188,
+      "vram_mb": 5600,
+      "note": "VoxCPM2（localai :8188 → worker :8189），文字描述音色、小女孩感；爸爸 2026-12-18 定下的默认音色"
     }
   },
   "voices": {
+    "xiaolan_vox": {
+      "backend": "voxcpm",
+      "voice": "(A cute little girl around ten years old, sweet and clear voice, standard Mandarin, lively and crisp, soft and gentle)",
+      "speed": 1.05,
+      "post_filter": "loudnorm=I=-16:TP=-1.5:LRA=11",
+      "_说明": "2026-12-18 爸爸拍板默认：VoxCPM2 文字描述的小女孩音色（试听样音就是这句描述）。输出音量偏小，post_filter 做 -16 LUFS 归一。可调 speed / 描述文案。"
+    },
     "xiaolan": {
       "backend": "gsv",
       "ref_audio_path": "F:/qqbot/.models/tts-ref/ref_zh.wav",
@@ -65,10 +83,11 @@
       "prompt_lang": "zh",
       "text_lang": "zh",
       "text_split_method": "cut5",
-      "speed": 1,
+      "speed": 1.08,
       "pitch": 0,
       "temperature": 0.7,
-      "_说明": "可爱档：与 xiaolan 同一段参考音，整体升 4 个半音（实测 F0 中位 258→326Hz），GSV 输出音高≈参考音音高，所以换参考音就换了音区，零延迟代价。回退只需把 voice-config.json 的 voice 改回 xiaolan。"
+      "post_filter": "highpass=f=65,equalizer=f=260:t=q:w=1.0:g=2.5,equalizer=f=4000:t=q:w=1.2:g=-2,treble=g=-2:f=6500,acompressor=threshold=-18dB:ratio=2:attack=8:release=120:makeup=1.3,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95:attack=5:release=50",
+      "_说明": "可爱档：与 xiaolan 同一段参考音，整体升 4 个半音（实测 F0 中位 258→326Hz）。2026-12-18 爸爸反馈：1)「不够干脆、中气不足」→ speed 1.15 + 补 280Hz + 压缩 + 响度归一；2)「利索了但不够甜不够柔、合成感明显」→ speed 回 1.08、temperature 0.7、压高频（4k -2dB / 6.5k -2dB）、压缩放轻（ratio 3→2, makeup 1.5→1.3）、响度 -16 LUFS。"
     },
     "breeze": {
       "backend": "breeze",
@@ -155,11 +174,6 @@
       "base": "xiaolan",
       "speed": 1.15,
       "_说明": "快一点，适合短视频口播"
-    },
-    "xiaolan_cute5": {
-      "base": "xiaolan_cute",
-      "pitch": 2,
-      "_说明": "在可爱档基础上再用 ffmpeg 升 2 半音（比直接做参考音灵活，代价是多一次 ffmpeg）"
     },
     "breeze_soft": {
       "base": "breeze",

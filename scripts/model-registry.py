@@ -148,6 +148,23 @@ def _rel(path):
         return path.replace("\\", "/")
 
 
+def _models_path(full, models_root=None):
+    """模型的绝对路径 → 可移植写法（P1-d）。
+
+    "rel" 字段本来就是相对 .models 的，消费方（面板、加载器）优先用 rel；
+    绝对 "path" 只是给人看的/给不认 rel 的老代码用的。缓存文件会随包发行，
+    所以这里也写成相对 .models 的形式，别人装完不会看见 F 盘。
+    """
+    try:
+        base = models_root or MODELS
+        rel = os.path.relpath(os.path.abspath(full), os.path.abspath(base))
+        if not rel.startswith(".."):
+            return rel.replace("\\", "/")
+    except Exception:
+        pass
+    return str(full).replace("\\", "/")
+
+
 def _gb(n):
     return round(n / (1024.0 ** 3), 2)
 
@@ -274,7 +291,7 @@ def _ollama_models(base_dir, models):
                 "quant": q,
                 "params": pm,
                 "size_gb": _gb(size) if size else None,
-                "path": full,
+                "path": _models_path(full),
                 "rel": _rel(full),
             })
 
@@ -398,7 +415,7 @@ def collect(root=None, kind=None):
                 "quant": q,
                 "params": pm,
                 "size_gb": _gb(m["size"]),
-                "path": os.path.join(models_root, (m.get("path_first") or m["rel"]).replace("/", os.sep)),
+                "path": _models_path(os.path.join(models_root, (m.get("path_first") or m["rel"]).replace("/", os.sep)), models_root),
                 "rel": m.get("path_first") or m["rel"],
                 "parts": m["parts"],
             })
@@ -438,6 +455,24 @@ def placement():
     }
 
 
+def _portable(p):
+    """把本机绝对路径写成可移植形式（P1-d · 2026-12-21）。
+
+    为什么：这个文件是**缓存**，会被 .npmignore / package.json 的 files 一起发到别人机器上。
+    以前里面写死了打包机的绝对根（"root": "<旧盘符>:/qqbot/.models"），别人装完看到的是
+    一个不存在的目录，点「刷新」还得先自己想明白为什么错的根是别的盘。
+    现在相对仓库根的部分写成相对路径（".models"），出了仓库才写成绝对路径。
+    """
+    try:
+        ap = os.path.abspath(p)
+        rel = os.path.relpath(ap, ROOT)
+        if not rel.startswith(".."):
+            return rel.replace("\\", "/")
+        return ap.replace("\\", "/")
+    except Exception:
+        return str(p).replace("\\", "/")
+
+
 def payload(root=None, kind=None):
     ms = collect(root=root, kind=kind)
     disabled = load_disabled()
@@ -451,7 +486,7 @@ def payload(root=None, kind=None):
         counts[k] = counts.get(k, 0) + 1
     return {
         "ok": True,
-        "root": (root or MODELS).replace("\\", "/"),
+        "root": _portable(root or MODELS),
         "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
         "counts": counts,
         "enabled_counts": {
@@ -461,7 +496,7 @@ def payload(root=None, kind=None):
         "total_gb": round(sum((m.get("size_gb") or 0) for m in ms), 2),
         "models": ms,
         "placement": placement(),
-        "enabled_file": ENABLED_FILE.replace("\\", "/"),
+        "enabled_file": _portable(ENABLED_FILE),
         "hint": "新模型放进 .models/<image|video|audio|llm>/ 对应子目录即可被 scans 到；"
                 "ComfyUI 只认 extra_model_paths.yaml 里列出的子目录名。",
     }
@@ -508,7 +543,7 @@ def main(argv=None):
                 cache = data if not a.kind else payload(root=a.root or None)
                 with open(OUT, "w", encoding="utf-8") as f:
                     json.dump(cache, f, ensure_ascii=False, indent=1)
-                data["cache"] = OUT.replace("\\", "/")
+                data["cache"] = _portable(OUT)
             except Exception as e:
                 data["cache_error"] = "%s: %s" % (type(e).__name__, e)
     print(json.dumps(data, ensure_ascii=False) if a.json else json.dumps(data, ensure_ascii=False, indent=2))

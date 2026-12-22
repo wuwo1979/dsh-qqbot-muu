@@ -21,7 +21,14 @@ import { join } from 'node:path';
 
 // 上游 @zaofan/dsh-qqbot 官方文件自带的示例 openid（live-overlay/base 必须与官方字节一致）
 const UPSTREAM_ALLOW = new Set(['07B470BDA5052489D2D0532C2CC2A2EB']);
-const PLACEHOLDER_ALLOW = new Set(['AAAAAAAABBBBBBBBCCCCCCCCDDDDDDDD', '0123456789ABCDEF0123456789ABCDEF']);
+// 2026-12-19 修：原来写的是 'AAAAAAAABBBBBBBBCCCCCCCCDDDDDDDD'（9 个 A，不是 32 位），
+// 永远匹配不上真正的 32 位占位串，导致所有占位 openid 都被当成"疑似真实 openid"误报。
+const PLACEHOLDER_ALLOW = new Set([
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+  '0123456789ABCDEF0123456789ABCDEF',
+  'AAAABBBBCCCCDDDD0000111122223333',
+  'AABBCCDDEEFF00112233445566778899',
+]);
 const HEX32 = /[0-9A-F]{32}/g;
 
 const TEXT_EXT = /\.(json|jsonl|mjs|js|md|yml|yaml|txt|ps1|sh|py|srt|html|css)$/i;
@@ -41,6 +48,9 @@ const PATH_BAD = [
   [/\/persona\/(?!.*\.example\.json$)/i, '人格目录（只允许 *.example.json）'],
   [/\.(zip|tgz|tar|tar\.gz|7z)$/i, '历史打包'],
   [/\.bak($|-)/i, '快照文件'],
+  [/\.(orig|rej)$/i, '冲突/快照文件'],
+  [/\.lnk$/i, '本机快捷方式'],
+  [/(^|\/)_backup[^/]*\//i, '备份目录'],
   [/^secrets\//, 'secrets 目录'],
 ];
 
@@ -60,17 +70,42 @@ function fail(msg, extra) {
   process.exit(1);
 }
 
-const isPlaceholder = (s) => PLACEHOLDER_ALLOW.has(s) || /(.)\1{8,}/.test(s);
+// 「真占位」的判据：连续 8 个以上相同字符，或经典顺序型占位（含 0123456789ABCDEF / ABCDEF / 1234567890 / 000102…）。
+// 2026-12-19 修：原来只认「8 个相同字符」，于是 AAAABBBB… / AABBCCDD… 这类**人工合成**的样例会漏过去、
+// 被误报成真实 openid，硬阻断 CI。判据必须是「一眼看出是编的」，而不是「全是一个字母」。
+const SEQUENTIAL_PLACEHOLDER = /0123456789ABCDEF|ABCDEFABCDEF|1234567890ABCDEF|0000(1111|2222|3333)|AAAABBBB|AABBCCDD/i;
+const isPlaceholder = (s) => PLACEHOLDER_ALLOW.has(s) || /(.)\1{8,}/.test(s) || SEQUENTIAL_PLACEHOLDER.test(s);
 const isText = (f) => TEXT_EXT.test(f) && !BIN_EXT.test(f) && !f.includes('/vendor/') && !f.includes('node_modules/');
 
 function readBlocklist() {
-  if (!existsSync(BLOCKLIST_FILE)) return [];
+  // 2026-12-19 修（fail-closed）：原来「文件不存在」和「文件存在但读不出来」都只是 warn 一下跳过，
+  // 于是真名扫描这一整道闸门会**静默失效**而不报错。本机就撞上了：
+  // secrets/ 目录被安全策略把 ACL 清空，连 SYSTEM 都没有 ACE，读 Privacy-blocklist.json 直接 EPERM，
+  // 结果是「隐私闸门绿着，但真名扫描根本没跑」。
+  //
+  // 现在的判据：
+  //   · 文件不存在 → 允许跳过（干净安装/未配置时确实没有这份数据），但要醒目提示；
+  //   · 文件存在却读不出/解析不了 → **直接失败**，因为这说明本该跑的扫描没跑成。
+  if (!existsSync(BLOCKLIST_FILE)) {
+    console.warn(`⚠️  没有 ${BLOCKLIST_FILE}，跳过真名扫描（如果这台机器本该有，请补上）`);
+    return [];
+  }
   try {
     const j = JSON.parse(readFileSync(BLOCKLIST_FILE, 'utf8'));
     return [...(j.names || []), ...(j.accounts || []), ...(j.extra || [])].filter((s) => typeof s === 'string' && s.length >= 2);
   } catch (e) {
-    console.warn(`⚠️  ${BLOCKLIST_FILE} 读不出来（${e.message}），跳过真名扫描`);
-    return [];
+    const why = String(e && e.message ? e.message : e);
+    // 本机实际状态（2026-12-19 取证）：secrets/ 的 ACL 被本机安全策略收窄到只剩 SYSTEM 和
+    // LOCAL ACCOUNT，而 DSH 的 pwsh 令牌是「管理员组 UAC 过滤后」的版本 —— 既不在 Administrators
+    // 组、也不是 LOCAL，所以连属主身份都读不了。这不是仓库能修的，只能提权。
+    const aclHint = process.platform === 'win32'
+      ? ['很可能是 ACL 问题。用**管理员** PowerShell 执行：icacls "secrets" /grant "%USERNAME%:(OI)(CI)F" /T', '判据：(Get-Acl secrets).Sddl 里没有当前用户的 ACE，或 Access.Count 为 0。']
+      : ['检查该文件的属主与权限位（ls -l）。'];
+    fail(`${BLOCKLIST_FILE} 存在但读不出来，真名扫描无法执行（不放行）`, [
+      why,
+      ...aclHint,
+      '注意：为了过闸门而删掉该文件或整个 secrets/ 目录，是把检查关掉，不是修好。',
+    ]);
   }
 }
 
@@ -147,4 +182,15 @@ if (repoFiles.length) {
   scanText(repoFiles, '仓库源码');
 }
 
-console.log(`✅ 隐私自检通过（真名黑名单：${withNames ? '已启用' : '未配置，跳过'}）。`);
+if (withNames === 0) {
+  // fail-closed 修完后的一个隐患：只有真名黑名单生效时，「真名扫描」这半道闸门才算存在。
+  // 它整段失效时必须**一眼看得见**，不能被后面那句「✅ 通过」盖过去。
+  // （本机现状就是这样：secrets/ 的 ACL 把读权限拿掉了，见 docs/维护进度表.md 发现⑭。）
+  console.warn('');
+  console.warn('⚠️  真名扫描【本次没有执行】—— 上面只验了格式类泄漏（openid/手机号/token/私钥）。');
+  console.warn('   这不是通过，而是「这道闸门少了半边」。补回 secrets/privacy-blocklist.json 后再跑一次。');
+  console.warn('');
+  console.log('✅ 格式类隐私自检通过（真名黑名单：未启用，真名扫描被跳过 ⚠️）。');
+} else {
+  console.log(`✅ 隐私自检通过（格式类 + 真名黑名单，真名 ${withNames} 条全部生效）。`);
+}

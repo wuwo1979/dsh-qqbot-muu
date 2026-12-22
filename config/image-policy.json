@@ -1,0 +1,30 @@
+{
+  "_doc": "图像生成政策：按本地 LLM 的『实际加载模型 id』切换生图底模。id 以 strata/ollama 返回为准，配置里列明确的允许项，不做模糊猜测。",
+  "llm_probe": {
+    "strata": "http://127.0.0.1:8180/v1/models",
+    "ollama": "http://127.0.0.1:11434/api/ps"
+  },
+  "rules": [
+    {
+      "id": "uncensored",
+      "label": "无审查档（Chroma1-HD）",
+      "image_model": "chroma",
+      "match_model_ids": [
+        "qwen4-35b-a3b",
+        "qwen4-35b-a3b-uncensored",
+        "qwen36-uncensored",
+        "qwen3.6-35b-a3b-uncensored"
+      ],
+      "match_model_contains": ["uncensored"]
+    },
+    {
+      "id": "default",
+      "label": "默认档（Krea2）",
+      "image_model": "krea2",
+      "match_model_ids": [],
+      "match_model_contains": []
+    }
+  ],
+  "_note": "2026-12-13 审查：registry 里同时存在 qwen36（Qwen3.6-35B）与 qwen4-35b-a3b（Qwen4-35B）；strata 当前返回的 id 是 qwen3.6-35b-a3b-uncensored。id 以接口原文为准，匹配失败就落默认档并在 status 里显示原始 id。",
+  "audit_log": "logs/image-policy.log"
+}

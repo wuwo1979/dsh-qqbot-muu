@@ -12,7 +12,7 @@
 #   powershell -ExecutionPolicy Bypass -File F:\qqbot\skills\local-tts\scripts\start-services.ps1 -Stop
 param([double]$IdleMinutes = 10)
 $py = 'F:\qqbot\.models\gpt-sovits\.venv\Scripts\python.exe'
-if (-not (Test-Path $py)) { $py = 'E:\Anaconda\python.exe' }
+if (-not (Test-Path $py)) { $py = '$QQBOT_PY' }
 $cmd = '"' + $py + '" F:/qqbot/skills/local-tts/adapter/server.py --port 9881 --manage --idle-minutes ' + $IdleMinutes
 $proc = ([wmiclass]'Win32_Process')
 $r = $proc.Create($cmd, 'F:\qqbot', $null)

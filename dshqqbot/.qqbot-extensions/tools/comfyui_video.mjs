@@ -5,6 +5,7 @@
  * 视频是显存最大的一类任务（Wan2.2 权重约 21.2G），所以默认给更长的期限与租约。
  */
 import { executeComfy } from '../lib/local-exec.mjs';
+import { createModuleGate } from '../lib/module-gate.mjs';
 
 export default {
   name: 'comfyui_video',
@@ -27,6 +28,14 @@ export default {
   },
 
   run: async (args, env) => {
+    // 模块闸（2026-12-20）：modules.json 里 video 的 effect 写着
+    //   「关掉后浮窗不显示创作台标签，视频流水线不再被调用」。
+    //   之前只有设置页藏标签，工具入口照样能跑 —— 属承诺未兑现。
+    //   这里在真正占显存之前就拒绝（fail-closed，且不给"UI 藏了但工具还能调"的漏网机会）。
+    const gate = createModuleGate({ dataRoot: env?.dataRoot });
+    if (!gate.isOn('video')) {
+      return { ok: false, state: 'rejected', msg: gate.message('video') };
+    }
     const r = await executeComfy('video', {
       prompt: args?.prompt,
       frames: args?.frames,

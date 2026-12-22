@@ -21,7 +21,7 @@ sd_server.py — 本地文生图微服务（给 qqbot 的 draw 工具用）
     GET  /stop   → 进程退出
 
 跑法：
-    python sd_server.py --model F:/qqbot/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors --port 7861
+    python sd_server.py --model <仓库根>/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors --port 7861
 """
 import argparse
 import json
@@ -36,7 +36,11 @@ from PIL import Image
 # ── HuggingFace 缓存重定向（必须在 diffusers / huggingface_hub 被 import 之前设置）──
 # 沙箱拒绝写 C:\Users\…\.cache\huggingface，而且 from_single_file 会去拉 SD1.5 的
 # 11 个 config/tokenizer 文件；默认路径不可写时会卡住直到超时（真机踩过）。
-_HF_HOME = os.environ.get("QQBOT_HF_HOME") or "F:/qqbot/.hf"
+# P1-d（2026-12-21）：兜底原来是写死的 F:/qqbot/.hf，别人机器上会去 F 盘建缓存目录，
+# 建不出来就退回默认 ~/.cache/huggingface —— 正是上面这段注释说"会卡到超时"的那条路。
+# 现在退回"仓库根/.hf"（qqbot-mod/scripts/ 上溯三层）。
+_HF_HOME = (os.environ.get("QQBOT_HF_HOME")
+            or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".hf"))
 os.environ.setdefault("HF_HOME", _HF_HOME)
 os.environ.setdefault("HF_HUB_CACHE", os.path.join(_HF_HOME, "hub"))
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -344,7 +348,10 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--outdir", default="")
     ap.add_argument("--device", default="auto")
-    ap.add_argument("--sd-config", default=os.environ.get("QQBOT_SD_CONFIG", "F:/qqbot/.models/sd15-config"))
+    ap.add_argument("--sd-config",
+                    default=os.environ.get("QQBOT_SD_CONFIG")
+                    or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+                        os.path.abspath(__file__)))), ".models", "sd15-config").replace("\\", "/"))
     ap.add_argument("--vae", default="")
     ap.add_argument("--lowvram", action="store_true")
     ap.add_argument("--lora", action="append", default=[], help="LoRA 路径[ @权重 ]，可重复")

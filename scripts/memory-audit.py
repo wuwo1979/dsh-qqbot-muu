@@ -4,7 +4,7 @@
 memory-audit.py — 小蓝记忆库体检 / 整理（本地、离线、零 token）
 
 背景（2026-12-02 主人任务）：记忆里有记错的、没来源的、实体噪声，而且特别关心的人
-（木囿 / 启星）的记忆不能被群聊召回或倾倒。这个脚本做四件事：
+（主人 / 家人）的记忆不能被群聊召回或倾倒。这个脚本做四件事：
 
   1. 体检：来源缺失、实体噪声、重复/疑似矛盾、长期零召回、解密失败
   2. 归因：把每条记忆的 src 按 scope 补成可读来源（qq:c2c / qq:group / wechat / douyin / global）
@@ -19,6 +19,8 @@ memory-audit.py — 小蓝记忆库体检 / 整理（本地、离线、零 token
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import argparse
 import base64
 import hashlib
@@ -31,11 +33,12 @@ import sys
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 ENC_PREFIX = 'enc1:'
-DEFAULT_DB = r'F:\qqbot\dshqqbot\.qqbot\memory.db'
-DEFAULT_ROOT = r'F:\qqbot\dshqqbot'
-OUT_DIR = r'F:\qqbot\out\memory-audit'
+DEFAULT_DB = str(REPO / "dshqqbot" / ".qqbot" / "memory.db")
+DEFAULT_ROOT = str(REPO / "dshqqbot")
+OUT_DIR = str(REPO / "out" / "memory-audit")
 
 # 实体噪声：URL/代码碎片/虚词，不该当"人物/事物"记着
 JUNK_ENTITY_EXACT = {

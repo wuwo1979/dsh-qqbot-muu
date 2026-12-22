@@ -1,5 +1,11 @@
 @echo off
-rem 本地大模型叫醒代理（0 显存，空闲卸载 Strata）。双击运行即可，窗口最小化。
-rem 代理地址：http://127.0.0.1:8081/v1   （dsh / qqbot 填这个）
+rem Local LLM wake proxy (0 VRAM; unloads Strata when idle). Double click to run.
+rem Proxy endpoint: http://127.0.0.1:8081/v1   (point dsh / qqbot here)
+rem ASCII ONLY: cmd.exe parses .bat in the OEM codepage (GBK on this box), so a
+rem UTF-8 Chinese line can be split into bytes that leak into the next command.
+chcp 65001 >nul
 setlocal
-start "" /min node "F:\qqbot\scripts\llm-wake-proxy.mjs"
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
+start "" /min node "%QQBOT_ROOT%\scripts\llm-wake-proxy.mjs"

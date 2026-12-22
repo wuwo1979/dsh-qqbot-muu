@@ -2,7 +2,7 @@
 """gen-image.py —— 本地出图（ComfyUI + FLUX.1-schnell GGUF），零云 token。
 
 用法:
-  python scripts/gen-image.py -p "a cat astronaut, cinematic" -o F:\\qqbot\\data\\out\\cat.png
+  python scripts/gen-image.py -p "a cat astronaut, cinematic" -o out/image/cat.png
   python scripts/gen-image.py -p "..." --w 1216 --h 832 --steps 4 --seed 42
   python scripts/gen-image.py -p "..." --start      # 端口没起就先拉起来
   python scripts/gen-image.py --status              # 只看服务状态
@@ -10,7 +10,7 @@
 被谁调用:
   - 人：桌面「本地出图」快捷方式
   - DSH / qqbot：直接命令行或 HTTP(127.0.0.1:8191/prompt)
-输出: 默认保存到 F:\\qqbot\\data\\out\\img-<时间戳>.png
+输出: 默认保存到 <仓库根>/out/image/<yyyy-MM>/img-<时间戳>.png
 """
 import argparse
 import json
@@ -41,7 +41,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def out_dir(kind="image"):
-    """统一产出目录（2026-11-28）：F:\\qqbot\\out\\<kind>\\<yyyy-MM>\\ —— 和本地模型/SD 同一个出口。"""
+    """统一产出目录（2026-11-28）：<仓库根>/out/<kind>/<yyyy-MM>/ —— 和本地模型/SD 同一个出口。"""
     d = os.path.join(ROOT, "out", kind, time.strftime("%Y-%m"))
     os.makedirs(d, exist_ok=True)
     return d
@@ -71,6 +71,9 @@ MODELS = {
     "krea2":   {"arch": "krea2", "unet": "krea2_turbo_fp8.safetensors",
                 "te": "qwen3vl_4b_fp8_scaled.safetensors",
                 "vae": "qwen_image_vae.safetensors",
+                # 2026-12-21 K3：画风锚点 LoRA，与 draw-config.json 的 profiles.krea2 同值。
+                # 之前这里缺这一项，于是 gen-image.py 出的图没有画风锚点、draw 工具出的有。
+                "loras": [{"name": "krea2_style_reference.safetensors", "strength": 1.0}],
                 "steps": 8, "cfg": 1.0, "w": 1024, "h": 1024},
     # 无审查档：Chroma1-HD（8.9B，FLUX-schnell 血统，T5 + flux ae VAE）
     "chroma":  {"arch": "chroma", "unet": "Chroma1-HD-fp8mixed.safetensors",
@@ -134,16 +137,23 @@ def task_boost():
 
 
 def fan_task_again():
-    """过热兜底：采样时发现风扇被打回日常档，就再用 fan-mode 压一次任务档。"""
+    """出图期间「申请」一次升档（2026-12-19 改）。
+
+    以前这里是每张图都无条件 `--task` 压到 task 档（GPU 56%），不管 GPU 才几度 ——
+    主人原话「小任务也切过去，很吵」，出图这里就是那种小任务之一。
+    现在只发申请：允许升到 task，实际升不升由看门狗按温度 + 持续负载决定，
+    凉着就一直 daily 安静着。申请会累加续期，但不会强制切档。
+    """
     import subprocess
     script = os.path.join(ROOT, "scripts", "fan-mode.py")
     if not os.path.exists(script):
         return
     try:
-        subprocess.run([sys.executable, script, "--task"], timeout=60,
+        subprocess.run([sys.executable, script, "--task", "--minutes", "25", "--job", "gen-image"],
+                       timeout=60,
                        creationflags=0x08000000)
     except Exception as e:
-        print("[gen-image] 重新压任务档失败: %s" % e)
+        print("[gen-image] 申请升档失败: %s" % e)
 
 
 def http(path, data=None, timeout=30):
@@ -191,7 +201,7 @@ def ensure_started(wait_sec=180):
         if alive():
             print("[gen-image] ComfyUI 已就绪 (%.0fs)" % (time.time() - t0))
             return True
-    print("[gen-image] 等待超时，看日志 F:\\qqbot\\logs\\comfyui8191.log")
+    print("[gen-image] 等待超时，看日志 %s" % os.path.join(ROOT, "logs", "comfyui8191.log"))
     return False
 
 
@@ -244,31 +254,63 @@ def build_chroma_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae, sh
     }
 
 
-def build_krea2_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae):
+def build_krea2_workflow(prompt, neg, w, h, steps, seed, cfg, unet, te, vae, loras=None):
     """Krea 2 Turbo（FP8，ComfyUI v0.47 原生）：UNETLoader + CLIPLoader(type=krea2) + qwen_image VAE。
 
     Krea 2 的 latent 是 16 通道（Wan2.1 latent format），所以用 EmptySD3LatentImage；
     文本编码器是 Qwen3-VL 4B（type 必须写 krea2，否则 tokenizer/encoder 对不上）。
     Turbo：8 步、cfg 1.0、负向空；精确指令遵循弱，构图靠 prompt 描述与参考图。
+
+    ★ 2026-12-21 K3：**必须跟 config/workflows/krea2-t2i.json 是同一条链**。
+      之前这里把 4/5 两个 CLIPTextEncode 直接接 ["2",0]（CLIPLoader）、7 号 KSampler 接 ["1",0]，
+      也就是完全绕过 LoRA —— 而模板和 Node 动态图都要经过 10 号 LoraLoader。
+      后果是同一份参数、同一台机器，`draw` 工具出的图带画风锚点，`gen-image.py --model krea2`
+      出的图不带，两边看起来都"成功"，只有肉眼看画风才发现不一样。
+      现在统一：模型和文本都过 LoRA（model 走 lora 0 号口，clip 走 lora 1 号口）。
     """
-    return {
+    wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader",
               "inputs": {"clip_name": te, "type": "krea2", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
-        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
-        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}},
         "6": {"class_type": "EmptySD3LatentImage",
               "inputs": {"width": w, "height": h, "batch_size": 1}},
-        "7": {"class_type": "KSampler",
-              "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0],
-                         "latent_image": ["6", 0], "seed": seed, "steps": steps,
-                         "cfg": cfg, "sampler_name": "euler", "scheduler": "simple",
-                         "denoise": 1.0}},
-        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
         "9": {"class_type": "SaveImage",
               "inputs": {"images": ["8", 0], "filename_prefix": "qqbot/krea2"}},
     }
+    # 先按"无 LoRA"接线，再把 LoRA 串进去（strength<=0 视为显式关闭，直接不接）
+    model_src = ["1", 0]
+    clip_src = ["2", 0]
+    for item in (loras or []):
+        try:
+            s_model = float(item.get("strength", 1.0))
+        except (TypeError, ValueError):
+            s_model = 1.0
+        # strength_clip 允许单独给；不给就跟随 model 强度
+        try:
+            s_clip = float(item.get("strength_clip", s_model))
+        except (TypeError, ValueError):
+            s_clip = s_model
+        # ★ 强度 0 = 显式关闭，不接节点。绝不能像旧 _with_loras 那样把 0 当成"用默认 1"。
+        if not item.get("name") or (s_model <= 0 and s_clip <= 0):
+            continue
+        nid = str(max(int(k) for k in wf if k.isdigit()) + 1)
+        wf[nid] = {"class_type": "LoraLoader",
+                   "inputs": {"model": model_src, "clip": clip_src,
+                              "lora_name": item["name"],
+                              "strength_model": s_model,
+                              "strength_clip": s_clip}}
+        model_src = [nid, 0]
+        clip_src = [nid, 1]
+    wf["4"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": prompt}}
+    wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": neg}}
+    wf["7"] = {"class_type": "KSampler",
+               "inputs": {"model": model_src, "positive": ["4", 0], "negative": ["5", 0],
+                          "latent_image": ["6", 0], "seed": seed, "steps": steps,
+                          "cfg": cfg, "sampler_name": "euler", "scheduler": "simple",
+                          "denoise": 1.0}}
+    wf["8"] = {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}}
+    return wf
 
 
 def build_sd_workflow(prompt, neg, w, h, steps, seed, cfg, ckpt):
@@ -555,7 +597,7 @@ def main():
         return 2
 
     if not (alive() or (a.start and ensure_started())):
-        print("[gen-image] ComfyUI 不可用。先运行 F:\\qqbot\\services\\comfyui\\start_comfyui_8191.bat")
+        print("[gen-image] ComfyUI 不可用。先运行 %s" % os.path.join(ROOT, "services", "comfyui", "start_comfyui_8191.bat"))
         return 3
 
     seed = a.seed if a.seed >= 0 else random.randint(1, 2 ** 31 - 1)
@@ -604,7 +646,7 @@ def main():
                                prof["ckpt"])
     elif is_krea2:
         wf = build_krea2_workflow(a.prompt, a.negative or "", a.w, a.h, a.steps, seed, a.cfg,
-                                  unet, prof["te"], prof["vae"])
+                                  unet, prof["te"], prof["vae"], loras=prof.get("loras"))
     elif is_chroma:
         wf = build_chroma_workflow(a.prompt, a.negative or "", a.w, a.h, a.steps, seed, a.cfg,
                                    unet, prof["te"], prof["vae"])
@@ -659,7 +701,7 @@ def main():
             hist = h[pid]
             break
     if not hist:
-        print("[gen-image] 超时未完成，检查 F:\\qqbot\\logs\\comfyui8191.log")
+        print("[gen-image] 超时未完成，检查 %s" % os.path.join(ROOT, "logs", "comfyui8191.log"))
         return 5
     if peak_t:
         print("[gen-image] 生成期间峰值温度 %dC / 风扇 %d%%" % (peak_t, peak_f))

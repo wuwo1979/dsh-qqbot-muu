@@ -30,8 +30,9 @@ const FFMPEG = join(REPO, '.venv-draw', 'Lib', 'site-packages', 'imageio_ffmpeg'
 // 2026-12-06：产物统一到「一条作品一个目录」= out/episodes/<slug>/（旧址 out/audio/sing 已归档）
 const MEDIA = join(REPO, 'out', 'episodes');
 const TMP = join(REPO, 'tmp', 'sing');
-// DSH 若以 Electron 跑，process.execPath 是 GUI 程序；优先用系统 node 跑子脚本
-const NODE = existsSync('F:/nodejs/node.exe') ? 'F:/nodejs/node.exe' : process.execPath;
+// DSH 若以 Electron 跑，process.execPath 是 GUI 程序；优先用 QQBOT_NODE 指定的系统 node，
+// 没指定就用当前进程（2026-12-22：去掉写死的 F:/nodejs/node.exe）。
+const NODE = String(process.env.QQBOT_NODE || '').trim() || process.execPath;
 // 语音条必须自己编 silk：平板那头的转码器是坏的（喂 mp3/wav/amr 全是噪音）
 const MKSILK = join(HERE, 'mksilk.mjs');
 

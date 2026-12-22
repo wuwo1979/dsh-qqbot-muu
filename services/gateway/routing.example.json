@@ -1,0 +1,24 @@
+{
+  "_comment": "网关路由的**合成**配置（测试与分发用）。这不是生产配置 —— 生产用 services/gateway/config.json，那个文件被 .gitignore 排除、只有本机有。这里的模型名和阈值只为了覆盖路由分支，故意和生产不同，免得测试偷偷依赖生产值。",
+  "routing": {
+    "long_prompt_tokens": 2000,
+    "default_backend": "strata",
+    "default_model": "test-small-8b",
+    "strata_model": "test-large-35b",
+    "default_context_window": 32768,
+    "strata_context_window": 262144,
+    "ollama_models": ["test-small-8b", "test-vision-8b"],
+    "strata_models": ["test-large-35b", "test-compact"],
+    "aliases": {
+      "local-auto": "auto",
+      "auto": "auto",
+      "fast": "test-small-8b",
+      "strata": "test-large-35b",
+      "companion": "test-compact"
+    }
+  },
+  "cloud": {
+    "enabled": false,
+    "model": "test-cloud-model"
+  }
+}

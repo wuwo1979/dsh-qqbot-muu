@@ -1,0 +1,276 @@
+{
+  "_doc": "生图模型档位表（唯一口径）。按本机 22GB 显存 + 64GB 内存规划：Krea 2 FP8 为默认精度档，SDXL/GGUF 降级路线已归档。",
+  "hardware": {
+    "vram_gb": 22,
+    "ram_gb": 64,
+    "policy": "FP8 默认；block swap 仅作峰值余量，不是默认；不按 8GB 经验设 tile 上限"
+  },
+  "models": {
+    "krea2": {
+      "engine": "krea2",
+      "model": "krea2_turbo_fp8.safetensors",
+      "unet_dir": "diffusion_models",
+      "te": "qwen3vl_4b_fp8_scaled.safetensors",
+      "vae": "qwen_image_vae.safetensors",
+      "clip": "krea2",
+      "prompt_lang": "natural_dense",
+      "size": [
+        1536,
+        864
+      ],
+      "params": {
+        "steps": 8,
+        "cfg": 1.0
+      },
+      "precision": "fp8",
+      "lora": {
+        "name": "krea2_identity_edit_v2",
+        "strength": 0.9,
+        "reference_mode": "in_context"
+      },
+      "caps": [
+        "t2i",
+        "local_edit",
+        "tiled_refine",
+        "resample"
+      ],
+      "role": "精度主力（Krea 2 Turbo FP8 + Identity Edit V2）",
+      "notes": "Turbo CFG=1 负向必须空；构图锁定靠参考图/LoRA，不靠 prompt 指令。"
+    },
+    "krea": {
+      "engine": "flux",
+      "model": "krea",
+      "prompt_lang": "natural",
+      "size": [
+        1216,
+        688
+      ],
+      "params": {
+        "steps": 30,
+        "guidance": 4.0
+      },
+      "caps": [
+        "t2i",
+        "img2img"
+      ],
+      "role": "旧构图档（保留作回退，不再出新片）",
+      "notes": "FLUX.1-krea；SDXL 两档已按新规划清理。"
+    },
+    "chroma": {
+      "engine": "chroma",
+      "model": "Chroma1-HD-fp8mixed.safetensors",
+      "prompt_lang": "natural",
+      "size": [
+        1024,
+        1024
+      ],
+      "params": {
+        "steps": 26,
+        "cfg": 4.0
+      },
+      "te": "t5-v1_1-xxl-encoder-Q8_0.gguf",
+      "vae": "ae.safetensors",
+      "caps": [
+        "t2i",
+        "img2img"
+      ],
+      "role": "无审查档（Chroma1-HD，8.9B，FLUX-schnell 血统）",
+      "notes": "由 image-policy 在 LLM 为 uncensored 时自动选中；写实/插画都能出，风格靠提示词。"
+    }
+  },
+  "pipelines": {
+    "krea2-precision": {
+      "doc": "Krea 2 精度档：1536 首采 → 原生局部编辑（只框脸/眼/发丝边/褶皱交界）→ 可选 tiled refine → 1.5x Lanczos + 0.35 二次采样 → RTX VSR 2x。平坦区不接收重绘。",
+      "stages": [
+        {
+          "op": "compose",
+          "model": "krea2",
+          "size": [
+            1536,
+            864
+          ]
+        },
+        {
+          "op": "local_edit",
+          "model": "krea2",
+          "impl": "krea2_edit_nodes",
+          "latent_feather": 64,
+          "composite_feather": 48,
+          "denoise": 0.3,
+          "boxes": [
+            "face",
+            "eyes",
+            "hair_edge",
+            "fabric_folds"
+          ]
+        },
+        {
+          "op": "tiled_refine",
+          "model": "krea2",
+          "denoise": 0.35,
+          "tile": 1024,
+          "overlap": 128,
+          "lora": "krea2_identity_edit_v2",
+          "optional": true
+        },
+        {
+          "op": "upscale",
+          "method": "lanczos",
+          "scale": 1.5
+        },
+        {
+          "op": "resample",
+          "model": "krea2",
+          "denoise": 0.35
+        },
+        {
+          "op": "vsr_upscale",
+          "scale": 2,
+          "quality": "ULTRA"
+        }
+      ]
+    },
+    "krea2-draft": {
+      "doc": "只要构图，不做精度链（快速试镜）",
+      "stages": [
+        {
+          "op": "compose",
+          "model": "krea2",
+          "size": [
+            1536,
+            864
+          ]
+        }
+      ]
+    },
+    "uncensored-still": {
+      "doc": "无审查档出图（Chroma1-HD）：单阶段 1024 或 1536，按提示词风格走。",
+      "stages": [
+        {
+          "op": "compose",
+          "model": "chroma",
+          "size": [
+            1024,
+            1024
+          ]
+        }
+      ]
+    },
+    "uncensored-detail": {
+      "doc": "无审查档 + 1.5x 重采样（Chroma img2img 0.35）",
+      "stages": [
+        {
+          "op": "compose",
+          "model": "chroma",
+          "size": [
+            1024,
+            1024
+          ]
+        },
+        {
+          "op": "upscale",
+          "method": "lanczos",
+          "scale": 1.5
+        },
+        {
+          "op": "resample",
+          "model": "chroma",
+          "denoise": 0.35
+        }
+      ]
+    }
+  },
+  "tooling": {
+    "krea2_fp8": {
+      "type": "model",
+      "path": "ComfyUI/models/diffusion_models/krea2_turbo_fp8.safetensors",
+      "provides": [
+        "Krea 2 Turbo FP8 (12.9GB)"
+      ],
+      "installed": false,
+      "hint": "ModelScope Comfy-Org/Krea-2 → diffusion_models/krea2_turbo_fp8.safetensors"
+    },
+    "krea2_te": {
+      "type": "text_encoder",
+      "path": "ComfyUI/models/text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+      "provides": [
+        "Qwen3-VL 4B FP8"
+      ],
+      "installed": false,
+      "hint": "同仓库 text_encoders/qwen3vl_4b_fp8_scaled.safetensors（5.2GB）"
+    },
+    "krea2_vae": {
+      "type": "vae",
+      "path": "ComfyUI/models/vae/qwen_image_vae.safetensors",
+      "provides": [
+        "Qwen Image VAE"
+      ],
+      "installed": false,
+      "hint": "同仓库 vae/qwen_image_vae.safetensors（0.25GB），别用 Wan VAE"
+    },
+    "krea2_identity_edit_v2": {
+      "type": "lora",
+      "path": "ComfyUI/models/loras/krea2_identity_edit_v2.safetensors",
+      "provides": [
+        "reference_mode=in_context"
+      ],
+      "installed": false,
+      "hint": "lbouaraba/comfyui-krea2edit 配套 V2 LoRA；HF 镜像没检索到，需主人给下载源或走 Ko-fi/作者页"
+    },
+    "comfyui-krea2edit": {
+      "type": "custom_node",
+      "path": "ComfyUI/custom_nodes/comfyui-krea2edit",
+      "provides": [
+        "Krea2EditModelPatch",
+        "Krea2EditGroundedEncode"
+      ],
+      "installed": true,
+      "hint": "已 clone；Krea 2 原生 in-context 编辑（双条件：latent tokens + 视觉 grounding）"
+    },
+    "ComfyUI-TiledUpscale": {
+      "type": "custom_node",
+      "path": "ComfyUI/custom_nodes/ComfyUI-TiledUpscale",
+      "provides": [
+        "TiledRefine"
+      ],
+      "installed": true,
+      "hint": "已 clone；reference-latent edit 模型的 tiled refine"
+    },
+    "rtx_vsr": {
+      "type": "comfy_node",
+      "path": "ComfyUI/custom_nodes/ComfyUI-NVIDIA-RTX-VSR-Pro",
+      "provides": [
+        "RTX VSR 2x"
+      ],
+      "installed": true,
+      "hint": "已 clone；quality=ULTRA，替代外挂 ESRGAN 主放大"
+    },
+    "chroma_fp8": {
+      "type": "model",
+      "path": "ComfyUI/models/diffusion_models/Chroma1-HD-fp8mixed.safetensors",
+      "provides": [
+        "Chroma1-HD fp8mixed (9.19GB)"
+      ],
+      "installed": false,
+      "hint": "ModelScope Comfy-Org/Chroma1-HD → split_files/diffusion_models/Chroma1-HD-fp8mixed.safetensors"
+    },
+    "chroma_t5": {
+      "type": "text_encoder",
+      "path": "ComfyUI/models/text_encoders/t5-v1_1-xxl-encoder-Q8_0.gguf",
+      "provides": [
+        "T5-XXL Q8"
+      ],
+      "installed": false,
+      "hint": "复用 FLUX 的 T5（已在 .models/flux-dev-gguf 里有软链）"
+    },
+    "chroma_vae": {
+      "type": "vae",
+      "path": "ComfyUI/models/vae/ae.safetensors",
+      "provides": [
+        "FLUX VAE"
+      ],
+      "installed": false,
+      "hint": "复用 FLUX 的 ae.safetensors"
+    }
+  }
+}

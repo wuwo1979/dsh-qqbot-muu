@@ -18,7 +18,6 @@
     "enabled": true,
     "idleUnloadSec": 1800,
     "_stopCmd说明": "非 Ollama 端点卸载方式：空闲超过 idleUnloadSec 就执行 <stopCmd> launch --stop，把 Qwen4 整服务停掉释放显存；下次调用失败会用 autoStartCmd 拉起。",
-    "stopCmd": "C:\\Users\\Administrator\\AppData\\Local\\Strata\\components\\control\\0.1.74.4\\bin\\strata.cmd",
     "pinnedKeepAlive": "10m",
     "looseKeepAlive": "0",
     "watchMs": 20000
@@ -32,8 +31,6 @@
   "c2cLocal": true,
   "_offline自愈说明": "Ollama 桌面版被关掉时，整晚每条简单消息都会回落云端（2026-12-04 实测：日志连着 cloud/ollama-offline，ollama ps 为空）。autoStartOllama=true 会在健康检查失败时自动拉起服务（60 秒最多一次）。",
   "autoStartOllama": false,
-  "autoStartCmd": "F:\\qqbot\\services\\compute\\start_strata_qwen4_ud_fast.bat",
-  "stopCmd": "C:\\Users\\Administrator\\AppData\\Local\\Strata\\components\\control\\0.1.74.4\\bin\\strata.cmd",
   "_唤醒说明": "Qwen4 走 8080（8090 留给网关）。空闲 idleUnloadSec 秒后 model-policy 执行 `<stopCmd> launch --stop` 释放显存；下一条消息 health 失败时 autoStartCmd 拉起（60 秒限频），冷启实测 41~45 秒（已存 preset qwen4-32k），这期间照常回落云端。dsh 侧同理由 local-models.js 的 strataStartCmd 负责叫醒。",
   "maxInputChars": 400,
   "historyTurns": 6,
@@ -48,7 +45,6 @@
   "unmentionedProb": 0.3,
   "ownerToo": true,
   "brainHoldMs": 3000,
-  "dataRoot": "F:/qqbot/dshqqbot",
   "_最近修改": "2026-12-05 本地默认切到 Qwen4-35B-A3B（Compact + q4 查表，strata q4_lite 引擎，127.0.0.1:8080/v1，关思考后短句 0.35~1.1s、30~50 tok/s，显存 14.8/22GB；启动脚本 services/compute/start_strata_qwen4.bat）。8B 自训线仍保留：muu-8b-q8 会原样吐 [信条]/[成长] 注入块，已不可用；回退方式=provider 改回 ollama、baseUrl 11434、model muu-8b-q8:latest。",
   "_冷启动说明": "Q8 模型冷启动约 18 秒（8.7GB 从盘读进显存），所以 keepAlive 15m 常驻、空闲 5 分钟才卸、timeoutMs 45s —— 否则每次对话都撞 20s 超时回落云端，本地代答等于没用。"
 }

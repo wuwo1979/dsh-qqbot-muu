@@ -1,0 +1,126 @@
+{
+  "_doc": "Krea2 Turbo FP8 文生图固定工作流（ComfyUI API 格式）。**这是 Krea2 档的唯一事实源**：draw-core.mjs 里的 comfyKrea2Workflow() 会把本文件读进来、只替换占位符（<PROMPT> / <NEGATIVE> / <WIDTH> / <HEIGHT> / <SEED> / <STEPS> / <CFG>），节点和连线一律以本文件为准。改模型、改 lora、改采样器就改这里，不要再改代码里的内联图（2026-12-21 之前是两份事实源，改一处忘另一处）。scripts/gen-image.py 的 build_krea2_workflow 与本文件**同链**（2026-12-21 K3 之前它绕过 10 号 LoRA，同一份参数出的图画风不同；现已对齐，并由 scripts/selftest-draw-krea2.mjs 的 [K3] 段从 SaveImage 反向遍历守住）。",
+  "_lora_note": "10 号 LoraLoader 是画风锚点（2D 日系细线稿+硬赛璐璐）。强度 0 = 显式关闭：运行时会把这个节点删掉，并把 4/5 的 clip 从 ['10',1] 改回 ['2',0]、7 的 model 从 ['10',0] 改回 ['1',0]——CLIPLoader 只有 slot 0 一个输出口（写 1 会 400）。代码自动跟随引用，不会因为删节点而断线。",
+  "_twopass_note": "二采片段（20/21/30 号）由代码按 comfyTwoPass 决定是否挂上；模板里只放基础段。二采参数见 draw-config.json 的 comfyUpscaleBy / comfyRefineSteps / comfyRefineDenoise / comfyFinalMax。",
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "krea2_turbo_fp8.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
+      "type": "krea2",
+      "device": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    }
+  },
+  "10": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "clip": [
+        "2",
+        0
+      ],
+      "lora_name": "krea2_style_reference.safetensors",
+      "strength_model": 1.0,
+      "strength_clip": 1.0
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "10",
+        1
+      ],
+      "text": "<PROMPT>"
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "10",
+        1
+      ],
+      "text": "<NEGATIVE>"
+    }
+  },
+  "6": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": "<WIDTH>",
+      "height": "<HEIGHT>",
+      "batch_size": 1
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "10",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "6",
+        0
+      ],
+      "seed": "<SEED>",
+      "steps": "<STEPS>",
+      "cfg": "<CFG>",
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "8",
+        0
+      ],
+      "filename_prefix": "qqbot/krea2"
+    }
+  },
+  "_size_note": "画幅是本文件的占位符，不是硬编码尺寸。样张（1536×864 横版）只是当初验证时用的参数，运行时由 draw-config.json 的档位决定：profiles.krea2 是 1024×1024 方图。**这个差异是有意的，不要抹平** —— 抹平等于让模板去管别人的画幅。快速档/精细档/横版样张的差别在 draw-config.json 的档位里，不在本文件。",
+  "_size_sample": {
+    "width": 1536,
+    "height": 864,
+    "note": "当初验证用的横版样张尺寸，仅供参考，不参与运行"
+  }
+}

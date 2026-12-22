@@ -1,4 +1,4 @@
-﻿<#
+<#
   sleep-reminder.ps1  ——  23:20 睡前提醒（Windows 侧）
 
   由计划任务 QQSleepReminder 每天 23:20 调用：
@@ -24,16 +24,20 @@
 #>
 [CmdletBinding()]
 param(
-    [int]$HoldSeconds = 30,
+    [int]$HoldSeconds = 90,
     [switch]$NoWindow,
     [switch]$Force,
-    [string]$LogPath = 'F:\qqbot\logs\boot.log'
+    [string]$LogPath = ""
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
 
+# param() 里拿不到 $QQBOT_ROOT，默认值在这里补
+if (-not $LogPath) { $LogPath = "$QQBOT_ROOT\logs\boot.log" }
 $ErrorActionPreference = 'Continue'
 
 $title = 'qqbot 睡前提醒'
-$text = '5 分钟后休眠，qqbot 会一起睡'
+$text = "5 分钟后休眠，qqbot 会一起睡`r`n要接着跑任务就点「今晚不关机」"
 
 function Write-BootLog {
     param([string]$Message)
@@ -90,8 +94,11 @@ if (-not $NoWindow) {
         [System.Windows.Forms.Application]::EnableVisualStyles()
 
         $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        $w = 430
-        $h = 140
+        $w = 470
+        $h = 200
+        # 2026-12-16：23:25 的休眠脚本会读这个标记，内容为当天 yyyy-MM-dd。
+        # 只认当天的日期，用完即删，所以「跳过」永远只作用于今晚这一次。
+        $skipFlag = "$QQBOT_ROOT\data\sleep-skip-tonight.flag"
 
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $title
@@ -108,9 +115,52 @@ if (-not $NoWindow) {
         $lbl.Dock = [System.Windows.Forms.DockStyle]::Fill
         $lbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
         $lbl.ForeColor = [System.Drawing.Color]::White
-        $lbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 13, [System.Drawing.FontStyle]::Bold)
+        $lbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
         $lbl.Add_Click({ $form.Close() })
+
+        $panel = New-Object System.Windows.Forms.Panel
+        $panel.Dock = [System.Windows.Forms.DockStyle]::Bottom
+        $panel.Height = 54
+        $panel.BackColor = [System.Drawing.Color]::FromArgb(24, 32, 48)
+
+        $btnSkip = New-Object System.Windows.Forms.Button
+        $btnSkip.Text = '今晚不关机'
+        $btnSkip.Dock = [System.Windows.Forms.DockStyle]::Right
+        $btnSkip.Width = 160
+        $btnSkip.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+        $btnSkip.ForeColor = [System.Drawing.Color]::White
+        $btnSkip.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
+        $btnSkip.Add_Click({
+            try {
+                $dir = Split-Path -Parent $skipFlag
+                if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+                $today = Get-Date -Format 'yyyy-MM-dd'
+                Set-Content -LiteralPath $skipFlag -Value $today -Encoding ASCII -ErrorAction Stop
+                Write-BootLog ('skip-requested date=' + $today + ' flag=' + $skipFlag)
+                $lbl.Text = "已跳过今晚休眠`r`n23:25 不会休眠，明晚照旧"
+            } catch {
+                Write-BootLog ('skip-requested FAIL ' + $_.Exception.Message)
+                $lbl.Text = "跳过失败：写标记出错`r`n详见 $LogPath"
+            }
+            $timer.Stop()
+            $timer.Interval = 3000
+            $timer.Start()
+        })
+
+        $btnOk = New-Object System.Windows.Forms.Button
+        $btnOk.Text = '知道了'
+        $btnOk.Dock = [System.Windows.Forms.DockStyle]::Right
+        $btnOk.Width = 110
+        $btnOk.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+        $btnOk.ForeColor = [System.Drawing.Color]::White
+        $btnOk.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11)
+        $btnOk.Add_Click({ $form.Close() })
+
+        $panel.Controls.Add($btnSkip)
+        $panel.Controls.Add($btnOk)
+
         $form.Controls.Add($lbl)
+        $form.Controls.Add($panel)
 
         $timer = New-Object System.Windows.Forms.Timer
         $timer.Interval = ([Math]::Max(2, $HoldSeconds)) * 1000

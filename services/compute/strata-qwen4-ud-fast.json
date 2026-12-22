@@ -1,0 +1,30 @@
+{
+  "_说明": "Qwen4/3.6-35B-A3B UD-Q4_K_XL 快速档运行配置。2026-12-08 重写：原配置里有 7 个参数被引擎判为「不是本引擎的选项」直接丢弃（--draft-tokens / --loop / --parallel / --expert-cache auto / --effort / --tune quick / --mtp auto），等于此前一个优化都没生效。下面每一项都对齐 0.1.67 引擎的 --help，只做不改答案的提速。",
+  "_生效依据": "本机引擎 0.1.67（qwen35moe）实测只认 --native / --max-context / --prefill / --mtp N / --kv；--spec、--spec-min-p、--ple-io、--prompt-cache、--expert-cache、--loop、--parallel、--draft-tokens、--effort、--tune 全部回 'ignoring ... not an option of this engine'。所以这里只留真生效的项，其余靠 STRATA_* 环境变量（见启动 bat）。",
+  "_实测": "12-08 A/B（同一台机、同一提示词、各跑一遍）：prompt 3.2K 937->1417 tok/s，25.6K 927->1377，96K 410->506；decode 128 tok 75.6->86.5 tok/s。--kv-resident 20480 把 KV 的绝大部分放到固定内存、只留前 20480 cell 在显存，腾出的显存进了专家槽，所以两条曲线一起涨，答案不变（KV 仍是 int8，不是降精度）。decode 短输出（16 tok）能到 148~153 tok/s，那是因为 MTP 草稿 10/10 全中。",
+  "exe": "component:strata-engine",
+  "args": [
+    "--native",
+    "F:/Ollama/strata-model/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+    "--max-context",
+    "131072",
+    "--prefill",
+    "auto",
+    "--mtp",
+    "2",
+    "--kv",
+    "int8",
+    "--kv-resident",
+    "20480"
+  ],
+  "cwd": "<STRATA:control>",
+  "tokenizer": "F:/Ollama/strata-model/packs/qwen36-ud-q4_k_xl/tokenizer",
+  "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+  "arch": "qwen35moe",
+  "log": "<REPO>/logs/strata-qwen4-ud.log",
+  "lib_dirs": [],
+  "port": 8180,
+  "gpu": 0,
+  "gpus_asked": true,
+  "open_browser": false
+}

@@ -54,8 +54,8 @@ const __repoRoot = (() => {
 //   pnpm --dir "<profile>" install --no-frozen-lockfile
 // 桌面端重启时会自己跑一遍这个 install；也可以用 scripts/dsh-profile-install.mjs。
 
-import { existsSync, lstatSync, readlinkSync, symlinkSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, lstatSync, readlinkSync, symlinkSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 
 /** [包名, 真身绝对路径] —— 和 package.json 的 dsh.profile.bundles 对应 */
 const PLUGINS = [
@@ -71,7 +71,39 @@ const dshHome = homeIndex >= 0 && args[homeIndex + 1]
   ? resolve(args[homeIndex + 1])
   : join(process.env.APPDATA ?? join(process.env.USERPROFILE ?? '', 'AppData', 'Roaming'), 'dsh-desktop', 'harness')
 
-const profileDir = join(dshHome, 'profiles', 'web')
+/**
+ * 2026-12-20 修：这里原来写死 `profiles/web`，和 dsh-profile-preflight.mjs 是同一个 bug。
+ *   DSH 0.14 起默认 profile 换成了 desktop，写死 web 会让 --repair 去修一个不跑的目录，
+ *   真正在跑的 desktop 依旧带着危险写法 —— 等于没修。
+ * 现在：--profile 显式优先 → DSH_PROFILE → profiles/ 下第一个装了本插件的目录。
+ */
+const profIndex = args.indexOf('--profile')
+const explicitProf = profIndex >= 0 && args[profIndex + 1] ? String(args[profIndex + 1]).trim() : ''
+
+function pickProfileDir() {
+  const root = join(dshHome, 'profiles')
+  if (explicitProf) return join(root, explicitProf)
+  const envProf = (process.env.DSH_PROFILE || '').trim()
+  if (envProf && existsSync(join(root, envProf, 'package.json'))) return join(root, envProf)
+  let names = []
+  try { names = readdirSync(root) } catch { return join(root, 'web') }
+  const installed = []
+  for (const name of names) {
+    if (name.startsWith('.') || /safe-mode$/i.test(name)) continue
+    const dir = join(root, name)
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }
+      const hit = PLUGINS.some(([p]) => p in deps) || (pkg.dsh?.profile?.bundles || []).some((b) => PLUGINS.some(([p]) => p === b))
+      if (hit) installed.push(dir)
+    } catch { /* 没有 package.json 或者坏了，跳过 */ }
+  }
+  // desktop 是 DSH 0.14+ 的默认 profile，优先挑它
+  const desk = installed.find((d) => basename(d) === 'desktop')
+  return desk || installed[0] || join(root, 'web')
+}
+
+const profileDir = pickProfileDir()
 const manifestPath = join(profileDir, 'package.json')
 const localDir = join(profileDir, 'local-plugins')
 
@@ -113,10 +145,18 @@ manifest.dsh ??= {}
 manifest.dsh.profile ??= {}
 manifest.dsh.profile.bundles ??= []
 
-// 1) 一切绝对盘符的 file: 依赖都是雷（pnpm 10 会拼成 <profile>\F:\...）
+// 1) 一切绝对盘符的 file:/link: 依赖都是雷（pnpm 10 会拼成 <profile>\F:\...）
+//    2026-12-20 修：原来只认 `file:`，`link:F:/...` 直接放行 —— 而 .dsh 那套 profile 里
+//    正好有两个第三方插件用的是 link: 绝对路径，--check 报「配置正常」，实际是假绿。
+//    只查自己 PLUGINS 名单里的包也有同样毛病：不认识的依赖一律不检查。这里改成扫全部依赖。
 for (const [name, spec] of Object.entries(manifest.dependencies)) {
-  if (typeof spec === 'string' && /^file:[a-zA-Z]:/.test(spec)) {
+  if (typeof spec === 'string' && /^(file|link):[a-zA-Z]:/.test(spec)) {
     problems.push(`依赖 ${name} 用了绝对路径 ${spec} —— pnpm 10 会 ENOENT，必须改成相对路径`)
+  }
+}
+for (const [name, spec] of Object.entries(manifest.devDependencies || {})) {
+  if (typeof spec === 'string' && /^(file|link):[a-zA-Z]:/.test(spec)) {
+    problems.push(`devDependencies ${name} 用了绝对路径 ${spec} —— 同样会被 pnpm 10 拼坏`)
   }
 }
 

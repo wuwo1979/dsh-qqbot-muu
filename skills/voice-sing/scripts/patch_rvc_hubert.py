@@ -13,11 +13,20 @@ fairseq 0.12.2 编不出 C++ 扩展。这里把它改成「fairseq 优先，HF �
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
-DEFAULT_VENV = Path(r"F:\qqbot\.models\voice-sing-venv")
-HF_SCRIPT = Path(r"F:\qqbot\skills\voice-sing\scripts\hubert_hf.py")
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
+
+DEFAULT_VENV = Path(_ROOT + "/" + '.models/voice-sing-venv')
+HF_SCRIPT = Path(_ROOT + "/" + 'skills/voice-sing/scripts/hubert_hf.py')
 
 UTILS_PATCHED = '''import os
 import sys
@@ -25,7 +34,6 @@ import sys
 # ---- 本机补丁：fairseq 装不上时用 HF transformers 的 HuBERT 顶替 ----
 # 原始实现只认 fairseq.checkpoint_utils.load_model_ensemble_and_task。
 _HF_FALLBACK = None
-
 
 def _hf_hubert(config):
     global _HF_FALLBACK
@@ -36,7 +44,6 @@ def _hf_hubert(config):
         from hubert_hf import HubertHF  # noqa: WPS433
         _HF_FALLBACK = HubertHF
     return _HF_FALLBACK(device=config.device, half=getattr(config, "is_half", False))
-
 
 def get_index_path_from_model(sid):
     return next(
@@ -52,7 +59,6 @@ def get_index_path_from_model(sid):
         ),
         "",
     )
-
 
 def load_hubert(config, lib_dir):
     ckpt = f"{{lib_dir}}/base_model/hubert_base.pt"
@@ -83,7 +89,6 @@ __all__ = ["utils", "checkpoint_utils"]
 
 FAIRSEQ_STUB_UTILS = '''import torch
 
-
 def index_put(x, indices, vals):
     """fairseq.utils.index_put 的最小等价实现（只在 hubert 前向里用）。"""
     x = x.clone()
@@ -98,7 +103,6 @@ FAIRSEQ_STUB_CKPT = '''def load_model_ensemble_and_task(filenames, arg_overrides
     )
 '''
 
-
 def write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.read_text(encoding="utf-8") == text:
@@ -106,7 +110,6 @@ def write(path: Path, text: str) -> None:
         return
     path.write_text(text, encoding="utf-8")
     print(f"  已写: {path}")
-
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
@@ -129,7 +132,6 @@ def main(argv=None) -> int:
     write(fs / "checkpoint_utils.py", FAIRSEQ_STUB_CKPT)
     print("完成。")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

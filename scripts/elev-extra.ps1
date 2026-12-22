@@ -11,8 +11,18 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$LogPath = 'F:\qqbot\logs\elev-extra.log'
+    [string]$LogPath = ""
 )
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+
+# param() 里拿不到 $QQBOT_ROOT，默认值在这里补
+if (-not $LogPath) { $LogPath = "$QQBOT_ROOT\logs\elev-extra.log" }
+# 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+$QQBOT_PY = if ($env:QQBOT_PY) { $env:QQBOT_PY }
+    elseif (Test-Path "$QQBOT_ROOT\.venv-draw\Scripts\python.exe") { "$QQBOT_ROOT\.venv-draw\Scripts\python.exe" }
+    else { "python" }
+
 
 $ErrorActionPreference = 'Continue'
 
@@ -36,8 +46,8 @@ $fail = 0
 
 # ---------------------------------------------------------------- 1) 风扇 45%
 Log '--- [1] apply-fan-gpu45.py 45 ---'
-$py = 'E:\Anaconda\envs\ai25\python.exe'
-$script = 'F:\qqbot\scripts\apply-fan-gpu45.py'
+$py = '$QQBOT_PY'
+$script = "$QQBOT_ROOT\scripts\apply-fan-gpu45.py"
 if (-not (Test-Path -LiteralPath $script)) {
     Log ('WARN: missing ' + $script)
     $fail++
@@ -45,7 +55,7 @@ if (-not (Test-Path -LiteralPath $script)) {
     Log ('WARN: missing python ' + $py)
     $fail++
 } else {
-    Push-Location 'F:\qqbot\scripts'
+    Push-Location "$QQBOT_ROOT\scripts"
     try {
         $o = & $py $script 45 2>&1 | Out-String
         foreach ($ln in ($o -split "`r?`n")) {
@@ -66,13 +76,13 @@ if (-not (Test-Path -LiteralPath $script)) {
 Log '--- [2] snapshots ---'
 try {
     $pa = (& powercfg.exe /a 2>&1 | Out-String)
-    Set-Content -LiteralPath 'F:\qqbot\logs\powercfg-a.log' -Value $pa -Encoding UTF8
+    Set-Content -LiteralPath "$QQBOT_ROOT\logs\powercfg-a.log" -Value $pa -Encoding UTF8
     Log ('powercfg /a  => ' + ($pa.Trim() -replace "`r?`n", ' / '))
 } catch { Log ('WARN powercfg /a: ' + $_.Exception.Message); $fail++ }
 
 try {
     $wt = (& powercfg.exe /waketimers 2>&1 | Out-String)
-    Set-Content -LiteralPath 'F:\qqbot\logs\waketimers.log' -Value $wt -Encoding UTF8
+    Set-Content -LiteralPath "$QQBOT_ROOT\logs\waketimers.log" -Value $wt -Encoding UTF8
     Log ('powercfg /waketimers => ' + ($wt.Trim() -replace "`r?`n", ' / '))
     if ($wt -match 'QQBootWake') { Log 'waketimers: OK - QQBootWake 的唤醒定时器已注册' }
     else { Log 'WARN: waketimers 里没看到 QQBootWake'; $fail++ }

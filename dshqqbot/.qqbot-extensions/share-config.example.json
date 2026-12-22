@@ -1,0 +1,41 @@
+{
+  "_说明": "主动分享（给爸爸妈妈）。mode=interval 距上次满 intervalMinutes 就自动排一条；mode=manual 完全不自动，只等 tools…",
+  "enabled": true,
+  "mode": "interval",
+  "intervalMinutes": 240,
+  "quietHours": {
+    "start": 23,
+    "end": 8
+  },
+  "dailyMax": 2,
+  "perTargetMax": 1,
+  "targets": [],
+  "timePolicy": {
+    "enabled": true,
+    "onlyValley": true,
+    "valley": [
+      {
+        "start": 0,
+        "end": 8
+      },
+      {
+        "start": 12,
+        "end": 14
+      },
+      {
+        "start": 22,
+        "end": 24
+      }
+    ],
+    "avoidWeekday": [
+      {
+        "start": 9,
+        "end": 12
+      },
+      {
+        "start": 14,
+        "end": 18
+      }
+    ]
+  }
+}

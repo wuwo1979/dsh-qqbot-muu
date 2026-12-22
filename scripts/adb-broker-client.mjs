@@ -32,7 +32,12 @@ function nodeBin() {
   const override = String(process.env.ADB_BROKER_NODE || '').trim()
   if (override) return override
   if (/node(\.exe)?$/i.test(process.execPath)) return process.execPath
-  for (const p of ['F:/nodejs/node.exe', 'C:/Program Files/nodejs/node.exe']) {
+  // 2026-12-19：兜底路径跟着环境变量走，不写死作者机的盘符
+  for (const p of [
+    join(process.env.ProgramFiles || 'C:/Program Files', 'nodejs', 'node.exe'),
+    join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'nodejs', 'node.exe'),
+    join(process.env.LOCALAPPDATA || '', 'Programs', 'nodejs', 'node.exe'),
+  ]) {
     try { if (existsSync(p)) return p } catch { /* ignore */ }
   }
   return 'node'

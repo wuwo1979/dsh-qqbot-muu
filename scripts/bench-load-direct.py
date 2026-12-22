@@ -2,16 +2,18 @@
 
 用法: python bench-load-direct.py   (默认 150 秒)
 """
+from pathlib import Path
 import csv
 import json
 import subprocess
 import sys
 import time
 import urllib.request
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 URL = "http://127.0.0.1:8080/v1/chat/completions"
 DUR = float(sys.argv[1]) if len(sys.argv) > 1 else 150.0
-OUT = r"F:\qqbot\logs\fan-bench-direct-%s.csv" % time.strftime("%Y%m%d-%H%M%S")
+OUT = str(REPO / "logs" / "fan-bench-direct-%s.csv") % time.strftime("%Y%m%d-%H%M%S")
 PROMPT = "用中文写一段关于深海鲸鱼的科普，尽量长。"
 
 

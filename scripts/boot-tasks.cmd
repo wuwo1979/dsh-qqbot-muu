@@ -3,47 +3,82 @@ setlocal EnableExtensions EnableDelayedExpansion
 chcp 936 >nul
 
 REM ############################################################################
-REM #  boot-tasks.cmd  ¡ª¡ª  ¿ª»ú / »½ÐÑºóµÄ×ÜÈë¿Ú£¨Î¨Ò»Èë¿Ú£¬±ðÈËÍùÀï¼Ó²½Öè£©
+REM #  boot-tasks.cmd     / ÑºÚ£Î¨Ò»Ú£Ó²è£©
 REM #
-REM #  Ë­µ÷ÓÃËü£º
-REM #    - ¼Æ»®ÈÎÎñ QQBootWake£ºÃ¿Ìì 07:30£¨WakeToRun=true£¬»á°Ñ»úÆ÷´Ó S4 ½ÐÐÑ£©
-REM #    - Í¬Ò»ÈÎÎñµÄ AtLogOn ´¥·¢£ºÊÖ¶¯¿ª»ú / ÖØÆôµÇÂ¼ºóÒ²ÅÜÒ»±é
-REM #    - ÊÖ¹¤£ºcmd /c F:\qqbot\scripts\boot-tasks.cmd
+REM #  Ë­
+REM #    - Æ» QQBootWakeÃ¿ 07:30WakeToRun=trueÑ» S4 Ñ£
+REM #    - Í¬Ò» AtLogOn Ö¶ / Â¼Ò²Ò»
+REM #    - Ö¹cmd /c %QQBOT_ROOT%\scripts\boot-tasks.cmd
 REM #
-REM #  ·ÖÇø£¨¼Ó²½Öè¾ÍÕÒ [3.5] / [4.5] ÕâÖÖ±àºÅ£¬°´±àºÅË³Ðò²å£¬±ð¸ÄÇ°ÃæµÄ£©£º
-REM #    [1]   ¿ª³¡£º¿ªÊ¼Ê±¼ä¡¢»úÆ÷Ãû
-REM #    [2]   ÍøÂç£ºÈ¡ IPv4 -> logs\boot.log + data\net\last-ip.txt
-REM #    [3]   ±¾µØ·þÎñ£ºlocalai(8188) / Íø¹Ø(8090) / ËãÁ¦Ãæ°å(8199)
-REM #          È«²¿Òþ²ØºóÌ¨£¬ÆðÍê¸÷Ì½Ò»´Î½¡¿µÐ´ÈÕÖ¾
-REM #    [3.5] << ÐÂ·þÎñ / ÐÂ²½Öè²åÕâÀï >>
-REM #    [4]   qq-whitelist.cmd£¨ÁíÒ»¸ö´úÀíÔÚÐ´£»²»´æÔÚ¾Í skipped£¬²»±¨´í£©
-REM #    [4.5] << ÐèÒªÍøÂç/·þÎñÒÑ¾ÍÐ÷µÄ²½Öè²åÕâÀï >>
-REM #    [4.6] ¶ÏµãÐø´« Coder Ä£ÐÍ£¨ÓÐ .part ²ÅÆð strata install£¬ºóÌ¨³¤ÅÜ£©
-REM #    [5]   ÊÕÎ²£º½áÊøÊ±¼ä + ×ÜºÄÊ±
+REM #  Ó² [3.5] / [4.5] Ö±Å£Ë³å£¬Ç°Ä£
+REM #    [1]   Ê¼Ê±ä¡¢
+REM #    [2]   ç£ºÈ¡ IPv4 -> logs\boot.log + data\net\last-ip.txt
+REM #    [3]   Ø·localai(8188) / (8090) / (8199)
+REM #          È«ØºÌ¨Ì½Ò»Î½Ð´Ö¾
+REM #    [3.5] << Â· / Â² >>
+REM #    [4]   qq-whitelist.cmdÒ»Ð´Ú¾ skipped
+REM #    [4.5] << Òª/Ñ¾Ä² >>
+REM #    [4.6] Ïµ Coder Ä£Í£ .part  strata installÌ¨Ü£
+REM #    [5]   Î²Ê± + ÜºÊ±
 REM #
-REM #  Ô¼¶¨£º
-REM #    - ÈÕÖ¾Ò»ÂÉ F:\qqbot\logs\boot.log£¨Ê±¼ä´ÁÖ»È¡ %date% µÄÊý×Ö¶Î£©£¬ÄÚÈÝÖ»ÓÃ ASCII ¹Ø¼ü´Ê
-REM #      £¨cmd Ð´ GBK¡¢PowerShell Ð´ UTF-8£¬»ìÔÚÒ»¸öÎÄ¼þÀï»á»¨£»Ó¢ÎÄ×îÎÈ£©
-REM #    - ²»Ðí pause / ÈÎºÎ½»»¥£º¼Æ»®ÈÎÎñÀïÃ»ÈË°´¼üÅÌ
-REM #    - Ã¿Ò»²½¶¼ÒªÈÝ´í£ºÊ§°ÜÖ»¼ÇÒ»ÐÐ£¬±ðÈÃÕûÌõÁ´¶Ïµô
-REM #    - ±¾ÎÄ¼þÓÃ GBK(cp936) ´æÅÌ£»qq-whitelist.cmd ÊÇ UTF-8+chcp 65001£¬
-REM #      µ÷Íê±ØÐë chcp 936 »ØÀ´£¬·ñÔòÏÂÃæµÄÖÐÎÄ×¢ÊÍ»á±»¶Á»¨
+REM #  Ô¼
+REM #    - Ö¾Ò» %QQBOT_ROOT%\logs\boot.logÊ±Ö»È¡ %date% Ö¶Î£Ö» ASCII Ø¼
+REM #      cmd Ð´ GBKPowerShell Ð´ UTF-8Ò»Ä¼á»¨Ó¢È£
+REM #    -  pause / ÎºÎ½Æ»Ã»Ë°
+REM #    - Ã¿Ò»ÒªÝ´Ê§Ö»Ò»Ð£Ïµ
+REM #    - Ä¼ GBK(cp936) Ì£qq-whitelist.cmd  UTF-8+chcp 65001
+REM #       chcp 936 ×¢Í»á±»
 REM #
-REM #  qq-whitelist ÍË³öÂë£¨ÓÉËü×Ô¼º¶¨Òå£©£º
-REM #      0 ³É¹¦/ÒÑ×îÐÂ  10 ÐèÈË¹¤µÇÂ¼  20 ÔªËØÃ»ÕÒµ½  30 »Ø¶ÁÊ§°Ü  40 ÍøÂçÊ§°Ü
+REM #  qq-whitelist Ë³ë£¨Ô¼å£©
+REM #      0 É¹/  10 Ë¹Â¼  20 ÔªÃ»Òµ  30 Ø¶Ê§  40 Ê§
 REM ############################################################################
 
-set "QROOT=F:\qqbot"
-set "LOG=F:\qqbot\logs\boot.log"
-set "NETDIR=F:\qqbot\data\net"
-set "PYW=E:\Anaconda\envs\ai25\pythonw.exe"
-set "PY=E:\Anaconda\envs\ai25\python.exe"
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
 
-if not exist "F:\qqbot\logs" mkdir "F:\qqbot\logs" >nul 2>&1
+REM 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+if not defined QQBOT_PY if exist "%QQBOT_ROOT%\.venv-draw\Scripts\python.exe" set "QQBOT_PY=%QQBOT_ROOT%\.venv-draw\Scripts\python.exe"
+if not defined QQBOT_PY set "QQBOT_PY=python"
+
+if not defined QQBOT_PYW if exist "%QQBOT_ROOT%\.venv-draw\Scripts\pythonw.exe" set "QQBOT_PYW=%QQBOT_ROOT%\.venv-draw\Scripts\pythonw.exe"
+REM 2026-12-19: repo root = walk up from this script dir until config\ and scripts\ exist
+if defined QQBOT_ROOT goto :qqbot_root_ok
+set "_QQR=0"
+pushd "%~dp0" >nul 2>&1
+:qqbot_find_root
+if exist "config\" if exist "scripts\" goto :qqbot_root_ok_cd
+set /a _QQR+=1
+if %_QQR% GEQ 5 goto :qqbot_root_ok_cd
+pushd ".." >nul 2>&1
+goto :qqbot_find_root
+:qqbot_root_ok_cd
+set "QQBOT_ROOT=%CD%"
+popd >nul 2>&1
+if exist "%QQBOT_ROOT%\config" goto :qqbot_root_ok
+set "QQBOT_ROOT=%~dp0."
+for %%I in ("%QQBOT_ROOT%") do set "QQBOT_ROOT=%%~fI"
+:qqbot_root_ok
+REM node: PATH first, then the usual install roots
+if not defined QQBOT_NODE where node >nul 2>&1 && set "QQBOT_NODE=node"
+if not defined QQBOT_NODE for %%N in ("%ProgramFiles%\nodejs\node.exe" "%ProgramFiles(x86)%\nodejs\node.exe" "%LOCALAPPDATA%\Programs\nodejs\node.exe") do if not defined QQBOT_NODE if exist "%%~N" set "QQBOT_NODE=%%~N"
+if not defined QQBOT_NODE if exist "C:\Program Files\nodejs\node.exe" set "QQBOT_NODE=C:\Program Files\nodejs\node.exe"
+if not defined QQBOT_NODE set "QQBOT_NODE=node"
+REM python: env var, then the bundled venv, then PATH
+if not defined QQBOT_PY if exist "%QQBOT_ROOT%\.venv-draw\Scripts\python.exe" set "QQBOT_PY=%QQBOT_ROOT%\.venv-draw\Scripts\python.exe"
+if not defined QQBOT_PY set "QQBOT_PY=python"
+if not defined QQBOT_PYW if exist "%QQBOT_ROOT%\.venv-draw\Scripts\pythonw.exe" set "QQBOT_PYW=%QQBOT_ROOT%\.venv-draw\Scripts\pythonw.exe"
+if not defined QQBOT_PYW set "QQBOT_PYW=pythonw"
+set "QROOT=%QQBOT_ROOT%"
+set "LOG=%QQBOT_ROOT%\logs\boot.log"
+set "NETDIR=%QQBOT_ROOT%\data\net"
+set "PYW=%QQBOT_PYW%"
+if not defined PY set "PY=%QQBOT_PY%"
+
+if not exist "%QQBOT_ROOT%\logs" mkdir "%QQBOT_ROOT%\logs" >nul 2>&1
 if not exist "%NETDIR%" mkdir "%NETDIR%" >nul 2>&1
 
 REM ==========================================================================
-REM [1] ¿ª³¡
+REM [1] 
 REM ==========================================================================
 set "TS="
 set "T0="
@@ -55,11 +90,11 @@ call :log "================ BOOT START ================"
 call :log "HOST=%COMPUTERNAME% USER=%USERNAME% TS=%TS%"
 
 REM ==========================================================================
-REM [2] ÍøÂç£ºIPv4£¨stu-xdwlan ÓÅÏÈ£¬È¡²»µ½ÓÃÄ¬ÈÏÂ·ÓÉÍø¿¨£©
+REM [2] ç£ºIPv4stu-xdwlan È£È¡Ä¬Â·
 REM ==========================================================================
 set "IP=none"
 set "IPSRC=none"
-for /f "tokens=1,2 delims=|" %%a in ('powershell -NoProfile -ExecutionPolicy Bypass -File "F:\qqbot\scripts\get-ipv4.ps1"') do (
+for /f "tokens=1,2 delims=|" %%a in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%QQBOT_ROOT%\scripts\get-ipv4.ps1"') do (
     set "IP=%%a"
     set "IPSRC=%%b"
 )
@@ -69,7 +104,7 @@ if "%IPSRC%"=="" set "IPSRC=none"
 call :log "NET ip=%IP% src=%IPSRC%"
 
 REM ==========================================================================
-REM [3] ±¾µØ·þÎñ£¨Òþ²ØºóÌ¨ + ½¡¿µÌ½²â£©
+REM [3] Ø·ØºÌ¨ + Ì½â£©
 REM     localai : http://127.0.0.1:8188/health
 REM     gateway : http://127.0.0.1:8090/healthz
 REM     compute : http://127.0.0.1:8199/
@@ -82,27 +117,27 @@ if "!PORTUP!"=="1" (
     call :log "SVC localai: already listening on 8188, skip start"
 ) else (
     call :log "SVC localai: start services\localai\start_localai.bat (hidden)"
-    powershell -NoProfile -Command "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','F:\qqbot\services\localai\start_localai.bat' -WorkingDirectory 'F:\qqbot\services\localai' -WindowStyle Hidden -RedirectStandardOutput 'F:\qqbot\logs\localai.boot.out.log' -RedirectStandardError 'F:\qqbot\logs\localai.boot.err.log'"
+    powershell -NoProfile -Command "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','%QQBOT_ROOT%\services\localai\start_localai.bat' -WorkingDirectory '%QQBOT_ROOT%\services\localai' -WindowStyle Hidden -RedirectStandardOutput '%QQBOT_ROOT%\logs\localai.boot.out.log' -RedirectStandardError '%QQBOT_ROOT%\logs\localai.boot.err.log'"
 )
 call :probe "http://127.0.0.1:8188/health" localai 15
 
-REM ---- 3.2 Íø¹Ø ----
+REM ---- 3.2  ----
 call :portup 8090
 if "!PORTUP!"=="1" (
     call :log "SVC gateway: already listening on 8090, skip start"
 ) else (
     call :log "SVC gateway: start %PYW% services\gateway\app.py (hidden)"
-    powershell -NoProfile -Command "Start-Process -FilePath '%PYW%' -ArgumentList 'F:\qqbot\services\gateway\app.py' -WorkingDirectory 'F:\qqbot\services\gateway' -WindowStyle Hidden -RedirectStandardOutput 'F:\qqbot\logs\gateway.boot.out.log' -RedirectStandardError 'F:\qqbot\logs\gateway.boot.err.log'"
+    powershell -NoProfile -Command "Start-Process -FilePath '%PYW%' -ArgumentList '%QQBOT_ROOT%\services\gateway\app.py' -WorkingDirectory '%QQBOT_ROOT%\services\gateway' -WindowStyle Hidden -RedirectStandardOutput '%QQBOT_ROOT%\logs\gateway.boot.out.log' -RedirectStandardError '%QQBOT_ROOT%\logs\gateway.boot.err.log'"
 )
 call :probe "http://127.0.0.1:8090/healthz" gateway 12
 
-REM ---- 3.3 ËãÁ¦Ãæ°å ----
+REM ---- 3.3  ----
 call :portup 8199
 if "!PORTUP!"=="1" (
     call :log "SVC compute: already listening on 8199, skip start"
 ) else (
     call :log "SVC compute: start %PYW% services\compute\panel.py (hidden)"
-    powershell -NoProfile -Command "Start-Process -FilePath '%PYW%' -ArgumentList 'F:\qqbot\services\compute\panel.py' -WorkingDirectory 'F:\qqbot\services\compute' -WindowStyle Hidden -RedirectStandardOutput 'F:\qqbot\logs\compute.boot.out.log' -RedirectStandardError 'F:\qqbot\logs\compute.boot.err.log'"
+    powershell -NoProfile -Command "Start-Process -FilePath '%PYW%' -ArgumentList '%QQBOT_ROOT%\services\compute\panel.py' -WorkingDirectory '%QQBOT_ROOT%\services\compute' -WindowStyle Hidden -RedirectStandardOutput '%QQBOT_ROOT%\logs\compute.boot.out.log' -RedirectStandardError '%QQBOT_ROOT%\logs\compute.boot.err.log'"
 )
 call :probe "http://127.0.0.1:8199/" compute 12
 
@@ -112,7 +147,7 @@ if "!PORTUP!"=="1" (
     call :log "SVC comfyui: already listening on 8191, skip start"
 ) else (
     call :log "SVC comfyui: launch services\comfyui\start_comfyui_8191.vbs (hidden)"
-    wscript.exe //nologo "F:\qqbot\services\comfyui\start_comfyui_8191.vbs"
+    wscript.exe //nologo "%QQBOT_ROOT%\services\comfyui\start_comfyui_8191.vbs"
 )
 call :probe "http://127.0.0.1:8191/system_stats" comfyui 30
 
@@ -123,9 +158,9 @@ call :portup 8080
 if "!PORTUP!"=="1" (
     call :log "SVC strata: already listening on 8080, skip start"
 ) else (
-    if exist "F:\qqbot\config\autostart-strata.flag" (
+    if exist "%QQBOT_ROOT%\config\autostart-strata.flag" (
         call :log "SVC strata: opt-in flag found, launch scripts\start-strata.vbs"
-        wscript.exe //nologo "F:\qqbot\scripts\start-strata.vbs"
+        wscript.exe //nologo "%QQBOT_ROOT%\scripts\start-strata.vbs"
     ) else (
         call :log "SVC strata: on-demand only, skipped (no config\autostart-strata.flag)"
     )
@@ -138,57 +173,57 @@ if "!PORTUP!"=="1" (
     call :log "SVC panel: already listening on 8197"
 ) else (
     call :log "SVC panel: launch services\control\start_panel.vbs (hidden)"
-    wscript.exe //nologo "F:\qqbot\services\control\start_panel.vbs"
+    wscript.exe //nologo "%QQBOT_ROOT%\services\control\start_panel.vbs"
 )
 call :probe "http://127.0.0.1:8197/api/status" panel 10
 
 REM ==========================================================================
-REM [3.5] << ¼ÓÐÂ·þÎñ¾Í²åÕâÀï¡£Ä£°å£º
+REM [3.5] << Â·Í²ï¡£Ä£å£º
 REM         call :portup 8000
 REM         if "!PORTUP!"=="1" (call :log "SVC xxx: already up") else (
-REM             powershell -NoProfile -Command "Start-Process -FilePath 'X:\xxx.exe' -WindowStyle Hidden"
+REM             powershell -NoProfile -Command "Start-Process -FilePath '<ç¨‹åºè·¯å¾„>' -WindowStyle Hidden"
 REM         )
 REM         call :probe "http://127.0.0.1:8000/health" xxx 10
-REM     Ì½»îÊ§°ÜÖ»»á¼Ç PROBE ... code=ERR£¬²»Ó°ÏìºóÃæµÄ²½Öè¡£ >>
+REM     Ì½Ê§Ö» PROBE ... code=ERRÓ°Ä²è¡£ >>
 REM ==========================================================================
 
 REM ==========================================================================
-REM [4] qq-whitelist.cmd£¨ÁíÒ»¸ö´úÀíÐ´µÄ£¬¿ÉÄÜ»¹²»´æÔÚ£»²»´æÔÚ=skipped ¼ÌÐø£©
-REM     Ëü×Ô¼ºµÄÈÕÖ¾ÔÚ F:\qqbot\logs\qq-whitelist.log£¬
-REM     ÕâÀïµÄ stdout ÁíÍâÂäµ½ logs\qq-whitelist.stdout.log£¬±ðÎÛÈ¾ boot.log
+REM [4] qq-whitelist.cmdÒ»Ð´Ä£Ü»Ú£=skipped 
+REM     Ô¼Ö¾ %QQBOT_ROOT%\logs\qq-whitelist.log
+REM      stdout äµ½ logs\qq-whitelist.stdout.logÈ¾ boot.log
 REM ==========================================================================
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0boot-net-qq.ps1"
 call :log "--- [4] qq-whitelist ---"
-if exist "F:\qqbot\scripts\qq-whitelist.cmd" (
+if exist "%QQBOT_ROOT%\scripts\qq-whitelist.cmd" (
     call :log "qq-whitelist: running (--headless)"
-    call "F:\qqbot\scripts\qq-whitelist.cmd" --headless >>"F:\qqbot\logs\qq-whitelist.stdout.log" 2>&1
+    call "%QQBOT_ROOT%\scripts\qq-whitelist.cmd" --headless >>"%QQBOT_ROOT%\logs\qq-whitelist.stdout.log" 2>&1
     set "WRC=!errorlevel!"
     chcp 936 >nul
     call :log "qq-whitelist: rc=!WRC!"
     if not "!WRC!"=="0" call :log "qq-whitelist: NONZERO rc=!WRC! :: see logs\qq-whitelist.log (10=need login, 20=element missing, 30=readback fail, 40=network)"
 ) else (
-    call :log "qq-whitelist: skipped (not found: F:\qqbot\scripts\qq-whitelist.cmd)"
+    call :log "qq-whitelist: skipped (not found: %QQBOT_ROOT%\scripts\qq-whitelist.cmd)"
 )
 
 REM ==========================================================================
-REM [4.5] << ÐèÒªÍøÂç/·þÎñÒÑ¾ÍÐ÷µÄ²½Öè²åÕâÀï£¨Í¬²½¡¢ÉÏ±¨¡¢Çå»º´æ¡­¡­£© >>
+REM [4.5] << Òª/Ñ¾Ä²ï£¨Í¬Ï±å»ºæ¡­ >>
 REM ==========================================================================
 
 REM ==========================================================================
-REM [4.6] ¶ÏµãÐø´« Coder Ä£ÐÍ£¨strata / modelscope£©
+REM [4.6] Ïµ Coder Ä£Í£strata / modelscope
 REM
-REM   ´¥·¢Ìõ¼þ£ºÄ£ÐÍÄ¿Â¼Àï»¹ÓÐÃ»ÏÂÍêµÄ·ÖÆ¬
-REM       F:\Ollama\strata-model\models\coder-IQ1_M\*.part
-REM       F:\Ollama\strata-model\models\coder-IQ1_M\*.part.chunks
-REM   ÒÑ¾­ÔÚÅÜ£¨Í¬Ò»¸ö strata.py install ½ø³ÌÔÚ£©¾ÍÌø¹ý£¬±ÜÃâÁ½¸ö½ø³ÌÇÀÍ¬Ò»¸ö .part
-REM   ÏÂÍêÁË£¨Ã»ÓÐ .part£©¾ÍÊ²Ã´¶¼²»×ö
-REM   ÕæÕýµÄÏÂÔØÂß¼­ÔÚ resume-coder.cmd Àï£¨Ëü¸ºÔð°ÑÊä³ö×·¼Óµ½ logs\coder-download.log£©
-REM   £¡£¡ÕâÊÇºóÌ¨³¤ÅÜÈÎÎñ£ºboot-tasks Ö»¸ºÔð¡¸µã»ð¡¹£¬²»µÈËüÏÂÍê
+REM   Ä£Ä¿Â¼ï»¹Ã»Ä·Æ¬
+REM       <æ¨¡åž‹ç›®å½•>\models\coder-IQ1_M\*.part
+REM       <æ¨¡åž‹ç›®å½•>\models\coder-IQ1_M\*.part.chunks
+REM   Ñ¾Ü£Í¬Ò» strata.py install Ú£Í¬Ò» .part
+REM   Ë£Ã» .partÊ²Ã´
+REM   ß¼ resume-coder.cmd ï£¨×·Óµ logs\coder-download.log
+REM   ÇºÌ¨boot-tasks Ö»ð¡¸µð¡¹£
 REM ==========================================================================
 call :log "--- [4.6] coder model resume ---"
-set "CODERDIR=F:\qqbot\.models\llm\strata\models\coder-IQ1_M"
-set "RESUMER=F:\qqbot\scripts\resume-coder.cmd"
-set "CODERLOG=F:\qqbot\logs\coder-download.log"
+set "CODERDIR=%QQBOT_ROOT%\.models\llm\strata\models\coder-IQ1_M"
+set "RESUMER=%QQBOT_ROOT%\scripts\resume-coder.cmd"
+set "CODERLOG=%QQBOT_ROOT%\logs\coder-download.log"
 set "HASPART=0"
 if exist "!CODERDIR!\*.part" set "HASPART=1"
 if exist "!CODERDIR!\*.part.chunks" set "HASPART=1"
@@ -197,7 +232,7 @@ if "!HASPART!"=="0" (
 ) else if not exist "!RESUMER!" (
     call :log "coder: .part exists but resume-coder.cmd missing :: skip"
 ) else (
-    set "CDLTMP=F:\qqbot\logs\_cdlrun.txt"
+    set "CDLTMP=%QQBOT_ROOT%\logs\_cdlrun.txt"
     powershell -NoProfile -Command "if (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*strata.py*install*' }) { '1' } else { '0' }" > "!CDLTMP!" 2>nul
     set "CDLRUN=0"
     if exist "!CDLTMP!" set /p CDLRUN=<"!CDLTMP!"
@@ -206,13 +241,13 @@ if "!HASPART!"=="0" (
         call :log "coder: strata install already running :: skip"
     ) else (
         call :log "coder: found .part :: launch resume (hidden)"
-        powershell -NoProfile -Command "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','F:\qqbot\scripts\resume-coder.cmd' -WindowStyle Hidden"
-        call :log "coder: resume launched, log=F:\qqbot\logs\coder-download.log"
+        powershell -NoProfile -Command "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','%QQBOT_ROOT%\scripts\resume-coder.cmd' -WindowStyle Hidden"
+        call :log "coder: resume launched, log=%QQBOT_ROOT%\logs\coder-download.log"
     )
 )
 
 REM ==========================================================================
-REM [5] ÊÕÎ²£º½áÊøÊ±¼ä + ×ÜºÄÊ±
+REM [5] Î²Ê± + ÜºÊ±
 REM ==========================================================================
 set "T1="
 set "TS1="
@@ -228,7 +263,7 @@ endlocal & exit /b 0
 
 
 REM ############################################################################
-REM #  ×Ó¹ý³Ì£¨±ðÉ¾£©
+REM #  Ó¹Ì£É¾
 REM ############################################################################
 
 :log
@@ -239,14 +274,14 @@ for /f "tokens=1,2" %%a in ("%date%") do (
     set "D1=%%a"
     set "D2=%%b"
 )
-REM %date% ÔÚÖÐÎÄÏµÍ³ÊÇ¡¸2026/11/25 ÖÜÈý¡¹£ºcontaining '/' µÄÄÇ¸ö²ÅÊÇÈÕÆÚ
+REM %date% ÏµÍ³Ç¡2026/11/25 containing '/' Ç¸
 if defined D1 if not "%D1:/=%"=="%D1%" set "DT=%D1%"
 if not defined DT if defined D2 set "DT=%D2%"
 >>"%LOG%" echo [%DT% %time%] %~1
 exit /b 0
 
 :nap
-REM %1 = Ãë£»¼Æ»®ÈÎÎñÀïÃ»ÓÐ¿ØÖÆÌ¨£¬timeout »á±¨¡°ÊäÈëÖØ¶¨Ïò²»Ö§³Ö¡±£¬ÓÃ Start-Sleep
+REM %1 = ë£»Æ»Ã»Ð¿Ì¨timeout á±¨Ø¶Ö§Ö¡ Start-Sleep
 if "%~1"=="" (
     powershell -NoProfile -Command "Start-Sleep -Seconds 2" >nul 2>&1
 ) else (
@@ -255,13 +290,13 @@ if "%~1"=="" (
 exit /b 0
 
 :portup
-REM %1=¶Ë¿Ú -> PORTUP=1 ÒÑ¼àÌý / 0 Ã»¼àÌý
+REM %1=Ë¿ -> PORTUP=1 Ñ¼ / 0 Ã»
 set "PORTUP=0"
 for /f "delims=" %%p in ('powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort %~1 -State Listen -ErrorAction SilentlyContinue) { '1' } else { '0' }"') do set "PORTUP=%%p"
 exit /b 0
 
 :probe
-REM %1=url %2=Ãû×Ö %3=×î¶àÊÔ¼¸´Î£¨Ã¿´ÎÊ§°Ü¼ä¸ô 3s£©
+REM %1=url %2= %3=Ô¼Î£Ã¿Ê§Ü¼ 3s
 set "PURL=%~1"
 set "PNAME=%~2"
 set "PTRY=%~3"

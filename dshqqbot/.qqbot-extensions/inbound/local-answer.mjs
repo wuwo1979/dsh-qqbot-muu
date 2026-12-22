@@ -359,7 +359,7 @@ export function needsTools(text) {
   return TOOL_INTENT_RE.test(t);
 }
 
-/** 说话人前缀：训练数据的 user 侧是「木囿：…」，线上必须同一口径，否则模型认不出谁在说话 */
+/** 说话人前缀：训练数据的 user 侧是「<昵称>：…」，线上必须同一口径，否则模型认不出谁在说话 */
 function withSpeaker(text, ctx) {
   const name = String(ctx?.message?.senderName ?? ctx?.message?.sender_name ?? '').trim();
   const t = String(text || '').trim();

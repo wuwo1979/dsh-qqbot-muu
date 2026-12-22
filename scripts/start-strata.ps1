@@ -1,4 +1,4 @@
-# start-strata.ps1 - start the Strata local LLM on 8080 with a VRAM preflight.
+﻿# start-strata.ps1 - start the Strata local LLM on 8080 with a VRAM preflight.
 #
 # Why the preflight: Strata's own log shows the failure mode
 #   "a context of 32768 tokens does not fit on this graphics card:
@@ -11,12 +11,20 @@
 #   fast  shorter context + q4_0 KV + no MTP draft layer: frees ~2.5 GiB VRAM
 #   hq    64k context (only if nothing else uses the card)
 param([string]$Mode = '32k', [string]$Family = 'qwen36', [string]$Model = 'UD-Q4_K_XL')
+# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+
+# 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+$QQBOT_PY = if ($env:QQBOT_PY) { $env:QQBOT_PY }
+    elseif (Test-Path "$QQBOT_ROOT\.venv-draw\Scripts\python.exe") { "$QQBOT_ROOT\.venv-draw\Scripts\python.exe" }
+    else { "python" }
+
 
 $ErrorActionPreference = 'Continue'
-$Root = 'F:\qqbot'
+$Root = "$QQBOT_ROOT"
 $LogPath = Join-Path $Root 'logs\strata-launch.log'
 $Cli = 'C:\Users\Administrator\AppData\Local\Strata\components\control\0.1.68\bin\strata.cmd'
-$Py = 'E:\Anaconda\envs\ai25\python.exe'
+$Py = '$QQBOT_PY'
 
 function Write-Log([string]$m) {
     try {
@@ -73,7 +81,7 @@ if ($free -lt 13000) {
 #    coder=Qwen3.8-Flash-Next 125B MoE，代码侧）。strata 一次只服务一个 family，
 #    换模型不用改脚本：start-strata.ps1 -Family <family> -Model <model>
 #    （family/model 的合法值以 strata.cmd --help / Strata 桌面端「模型」页显示的为准）。
-$StrataData = 'F:\qqbot\.models\llm\strata'
+$StrataData = "$QQBOT_ROOT\.models\llm\strata"
 $launch = @('launch', '--family', $Family, '--model', $Model,
             "--data-dir=$StrataData",
             '--parallel', '1', '--vision', 'off', '--port', '8080',

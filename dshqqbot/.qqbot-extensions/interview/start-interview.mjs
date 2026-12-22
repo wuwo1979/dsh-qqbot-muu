@@ -11,9 +11,11 @@
  *   ② 没跑 → 自己拉起来（detached）      → 等就绪 → 开浏览器
  *   ③ 独立服务起不来（缺依赖/端口占用）  → 退回去拉 DSH Desktop + 43129
  *
- * 口令：环境变量 INTERVIEW_KEY（默认 xiaolan），会拼进 URL 的 ?k=
+ * 口令（2026-12-17 安全默认，P0-10）：环境变量 INTERVIEW_KEY；没设就每次随机生成一个并打印在控制台。
+ *   不再内置固定明文口令。默认只绑 127.0.0.1；要分享到局域网，显式设 INTERVIEW_HOST=0.0.0.0（此时必须给口令）。
  */
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +24,10 @@ import { request } from 'node:http';
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 const BASE_PATH = '/api/qqbot-settings/interview';
-const KEY = String(process.env.INTERVIEW_KEY || 'xiaolan');
+const KEY_SET_BY_ENV = !!String(process.env.INTERVIEW_KEY || '').trim();
+const KEY = String(process.env.INTERVIEW_KEY || '').trim()
+  || randomBytes(6).toString('hex');
+const SA_HOST = String(process.env.INTERVIEW_HOST || '127.0.0.1').trim() || '127.0.0.1';
 
 const DSH_HOST = String(process.env.QQBOT_HOST || '127.0.0.1');
 const DSH_PORT = Number(process.env.QQBOT_PORT || 43129);
@@ -80,9 +85,10 @@ async function bootStandalone() {
   const script = join(HERE, 'standalone.mjs');
   if (!existsSync(script)) return false;
 
-  log('拉起独立服务…');
+  if (!KEY_SET_BY_ENV) log('本次随机口令：' + KEY + '（设 INTERVIEW_KEY 可固定）');
+  log('拉起独立服务…（host=' + SA_HOST + '）');
   try {
-    const child = spawn(process.execPath, [script, '--port', String(SA_PORT), '--key', KEY], {
+    const child = spawn(process.execPath, [script, '--port', String(SA_PORT), '--host', SA_HOST, '--key', KEY], {
       detached: true, stdio: 'ignore', windowsHide: true,
     });
     child.unref();

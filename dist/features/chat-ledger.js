@@ -73,6 +73,30 @@ export function ledgerPath(dataDir) {
 export function groupMembersPath(dataDir) {
     return join(dataDir, 'group-members.jsonl');
 }
+/** openid → 昵称：从群成员台账反查（QQ 私聊接口不返回 senderName，只能这样认人） */
+export function lookupNickByOpenid(dataDir, openid) {
+    const id = String(openid || '').trim();
+    if (!id) return '';
+    try {
+        const raw = readFileSync(groupMembersPath(dataDir), 'utf8');
+        const lines = raw.split('\n');
+        // 倒着扫，取最近一次昵称
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+            const ln = lines[i];
+            if (!ln || ln.charCodeAt(0) !== 123) continue;
+            try {
+                const o = JSON.parse(ln);
+                if (o && o.mid === id && typeof o.name === 'string') {
+                    const nm = o.name.trim();
+                    if (nm && !/^[0-9A-Fa-f]{32}$/.test(nm) && nm !== id) return nm;
+                }
+            }
+            catch { /* 坏行跳过 */ }
+        }
+    }
+    catch { /* 没有台账 */ }
+    return '';
+}
 /** 由 dsh-qqbot 侧写入(中间件); host 侧只读聚合 */
 export function appendLedger(dataDir, line) {
     try {
@@ -278,7 +302,12 @@ export function chatLedgerRecorder(dataDir) {
                 }
             }
             else if ((msg.kind === 'c2c' || msg.kind === 'direct') && msg.senderId) {
-                appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.senderId, name: msg.senderName || undefined });
+                // 自愈(2026-12-19)：QQ 私聊入站**不给 senderName**，早先这里记的永远是空名，
+                // 于是会话标题只能退化成 `私聊·…尾号`，AI 也认不出是谁。
+                // 同一个人在群里发过言的话，群成员台账里有他的昵称，拿 openid 反查补上。
+                let nm = typeof msg.senderName === 'string' ? msg.senderName.trim() : '';
+                if (!nm) nm = lookupNickByOpenid(dataDir, msg.senderId);
+                appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.senderId, name: nm || undefined });
             }
         }
         catch { /* 记录失败不影响主链 */ }

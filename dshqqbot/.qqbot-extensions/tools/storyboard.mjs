@@ -1,34 +1,6 @@
-import { existsSync as __existsSync } from 'node:fs'
-const __repoRoot = (() => {
-  let cached = ''
-  const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
-  return () => {
-    if (cached) return cached
-    const cands = []
-    const env = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim()
-    if (env) cands.push(norm(env))
-    try {
-      let here = decodeURIComponent(new URL('.', import.meta.url).pathname)
-      if (here[0] === '/' && here[2] === ':') here = here.slice(1)
-      here = norm(here).replace(/\/+$/, '')
-      let d = here
-      for (let i = 0; i < 6; i += 1) {
-        if (!d) break
-        cands.push(d)
-        const k = d.lastIndexOf('/')
-        d = k > 0 ? d.slice(0, k) : ''
-      }
-    } catch { /* noop */ }
-    try { cands.push(norm(process.cwd())) } catch { /* noop */ }
-    for (const c of cands) {
-      try {
-        if (c && (__existsSync(c + '/qqbot-mod/muu-shared.mjs') || __existsSync(c + '/dshqqbot'))) { cached = c; return cached }
-      } catch { /* noop */ }
-    }
-    cached = norm(cands.find(Boolean) || '.')
-    return cached
-  }
-})()
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// 保留 __repoRoot 这个名字，调用点不用改。
+const __repoRoot = repoRoot
 /**
  * tools/storyboard.mjs — 工具 `storyboard`：多画面「小剧场」→ 一段 mp4
  *
@@ -43,11 +15,19 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig, draw, translatePrompt } from '../lib/draw-core.mjs';
+import {
+  viewerOf, canSeePrivate, decideVisibility, privateDrawDirOf, privacyRootOf,
+  privateTargetOf, ensureDir,
+} from '../lib/privacy-media.mjs';
+
+import { repoRoot } from '../lib/repo-root.mjs'
 
 export const name = 'storyboard';
 
 export const description =
-  '把 2~5 个画面串成一小段视频（先出图再拼 mp4）并发到当前会话。只在有人明确要"画个故事/做个视频/来段动画"时用。';
+  '把 2~5 个画面串成一小段视频（先出图再拼 mp4）并发到当前会话。只在有人明确要"画个故事/做个视频/来段动画"时用。' +
+  '涉及隐私的画面（自拍、家人、住址、只给某人看等）只能给特别关心的人看；用 privacy="private" 标记，' +
+  '私聊回请求者、不发群，普通用户会被拒绝。';
 
 export const inputSchema = {
   panels: {
@@ -58,6 +38,11 @@ export const inputSchema = {
   },
   secondsPer: { type: 'number', description: '每个画面停留秒数，默认 1.6' },
   size: { type: 'string', enum: ['square', 'wide', 'tall'], description: '画幅，默认 square' },
+  privacy: {
+    type: 'string',
+    enum: ['auto', 'private', 'public'],
+    description: '可见性：auto=按内容自动判（默认）；private=私密，只私聊发给特别关心的人；public=公开（非主人盖不过隐私关键词）',
+  },
 };
 
 const SIZES = {
@@ -192,14 +177,90 @@ async function sendVideo(env, path) {
   return { sent: false, why: 'caps.video 返回 false（sender/目标缺失或上传失败）' };
 }
 
+async function sendC2cVideo(env, path, target) {
+  const tries = [];
+  const qq = env?.qq;
+  if (typeof qq?.sendVideo === 'function') tries.push(() => qq.sendVideo('c2c', target.targetId, { localPath: path }));
+  const s = env?.sender;
+  if (typeof s?.sendMedia === 'function' && s.sendMedia.length >= 3) tries.push(() => s.sendMedia(target, 'video', { localPath: path }));
+  if (typeof s?.sendVideo === 'function') tries.push(() => s.sendVideo(target, { localPath: path }));
+  const b = env?.bot;
+  if (typeof b?.sendVideo === 'function') {
+    tries.push(async () => {
+      try {
+        return await b.sendVideo(target, { localPath: path });
+      } catch (e) {
+        if (!target?.msgId) throw e;
+        const t = { ...target };
+        delete t.msgId;
+        return await b.sendVideo(t, { localPath: path });
+      }
+    });
+  }
+  let lastWhy = '';
+  for (const fn of tries) {
+    try {
+      const r = await fn();
+      if (r !== false) return { sent: true };
+      lastWhy = '发送返回 false';
+    } catch (e) { lastWhy = e instanceof Error ? e.message : String(e); }
+  }
+  return { sent: false, why: lastWhy || '没有可用的私聊视频发送通道' };
+}
+
+/** 私密视频只私聊回请求者（特别关心的人），绝不发群 */
+async function sendVideoTo(env, path, privateMode, viewer) {
+  if (!privateMode) return sendVideo(env, path);
+  // 2026-12-19 审计修复：这里原本是 known===false 就 sendVideo()（公开发），
+  // 等于「判成私密 ⇒ 反而公开」。私密模式下一律不能走公开通道，认不出人就别发。
+  if (!viewer || !viewer.openid) return { sent: false, why: '认不出请求的人，私密视频没法只发给你' };
+  if (!canSeePrivate(viewer)) return { sent: false, why: '不在特别关心名单里' };
+  const rt = env?.replyTarget || {};
+  const sameC2c = rt.scope === 'c2c' && String(rt.targetId || '') === viewer.openid;
+  if (sameC2c) {
+    const r = await sendVideo(env, path);
+    if (r.sent) return r;
+  }
+  const target = privateTargetOf(viewer);
+  if (!target) return { sent: false, why: '没有私聊目标' };
+  try {
+    const mid = env?.manager?.getSessionRecord?.('c2c', viewer.openid)?.replyTarget?.msgId;
+    if (mid) target.msgId = String(mid);
+  } catch { /* 拿不到就主动发 */ }
+  return sendC2cVideo(env, path, target);
+}
+
 export async function run(args, env) {
   const root = String(env?.caps?.dataRoot || process.env.QQBOT_MEMORY_DATA_ROOT || __repoRoot() + "/dshqqbot");
+  // ── 模块闸（U1-STORE 视频 effect 分档）──────────────────────────────
+  // 小剧场是"创作"档：它不生成视频，但每个画面都调一次 draw()，走 ComfyUI 8191 / SD。
+  // 关掉 video 模块时**必须**在这里就拒绝 —— 否则"关掉后视频流水线不再被调用"是空话，
+  // 而且 5 个画面 = 5 次 GPU 申请，比单张图更容易把显存吃满。
+  // 注意：bili_ops 那种"只上传/投稿、不生成"的运营路径**不**受此闸门约束（见 modules.json 的 effect 说明）。
+  {
+    const { createModuleGate } = await import('../lib/module-gate.mjs');
+    const gate = createModuleGate({ dataRoot: env?.dataRoot || root });
+    if (!gate.isOn('video')) return { ok: false, error: gate.message('video') };
+  }
   const cfg = loadConfig(root);
   if (cfg.enabled === false) return { ok: false, error: '画画功能关着（draw-config.json 的 enabled=false）' };
 
   const panels = Array.isArray(args?.panels) ? args.panels.map((x) => String(x || '').trim()).filter(Boolean) : [];
   if (panels.length < 2) return { ok: false, error: '至少要 2 个画面（panels）' };
   if (panels.length > 5) return { ok: false, error: '最多 5 个画面（太多了又慢又糊）' };
+
+  const viewer = viewerOf(env, root);
+  const vis = decideVisibility({ argsPrivacy: args?.privacy, prompt: panels.join(' '), cfg, viewer });
+  const privateMode = vis.private === true;
+  const internalSession = !viewer.known;
+  // 先看认不认得出人：openid 为空时 canSeePrivate 必然 false，
+  // 先判名单会误报「你不在名单里」，其实是身份没读到（桌面端直接调工具就是这样）。
+  if (privateMode && viewer.known && !viewer.openid) {
+    return { ok: false, error: '认不出请求的人，私密剧场没法只发给你。' };
+  }
+  if (privateMode && viewer.known && !canSeePrivate(viewer)) {
+    return { ok: false, error: '这张剧场涉及隐私，只有特别关心的人才能看；你不在名单里，不画也不发。' };
+  }
 
   const ffmpeg = findFfmpeg();
   if (!ffmpeg) {
@@ -211,6 +272,10 @@ export async function run(args, env) {
   const t0 = Date.now();
   const images = [];
   const fails = [];
+  let privateImgDir = '';
+  if (privateMode) {
+    try { privateImgDir = ensureDir(privateDrawDirOf(root)); } catch { /* draw 会用默认目录并报错 */ }
+  }
   for (let i = 0; i < panels.length; i += 1) {
     const zh = panels[i];
     let prompt = zh;
@@ -225,7 +290,9 @@ export async function run(args, env) {
     } catch {
       /* 用原文 */
     }
-    const r = await draw(prompt, { width: size.width, height: size.height }, cfg);
+    const drawOpt = { width: size.width, height: size.height };
+    if (privateMode && privateImgDir) drawOpt.out = join(privateImgDir, `story-${t0}-${i + 1}.png`);
+    const r = await draw(prompt, drawOpt, cfg);
     if (!r.ok) {
       fails.push('第' + (i + 1) + '个画面出图失败: ' + (r.reason || '?'));
       continue;
@@ -239,7 +306,9 @@ export async function run(args, env) {
 
   // 统一产出（2026-11-28）：分镜视频落 out/video/<yyyy-MM>/，不再藏在 {dataRoot}/.qqbot/video
   const ym = new Date().toISOString().slice(0, 7);
-  let dir = join(__repoRoot(), 'out', 'video', ym);
+  let dir = privateMode && privacyRootOf(root)
+    ? join(privacyRootOf(root), 'video', ym)
+    : join(__repoRoot(), 'out', 'video', ym);
   try {
     mkdirSync(dir, { recursive: true });
   } catch {
@@ -249,7 +318,7 @@ export async function run(args, env) {
   const v = await toVideo(images, out, { ffmpeg, size: sizeKey, secondsPer: args?.secondsPer });
   if (!v.ok) return { ok: false, error: '拼视频失败：' + v.reason, images };
 
-  const sent = await sendVideo(env, v.path);
+  const sent = await sendVideoTo(env, v.path, privateMode, viewer);
   let bytes = 0;
   try {
     bytes = existsSync(v.path) ? statSync(v.path).size : 0;
@@ -257,15 +326,30 @@ export async function run(args, env) {
     bytes = 0;
   }
   const secs = (images.length * (Math.max(0.4, Number(args?.secondsPer) || 1.6))).toFixed(1);
-  return {
+  const base = {
     ok: true,
     sent: sent.sent,
-    path: v.path,
-    images,
     frames: images.length,
     seconds: secs,
     ms: Date.now() - t0,
     bytes,
+  };
+  if (privateMode) {
+    return {
+      ...base,
+      private: true,
+      ...(internalSession ? { path: v.path, images } : {}),
+      msg: sent.sent
+        ? '小剧场视频做好啦，已私聊发给请求的人，只有特别关心的人能看（' + images.length + ' 个画面，约 ' + secs + ' 秒）—— 别把路径或画面细节发到群里。'
+        : internalSession
+          ? '视频好了，存在私密目录里（当前不是 QQ 会话，没发出去）：' + v.path
+          : '视频做好了但私聊没发出去（' + (sent.why || '发送失败') + '）；只有特别关心的人能看，不会发到群里。',
+    };
+  }
+  return {
+    ...base,
+    path: v.path,
+    images,
     msg: sent.sent
       ? '小剧场视频已经发到群里了（' + images.length + ' 个画面，约 ' + secs + ' 秒）—— 别再重复描述画面，随口说一句就行'
       : '视频做好了但没发出去（' + sent.why + '），文件在 ' + v.path,

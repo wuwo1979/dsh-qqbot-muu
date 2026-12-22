@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
 """qq-login-qr.py — 无人值守扫码登录：headless 打开 q.qq.com，截二维码图，等扫码，成功后跑白名单。
-用法: python qq-login-qr.py [--wait 300] [--shot-dir F:\qqbot\logs\qq-whitelist-shots]
+用法: python qq-login-qr.py [--wait 300] [--shot-dir <仓库根>/logs/qq-whitelist-shots]
 输出: 二维码截图路径(最后一行 "QR <path>")，扫码成功 "LOGIN ok"，超时 "LOGIN timeout"
 """
 from __future__ import annotations
 import argparse, sys, time
 from pathlib import Path
 from datetime import datetime
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
-PROFILE = Path(r"F:\qqbot\data\edge-profile")
+PROFILE = Path(str(REPO / "data" / "edge-profile"))
 URL = "https://q.qq.com/#/"
 
 def shot_dir_default() -> Path:
-    return Path(r"F:\qqbot\logs\qq-whitelist-shots")
+    return Path(str(REPO / "logs" / "qq-whitelist-shots"))
 
 def now_tag() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S")

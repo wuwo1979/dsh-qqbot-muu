@@ -15,7 +15,15 @@ import time
 import urllib.error
 import urllib.request
 
-ROOT = r"F:\qqbot\.models"
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
+
+ROOT = _ROOT + "/" + '.models'
 ASSETS = os.path.join(ROOT, "rvc-assets")
 VOICES = os.path.join(ROOT, "rvc-voices")
 
@@ -47,10 +55,8 @@ TARGETS = {
     ],
 }
 
-
 def human(n):
     return f"{n / 2**20:.1f}MB"
-
 
 def fetch(url, dest, retries=3):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -98,7 +104,6 @@ def fetch(url, dest, retries=3):
     print(f"[FAIL] {dest} <- {url}", flush=True)
     return False
 
-
 def main():
     groups = sys.argv[1:] or list(TARGETS)
     ok = bad = 0
@@ -115,7 +120,6 @@ def main():
                 bad += 1
     print(f"\n完成：{ok} 个成功 / {bad} 个失败", flush=True)
     return 0 if bad == 0 else 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

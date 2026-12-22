@@ -1,0 +1,184 @@
+{
+  "_portable": [
+    "P1-d（2026-12-21）：本文件里 backend.*.start_cmd / start_cwd / islc.exe 允许写绝对路径，",
+    "因为 manager.py 的 _rebase_machine_path()/rebase_backend_paths() 在读取后会统一把",
+    "'<盘符>:\\<旧根>' 前缀改写到本机仓库根（见 reload_if_changed() 也调了一次）。",
+    "换机器时不需要手改这个文件；找不到对应文件时回落到 <仓库根>/... 的可执行项。",
+    "改这里的路径前请先跑 scripts/selftest-portable.mjs，它断言 rebase 覆盖到每个 backend。"
+  ],
+  "version": 1,
+  "mode": "auto",
+  "local_first": true,
+  "cloud_fallback": true,
+  "guard": {
+    "enabled": true,
+    "reserve_gb": 0.8,
+    "evict_order": [
+      "strata",
+      "ollama",
+      "tts",
+      "comfyui",
+      "localai"
+    ]
+  },
+  "budget": {
+    "_src": "2026-12-08 第四阶段 P0 实测（RTX 2080Ti 22G / WDDM / 5900X / 63.9G RAM）。改这里之前请重测，禁止拍固定值。",
+    "gpu_total_gb": 22.0,
+    "ram_total_gb": 63.9,
+    "strata_resident_gb": 19.4,
+    "strata_boot_s": 68.6,
+    "comfyui_idle_gb": 0.07,
+    "comfyui_image_peak_gb": 13.9,
+    "image_ram_peak_gb": 32.5,
+    "coex_peak_gb": 21.5,
+    "coex_ram_peak_gb": 64.0,
+    "image_exclusive_s": 114.0,
+    "image_coexist_s": 149.8
+  },
+  "policy": {
+    "image": {
+      "mode": "exclusive",
+      "ttl_s": 2400,
+      "resume_llm": "background"
+    },
+    "video": {
+      "mode": "exclusive",
+      "ttl_s": 5400,
+      "resume_llm": "background"
+    }
+  },
+  "islc": {
+    "enabled": true,
+    "exe": "F:\\ISLC\\ISLC v1.0.4.5\\Intelligent standby list cleaner ISLC.exe",
+    "args": [
+      "-purge"
+    ],
+    "timeout_s": 20,
+    "allow_elevation_prompt": false
+  },
+  "backends": {
+    "strata": {
+      "label": "Strata Qwen4 引擎",
+      "description": "Qwen4-35B-A3B 引擎，真实端口 8180（8080 是唤醒代理，0 显存）。生命周期由 scripts/llm-wake-proxy.mjs 负责：预热/冷启/闲置 1800s 卸载。这里 idle_timeout=0，manager 不参与自动回收，避免和代理互相拉锯。",
+      "port": 8180,
+      "need_gb": 16.0,
+      "idle_timeout": 0,
+      "start_timeout": 240,
+      "ready_url": "http://127.0.0.1:8180/v1/models",
+      "start_cmd": [
+        "cmd",
+        "/c",
+        "<REPO>/services/compute/start_strata_qwen4.bat"
+      ],
+      "start_cwd": "<REPO>/services/compute",
+      "stop_mode": "kill_port",
+      "release_mode": "stop",
+      "warmup": false,
+      "enabled": true,
+      "priority": 10,
+      "kind": "llm"
+    },
+    "ollama": {
+      "label": "Ollama",
+      "description": "本地小模型池（装了哪些模型看 `ollama list`，这里不列举以免与现实脱节）。闲置时卸模型，不杀守护进程。",
+      "port": 11434,
+      "need_gb": 6.0,
+      "idle_timeout": 180,
+      "start_timeout": 45,
+      "ready_url": "http://127.0.0.1:11434/api/tags",
+      "start_cmd": [
+        "<LOCALAPPDATA>/Programs/Ollama/ollama.exe",
+        "serve"
+      ],
+      "start_cwd": "<LOCALAPPDATA>/Programs/Ollama",
+      "stop_mode": "kill_image",
+      "stop_image": "ollama.exe",
+      "release_mode": "unload",
+      "enabled": true,
+      "priority": 20,
+      "kind": "llm"
+    },
+    "localai": {
+      "label": "LocalAI",
+      "description": "ASR / OCR / embedding / 兜底 LLM（8188）。不加载大模型时几乎不占显存，所以只常驻进程、不参与回收；真正吃显存的模型由它自己按需加载。",
+      "port": 8188,
+      "need_gb": 1.0,
+      "idle_timeout": 0,
+      "start_timeout": 120,
+      "ready_url": "http://127.0.0.1:8188/health",
+      "start_cmd": [
+        "cmd",
+        "/c",
+        "<REPO>/services/localai/start_localai.bat"
+      ],
+      "start_cwd": "<REPO>/services/localai",
+      "stop_mode": "kill_port",
+      "release_mode": "stop",
+      "enabled": true,
+      "priority": 30,
+      "kind": "api"
+    },
+    "comfyui": {
+      "label": "ComfyUI（出图/生视频）",
+      "description": "本地图像/视频后端，实际跑在 8191（不是 8190）。闲时 POST /free 卸模型但保留进程。",
+      "port": 8191,
+      "need_gb": 12.0,
+      "idle_timeout": 90,
+      "start_timeout": 180,
+      "ready_url": "http://127.0.0.1:8191/system_stats",
+      "start_cmd": [
+        "cmd",
+        "/c",
+        "<REPO>/services/comfyui/start_comfyui_8191.bat"
+      ],
+      "start_cwd": "<REPO>/services/comfyui/ComfyUI",
+      "stop_mode": "kill_port",
+      "release_mode": "http_unload",
+      "enabled": true,
+      "priority": 40,
+      "kind": "image",
+      "unload_url": "http://127.0.0.1:8191/free",
+      "unload_body": {
+        "unload_models": true,
+        "free_memory": true
+      },
+      "unload_timeout": 60,
+      "unload_flush_prompt": true
+    },
+    "tts": {
+      "label": "TTS（VoxCPM2）",
+      "description": "本地语音合成 worker（VoxCPM2，8189）。实测常驻 5.9G 显存，和出图不能共存；闲时 POST /unload 只卸模型、进程保留。由算力管理器直接纳管，不经 localai 代理 spawn。",
+      "port": 8189,
+      "need_gb": 6.0,
+      "idle_timeout": 120,
+      "start_timeout": 180,
+      "ready_url": "http://127.0.0.1:8189/health",
+      "start_cmd": [
+        "cmd",
+        "/c",
+        "<REPO>/services/localai/start_tts.bat"
+      ],
+      "start_cwd": "<REPO>/services/localai",
+      "stop_mode": "kill_port",
+      "release_mode": "http_unload",
+      "unload_url": "http://127.0.0.1:8189/unload",
+      "unload_body": {},
+      "unload_timeout": 120,
+      "enabled": true,
+      "priority": 35,
+      "kind": "audio"
+    }
+  },
+  "maintenance": {
+    "enabled": true,
+    "interval_s": 300,
+    "standby_threshold_gb": 8.0,
+    "standby_hard_gb": 20.0,
+    "purge_task": "LocalPurge",
+    "gpu_temp_warn": 82,
+    "gpu_temp_critical": 86,
+    "gpu_limit_task": "LocalGpuLimit",
+    "gpu_limit_w": 180,
+    "log_tail": 40
+  }
+}

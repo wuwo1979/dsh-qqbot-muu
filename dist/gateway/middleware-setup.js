@@ -460,10 +460,13 @@ pluginCtx) {
                     logger,
                     appId: config.appId,
                     appSecret: config.appSecret,
-                    owners: config.owners,
+                    owners: [...new Set([...(config.owners || []), ...(config.groupAdmin?.owners || [])].map(String).filter(Boolean))],
                     // 命令侧能拿到的发送器就是中间件 ctx 上的 bot（至少有 sendText / sendMarkdown）；
                     // 缺什么能力，对应的 env.xxx 会优雅地返回 false，而不是抛错。
-                    sender: ctx.bot,
+                    // ★ 2026-12-17：ctx.bot 是 SDK 的 QQBot 实例，它的 sendMedia 是单参 opts，
+                    //   而扩展能力包按 (target, kind, source) 三参调用 ⇒ 命令里的 caps.image/media
+                    //   一直发不出去（例如 /画）。优先用插件自己的 sender（与工具侧同一份）。
+                    sender: manager.channelSender ?? ctx.bot,
                     replyTarget: ctx.replyTarget,
                     agent: rec?.agent,
                     // ★ 2026-10-13 加：**本会话的 DSH 会话 id** —— 回灌钩子要的正是它。

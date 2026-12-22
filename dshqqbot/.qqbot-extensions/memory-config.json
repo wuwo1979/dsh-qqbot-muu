@@ -2,7 +2,6 @@
   "_说明": "小蓝记忆库 + 分流观察 配置。改完下次入站即生效（无需重启）。删掉本文件则全部走 memory-core.mjs 的默认值。",
   "enabled": true,
   "capture": true,
-  "dataRoot": "F:/qqbot/dshqqbot",
   "recallTopK": 4,
   "recallMinCos": 0.45,
   "recallMaxChars": 300,

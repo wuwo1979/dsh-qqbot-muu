@@ -3,7 +3,6 @@
   "enabled": true,
   "backend": "comfyui",
   "comfyUrl": "http://127.0.0.1:8191",
-  "comfyStartBat": "F:/qqbot/services/comfyui/start_comfyui_8191.bat",
   "comfyUnet": "flux1-schnell-Q6_K.gguf",
   "comfyClipL": "clip_l.safetensors",
   "comfyT5": "t5-v1_1-xxl-encoder-Q5_K_M.gguf",
@@ -12,6 +11,10 @@
   "comfyGuidance": 0,
   "bootWaitMs": 300000,
   "timeoutMs": 300000,
+  "comfySubmitTimeoutMs": 30000,
+  "comfyPollTimeoutMs": 10000,
+  "comfyViewTimeoutMs": 60000,
+  "comfyPollMissLimit": 15,
   "width": 1024,
   "height": 1024,
   "steps": 4,
@@ -22,6 +25,8 @@
   "translateModel": "",
   "maxPromptChars": 300,
   "activeProfile": "krea2",
+  "comfyArch": "krea2",
+  "comfyWorkflow": "config/workflows/krea2-t2i.json",
   "profiles": {
     "krea2": {
       "_说明": "默认档：Krea 2 Turbo FP8 + Qwen3-VL 4B，1024x1024 / 8 步 / cfg 1，约 30~60 秒；画风锚点在 prompt 最前，和 krea2 样张同一工作流。",
@@ -32,6 +37,17 @@
       "comfySteps": 8,
       "comfyCfg": 1,
       "comfyGuidance": 0,
+      "comfyLora": {
+        "name": "krea2_style_reference.safetensors",
+        "strength": 1
+      },
+      "_二采说明": "2026-12-17 加：单段 8 步出图偏糊，加一段 latent 放大+低 denoise 重采，最终长边 2048。denoise 保持 0.35，高了会改构图、脸会变样。",
+      "comfyTwoPass": true,
+      "comfyUpscaleBy": 1.5,
+      "comfyRefineSteps": 6,
+      "comfyRefineDenoise": 0.35,
+      "comfyFinalMax": 2048,
+      "maxPromptChars": 700,
       "width": 1024,
       "height": 1024,
       "steps": 8,
@@ -101,9 +117,6 @@
   },
   "sd15-fallback": {
     "_说明": "旧 SD1.5 管线参数：只有把 backend 改回 sdserver 才用得上",
-    "pythonBin": "F:/qqbot/.venv-draw/Scripts/python.exe",
-    "serverScript": "F:/qqbot/qqbot-mod/scripts/sd_server.py",
-    "modelDir": "F:/qqbot/.models/counterfeit3/Counterfeit-V3.0_fix_fp16.safetensors",
     "baseUrl": "http://127.0.0.1:7861",
     "sdWidth": 768,
     "sdHeight": 432,
@@ -111,5 +124,10 @@
   },
   "vae": "",
   "lowvram": false,
-  "loras": []
+  "loras": [],
+  "privacy": {
+    "enabled": true,
+    "defaultVisibility": "auto",
+    "allowTrustedPublicSensitive": false
+  }
 }

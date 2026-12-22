@@ -1,3 +1,5 @@
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { stickerDirOf } from '../gateway/data-root.js';
 import { getStickerStore } from '../features/sticker-store.js';
 import { autoTagImage } from '../features/sticker-tagger.js';
@@ -97,9 +99,67 @@ async function captureOne(url, contentType, ctx, config, logger) {
     else {
         logger.debug(`[sticker] dup #${resolved.id} (已在库, 只刷新 lastSeenAt)`);
     }
+    // 2026-12-14：不论 new 还是 dup，只要库里这条还没标签就补打（原来只有 new 才打，失败/历史条目就永远空着）
+    if (localPath) {
+        const cur = store.items && store.items.get(resolved.id);
+        const noTags = !(cur && Array.isArray(cur.tags) && cur.tags.length > 0);
+        if (noTags && config.sticker.autoTagEnabled !== false) {
+            autotagLog('autotag start #' + resolved.id + ' status=' + resolved.status);
+            void (async () => {
+                try {
+                    const tag = await autoTagImage(localPath, config.sticker.visionCli ?? '', logger);
+                    if (tag) {
+                        store.setDescTags(resolved.id, tag.tags, tag.desc);
+                        autotagLog('autotag ok #' + resolved.id + ' tags=' + tag.tags.join('/'));
+                    } else { autotagLog('autotag null #' + resolved.id); }
+                } catch (err) {
+                    autotagLog('autotag err #' + resolved.id + ' ' + (err instanceof Error ? err.message : String(err)));
+                }
+            })();
+        }
+    }
     return localPath;
 }
+/** 2026-12-14：自动打标可观测化 —— 之前只走 logger.debug，失败了没人看得见。写一份到本地 tmp。 */
+function autotagLog(line) {
+    // 2026-12-19 修：原来写死 F:/qqbot/tmp/，换台机器这条日志就永远写不进去，
+    // 而 catch 又会把错误吞掉 —— 自动打标出问题时没有任何痕迹可查。
+    // 改成从表情包数据根往上推 tmp，跟着数据目录走。
+    try {
+        const dir = join(stickerDirOf(), "..", "tmp");
+        mkdirSync(dir, { recursive: true });
+        appendFileSync(join(dir, "sticker-autotag.log"), new Date().toISOString() + " " + line + "\n");
+    }
+    catch { /* 日志写不了不影响主流程 */ }
+}
+/** 启动补标：历史上没标上（needsDescribe / tags 空）的候选，后台串行补，一次一条。 */
+let _backfillStarted = false;
+function startStickerBackfill(config, logger) {
+    if (_backfillStarted) return;
+    _backfillStarted = true;
+    void (async () => {
+        try {
+            const stk = (config && config.sticker) || {};
+            if (stk.autoTagEnabled === false) return;
+            const store = getStickerStore(stickerDirOf(config), logger);
+            const pending = [...store.items.values()].filter((it) => it.layer !== 'trash' && !(Array.isArray(it.tags) && it.tags.length > 0));
+            autotagLog('backfill start pending=' + pending.length);
+            for (const it of pending.slice(0, 120)) {
+                const p = store.pathOf(it.id);
+                if (!p) { autotagLog('backfill #' + it.id + ' no path'); continue; }
+                try {
+                    const tag = await autoTagImage(p, stk.visionCli ?? '', logger);
+                    if (tag) { store.setDescTags(it.id, tag.tags, tag.desc); autotagLog('backfill #' + it.id + ' ok tags=' + tag.tags.join('/')); }
+                    else autotagLog('backfill #' + it.id + ' null');
+                } catch (e) { autotagLog('backfill #' + it.id + ' err ' + (e && e.message ? e.message : String(e))); }
+                await new Promise((r) => setTimeout(r, 300));
+            }
+            autotagLog('backfill done');
+        } catch (e) { autotagLog('backfill fatal ' + (e && e.message ? e.message : String(e))); }
+    })();
+}
 export function stickerCapture(config, logger) {
+    startStickerBackfill(config, logger);
     return async (ctx, next) => {
         // 先"发起"下载（不等它完成），再走主链 —— 保证被后续截断(未@被门控吞)也照样收藏。
         // ⚠️ 2026-09-13 主人定稿：主链**0 等待**，落盘后路径才异步补进 image-path-cache，

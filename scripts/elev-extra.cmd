@@ -3,23 +3,26 @@ setlocal EnableExtensions
 chcp 936 >nul
 
 REM ############################################################################
-REM #  elev-extra.cmd  ¡ª¡ª  ¸½¼ÓÌáÈ¨ÈÎÎñ£¨µ¯Ò»´Î UAC£©
+REM #  elev-extra.cmd    È¨ñ£¨µÒ» UAC
 REM #
-REM #  ×öÍêµÄÊÂ£º
-REM #    1) ·çÉÈ£ºapply-fan-gpu45.py 45£¨ÏÔ¿¨ÊÖ¶¯×ªËÙ¹Ì¶¨ 45%£©
-REM #    2) ÖØÐÂµ¼³ö powercfg /a Óë /waketimers ¿ìÕÕ
-REM #    3) ´òÓ¡Îå¸öÈÎÎñµÄ×îÖÕ×´Ì¬
+REM #  Â£
+REM #    1) È£apply-fan-gpu45.py 45Ô¿Ö¶×ªÙ¹Ì¶ 45%
+REM #    2) Âµ powercfg /a  /waketimers 
+REM #    3) Ó¡×´Ì¬
 REM #
-REM #  ÈÕÖ¾£ºF:\qqbot\logs\elev-extra.log
-REM #  ³É¹¦±êÖ¾£º×îºóÒ»ÐÐ ELEV_EXTRA_DONE rc=0
+REM #  Ö¾%QQBOT_ROOT%\logs\elev-extra.log
+REM #  É¹Ö¾Ò» ELEV_EXTRA_DONE rc=0
 REM ############################################################################
 
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
 echo.
-echo   ¼´½«ÇëÇó UAC ÌáÈ¨£¬ÇëÔÚµ¯¿òµã¡¸ÊÇ¡¹¡£
-echo   ÈÕÖ¾£ºF:\qqbot\logs\elev-extra.log
+echo    UAC È¨Úµã¡¸Ç¡
+echo   Ö¾%QQBOT_ROOT%\logs\elev-extra.log
 echo.
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -Verb RunAs -FilePath powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','F:\qqbot\scripts\elev-extra.ps1' -WindowStyle Hidden"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -Verb RunAs -FilePath powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','%QQBOT_ROOT%\scripts\elev-extra.ps1' -WindowStyle Hidden"
 
 endlocal
 exit /b 0

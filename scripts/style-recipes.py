@@ -15,7 +15,7 @@
 被谁调用:
   - gen-image.py / ai-toolkit.py：--style <id> → suffix() 拼到 prompt 里、loras()/params() 注入 workflow
   - 人：桌面「画风配方」快捷方式
-配方落盘: F:\qqbot\config\style-recipes.json（手-edit 时直接改这文件）
+配方落盘: <仓库根>/config/style-recipes.json（手-edit 时直接改这文件）
 """
 import argparse
 import json

@@ -1,5 +1,7 @@
-﻿$ErrorActionPreference = 'Continue'
-$log = 'F:\qqbot\logs\uac2.log'
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+$ErrorActionPreference = 'Continue'
+$log = "$QQBOT_ROOT\logs\uac2.log"
 function L($m) { Add-Content -LiteralPath $log -Value ((Get-Date).ToString('HH:mm:ss.fff') + " " + $m) -Encoding UTF8 }
 Add-Type @"
 using System; using System.Runtime.InteropServices;

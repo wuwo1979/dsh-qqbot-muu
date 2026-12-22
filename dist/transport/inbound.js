@@ -105,9 +105,9 @@ export function groupTimeHead(cache, scope, peerId, now = new Date()) {
  */
 export async function handleInbound(rawMsg, manager, config, logger, state) {
     const msg = rawMsg;
-    const mwState = (state ?? {});
     const scope = msg.kind === 'group' ? 'group' : 'c2c';
     const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;
+    const mwState = (state ?? {});
     const replyTarget = {
         scope,
         targetId: peerId,

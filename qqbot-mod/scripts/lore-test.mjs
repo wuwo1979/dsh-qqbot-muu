@@ -30,7 +30,7 @@ ok('2+3 → 命中 gag23', c.hits.some((h) => h.id === 'gag23'), c.hits.map((h) 
 ok('gag23 文本含 6', c.block.includes('6'));
 
 const d = loreFor(ROOT, '妈妈你在吗');
-ok('妈妈 → 命中 qixing', d.hits.some((h) => h.id === 'qixing'), d.hits.map((h) => h.id).join(','));
+  ok('妈妈 → 命中 mom', d.hits.some((h) => h.id === 'mom'), d.hits.map((h) => h.id).join(','));
 
 console.log('[3] 不相关的话不该触发（always:true 的能力提示除外）');
 // [qqbot-mod] lore-always 2026-10-30：sticker-auto 之后世界书有了 always:true 条目

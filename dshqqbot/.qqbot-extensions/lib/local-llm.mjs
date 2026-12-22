@@ -1,34 +1,6 @@
-import { existsSync as __existsSync } from 'node:fs'
-const __repoRoot = (() => {
-  let cached = ''
-  const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
-  return () => {
-    if (cached) return cached
-    const cands = []
-    const env = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim()
-    if (env) cands.push(norm(env))
-    try {
-      let here = decodeURIComponent(new URL('.', import.meta.url).pathname)
-      if (here[0] === '/' && here[2] === ':') here = here.slice(1)
-      here = norm(here).replace(/\/+$/, '')
-      let d = here
-      for (let i = 0; i < 6; i += 1) {
-        if (!d) break
-        cands.push(d)
-        const k = d.lastIndexOf('/')
-        d = k > 0 ? d.slice(0, k) : ''
-      }
-    } catch { /* noop */ }
-    try { cands.push(norm(process.cwd())) } catch { /* noop */ }
-    for (const c of cands) {
-      try {
-        if (c && (__existsSync(c + '/qqbot-mod/muu-shared.mjs') || __existsSync(c + '/dshqqbot'))) { cached = c; return cached }
-      } catch { /* noop */ }
-    }
-    cached = norm(cands.find(Boolean) || '.')
-    return cached
-  }
-})()
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// 保留 __repoRoot 这个名字，调用点不用改。
+const __repoRoot = repoRoot
 /**
  * local-llm.mjs — 本地小模型（Ollama）客户端
  *
@@ -45,11 +17,13 @@ const __repoRoot = (() => {
  * 配置：{dataRoot}/.qqbot-extensions/local-llm-config.json
  */
 
-import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, statSync, renameSync, openSync, readSync, closeSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { keepAliveFor, noteUse, ensureWatcher, snapshot as policySnapshot } from './model-policy.mjs';
 import { trace as traceCall, newId } from './local-exec.mjs';
+
+import { repoRoot } from './repo-root.mjs'
 
 export const CONFIG_NAME = 'local-llm-config.json';
 
@@ -195,24 +169,20 @@ function authHeaders(cfg) {
  * "最近 8 条：本地 took=1 / 云端 why=tier:task"，一眼看出是被哪道门挡了。
  */
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
+const LOG_KEEP_BYTES = 1024 * 1024;   // 轮转后只留尾部 1MB
+const LOG_CHECK_EVERY = 32;           // 每 N 次追加才 stat 一次（每条消息都走，别每次都 stat）
 
 export function logFile(dataRoot) {
   return join(String(dataRoot || '.'), '.qqbot', 'local-answer-log.jsonl');
 }
 
+let _logSinceCheck = 0;
+
 export function appendLog(dataRoot, rec) {
   try {
     const p = logFile(dataRoot);
     mkdirSync(dirname(p), { recursive: true });
-    try {
-      // 轮转：太大就先截掉一半（只留最近的行）
-      const st = readFileSync(p, 'utf8');
-      if (st.length > LOG_MAX_BYTES) {
-        const lines = st.split('\n').filter(Boolean);
-        writeFileSync(p, lines.slice(Math.floor(lines.length / 2)).join('\n') + '\n', 'utf8');
-      }
-    } catch { /* 文件不存在 → 直接追加 */ }
-    writeFileSync(p, JSON.stringify({
+    const line = JSON.stringify({
       ts: Date.now(),
       by: String(rec.by || 'cloud'),
       why: String(rec.why || ''),
@@ -221,7 +191,27 @@ export function appendLog(dataRoot, rec) {
       scope: String(rec.scope || ''),
       text: String(rec.text || '').slice(0, 120),
       reply: String(rec.reply || '').slice(0, 120),
-    }) + '\n', { encoding: 'utf8', flag: 'a' });
+    }) + '\n';
+    // 先追加（快），再按需轮转
+    writeFileSync(p, line, { encoding: 'utf8', flag: 'a' });
+    // 2026-12-18 修：原来这里每次都 readFileSync 整个文件判大小，
+    // 609KB / 2372 行 ⇒ 每写 263 字节先读 610KB（放大 2372 倍），
+    // 而它在 local-answer.mjs 里是**每条消息必经**。
+    // 改成：每 LOG_CHECK_EVERY 次才 stat 一次；轮转只读尾部 1MB，
+    // 且用 tmp + rename 原子替换（避免进程被杀留下一半文件）。
+    if (++_logSinceCheck < LOG_CHECK_EVERY) return true;
+    _logSinceCheck = 0;
+    try {
+      if (statSync(p).size <= LOG_MAX_BYTES) return true;
+      const buf = readFileSync(p);                       // 只可能读到 <=2MB+
+      const from = Math.max(0, buf.length - LOG_KEEP_BYTES);
+      let tail = buf.subarray(from).toString('utf8');
+      const nl = tail.indexOf('\n');                     // 丢掉被切断的首行
+      if (nl >= 0) tail = tail.slice(nl + 1);
+      const tmp = p + '.tmp';
+      writeFileSync(tmp, tail, 'utf8');
+      renameSync(tmp, p);
+    } catch { /* 轮转失败不影响记录 */ }
     return true;
   } catch { return false; }
 }
@@ -231,8 +221,24 @@ export function readLog(dataRoot, limit = 10) {
   try {
     const p = logFile(dataRoot);
     if (!existsSync(p)) return [];
-    const lines = readFileSync(p, 'utf8').split('\n').filter(Boolean);
     const n = Math.max(1, Math.min(200, Number(limit) || 10));
+    // 只读尾部：面板最多要 200 条，按平均 264 字节估算 200 条 ≈ 53KB，留 256KB 足够
+    const size = statSync(p).size;
+    const window = Math.min(size, 256 * 1024);
+    let text;
+    if (size <= window) {
+      text = readFileSync(p, 'utf8');
+    } else {
+      const fd = openSync(p, 'r');
+      try {
+        const buf = Buffer.alloc(window);
+        readSync(fd, buf, 0, window, size - window);
+        text = buf.toString('utf8');
+        const nl = text.indexOf('\n');                   // 丢掉被切断的首行
+        if (nl >= 0) text = text.slice(nl + 1);
+      } finally { closeSync(fd); }
+    }
+    const lines = text.split('\n').filter(Boolean);
     return lines.slice(-n).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   } catch { return []; }
 }
@@ -379,7 +385,12 @@ export async function chat({ messages, cfg, model, timeoutMs, maxTokens, tempera
   //   统一在入口剥掉，写不写前缀都通。
   const wantModel = String(model || c.model || DEFAULTS.model).replace(/^ollama:/, '');
   // 常驻策略：默认 0（生成完即离开显存）；游戏/配音期间被 pin 住才给 10m
-  ensureWatcher(() => c.residency || DEFAULTS.residency);
+  // 2026-12-22：residency 里不再有 stopCmd（那个字段指向打包机路径，已从配置删掉）。
+  // model-policy.tick 在没有 stopCmd 时会走 Ollama 的 /api/ps + unload ——
+  // 若不让它知道当前端点是 Strata(8080)，它就会默认去 11434 把 Ollama 的 embedding/视觉模型卸掉。
+  // 这里把当前 baseUrl 传进去（去掉 /v1 后缀）；非 Ollama 端点 /api/ps 404 → 不动作。
+  const _policyBase = String(c.baseUrl || DEFAULTS.baseUrl).replace(/\/+$/, '').replace(/\/v1$/i, '');
+  ensureWatcher(() => ({ ...(c.residency || DEFAULTS.residency), baseUrl: _policyBase }));
   const keepAlive = keepAliveFor({ residency: { ...DEFAULTS.residency, ...(c.residency || {}) } });
   try {
     const oa = useOpenAI(c);

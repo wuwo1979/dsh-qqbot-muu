@@ -1,9 +1,16 @@
 @echo off
 chcp 65001 >nul
 setlocal EnableExtensions EnableDelayedExpansion
-set "ROOT=F:\qqbot\services\gateway"
-set "PY=E:\Anaconda\envs\ai25\python.exe"
-set "OUT=F:\qqbot\logs\gateway.out.log"
+REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
+if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
+
+REM 2026-12-19: python is discovered, not hardcoded to the author's Anaconda env
+if not defined QQBOT_PY if exist "%QQBOT_ROOT%\.venv-draw\Scripts\python.exe" set "QQBOT_PY=%QQBOT_ROOT%\.venv-draw\Scripts\python.exe"
+if not defined QQBOT_PY set "QQBOT_PY=python"
+
+set "ROOT=%QQBOT_ROOT%\services\gateway"
+if not defined PY set "PY=%QQBOT_PY%"
+set "OUT=%QQBOT_ROOT%\logs\gateway.out.log"
 set "PIDFILE=%ROOT%\gateway.pid"
 set "BASE=http://127.0.0.1:8090"
 
@@ -19,16 +26,16 @@ goto :usage
 :start
 call :probe
 if not errorlevel 1 (
-  echo [gateway] ÒÑ¾­ÔÚÔËÐÐ£º%BASE%
+  echo [gateway] Ñ¾Ð£%BASE%
   call :status
   exit /b 0
 )
 if not exist "%ROOT%\app.py" (
-  echo [gateway] ÕÒ²»µ½ %ROOT%\app.py
+  echo [gateway] Ò² %ROOT%\app.py
   exit /b 1
 )
-if not exist "F:\qqbot\logs" mkdir "F:\qqbot\logs"
-echo [gateway] Æô¶¯ÖÐ...
+if not exist "%QQBOT_ROOT%\logs" mkdir "%QQBOT_ROOT%\logs"
+echo [gateway] ...
 start "" /b "%PY%" "%ROOT%\app.py" >>"%OUT%" 2>&1
 set /a tries=0
 :waitloop
@@ -37,20 +44,20 @@ set /a tries+=1
 call :probe
 if not errorlevel 1 goto :started
 if %tries% GEQ 20 (
-  echo [gateway] Æô¶¯Ê§°Ü£¬×î½üÈÕÖ¾£º
+  echo [gateway] Ê§Ü£Ö¾
   %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "Get-Content -Tail 25 '%OUT%'"
   exit /b 1
 )
 goto :waitloop
 :started
-echo [gateway] ÒÑÆô¶¯¡£
+echo [gateway] 
 call :status
 exit /b 0
 
 :stop
 call :probe
 if errorlevel 1 (
-  echo [gateway] Ã»ÓÐÔÚÔËÐÐ¡£
+  echo [gateway] Ã»Ð¡
   goto :cleanpid
 )
 if exist "%PIDFILE%" (
@@ -61,7 +68,7 @@ if exist "%PIDFILE%" (
 %SystemRoot%\System32\ping.exe -n 2 127.0.0.1 >nul
 call :probe
 if not errorlevel 1 (
-  echo [gateway] °´ pid Ã»Í£µô£¬¸Ä°´¶Ë¿Ú 8090 ÇåÀí...
+  echo [gateway]  pid Ã»Í£Ä°Ë¿ 8090 ...
   for /f "tokens=5" %%p in ('netstat -ano ^| findstr /c:":8090 " ^| findstr /i "LISTENING"') do (
     taskkill /F /PID %%p >nul 2>&1
   )
@@ -69,10 +76,10 @@ if not errorlevel 1 (
 %SystemRoot%\System32\ping.exe -n 2 127.0.0.1 >nul
 call :probe
 if not errorlevel 1 (
-  echo [gateway] Í£Ö¹Ê§°Ü£¬ÇëÊÖ¶¯¼ì²é 8090 ¶Ë¿Ú¡£
+  echo [gateway] Í£Ö¹Ê§Ü£Ö¶ 8090 Ë¿Ú¡
   exit /b 1
 )
-echo [gateway] ÒÑÍ£Ö¹¡£
+echo [gateway] Í£Ö¹
 :cleanpid
 if exist "%PIDFILE%" del /q "%PIDFILE%" >nul 2>&1
 exit /b 0
@@ -85,10 +92,10 @@ goto :start
 :status
 call :probe
 if errorlevel 1 (
-  echo [gateway] ×´Ì¬£ºÎ´ÔËÐÐ ^(%BASE% ÎÞÏìÓ¦^)
+  echo [gateway] ×´Ì¬Î´ ^(%BASE% Ó¦^)
   exit /b 3
 )
-echo [gateway] ×´Ì¬£ºÔËÐÐÖÐ %BASE%
+echo [gateway] ×´Ì¬ %BASE%
 curl.exe -s --max-time 5 "%BASE%/healthz"
 echo.
 exit /b 0
@@ -96,18 +103,18 @@ exit /b 0
 :panel
 call :probe
 if errorlevel 1 (
-  echo [gateway] »¹Ã»Æô¶¯£¬ÏÈÖ´ÐÐ£º%~nx0 start
+  echo [gateway] Ã»Ö´Ð£%~nx0 start
   exit /b 3
 )
 start "" "%BASE%/"
-echo [gateway] ÒÑ´ò¿ªÃæ°å£º%BASE%/
+echo [gateway] Ñ´å£º%BASE%/
 exit /b 0
 
 :log
-if exist "F:\qqbot\logs\gateway.log" (
-  %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "Get-Content -Tail 30 -Encoding UTF8 'F:\qqbot\logs\gateway.log'"
+if exist "%QQBOT_ROOT%\logs\gateway.log" (
+  %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "Get-Content -Tail 30 -Encoding UTF8 '%QQBOT_ROOT%\logs\gateway.log'"
 ) else (
-  echo »¹Ã»ÓÐÇëÇóÈÕÖ¾¡£
+  echo Ã»Ö¾
 )
 exit /b 0
 
@@ -116,11 +123,11 @@ curl.exe -s -o nul --max-time 2 "%BASE%/healthz"
 exit /b %errorlevel%
 
 :usage
-echo ÓÃ·¨£º%~nx0 {start^|stop^|restart^|status^|panel-url^|log}
-echo   start      Æô¶¯Íø¹Ø ^(127.0.0.1:8090^)
-echo   stop       Í£Ö¹Íø¹Ø
-echo   restart    ÖØÆô
-echo   status     ¿´½¡¿µ×´Ì¬ ^(JSON^)
-echo   panel-url  ÓÃÄ¬ÈÏä¯ÀÀÆ÷´ò¿ªÃæ°å
-echo   log        ¿´×î½ü 30 ÐÐÇëÇóÈÕÖ¾
+echo Ã·%~nx0 {start^|stop^|restart^|status^|panel-url^|log}
+echo   start       ^(127.0.0.1:8090^)
+echo   stop       Í£Ö¹
+echo   restart    
+echo   status     ×´Ì¬ ^(JSON^)
+echo   panel-url  Ä¬
+echo   log         30 Ö¾
 exit /b 1

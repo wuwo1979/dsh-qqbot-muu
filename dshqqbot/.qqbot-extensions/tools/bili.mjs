@@ -1,34 +1,6 @@
-import { existsSync as __existsSync } from 'node:fs'
-const __repoRoot = (() => {
-  let cached = ''
-  const norm = (p) => String(p || '').split(String.fromCharCode(92)).join('/')
-  return () => {
-    if (cached) return cached
-    const cands = []
-    const env = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim()
-    if (env) cands.push(norm(env))
-    try {
-      let here = decodeURIComponent(new URL('.', import.meta.url).pathname)
-      if (here[0] === '/' && here[2] === ':') here = here.slice(1)
-      here = norm(here).replace(/\/+$/, '')
-      let d = here
-      for (let i = 0; i < 6; i += 1) {
-        if (!d) break
-        cands.push(d)
-        const k = d.lastIndexOf('/')
-        d = k > 0 ? d.slice(0, k) : ''
-      }
-    } catch { /* noop */ }
-    try { cands.push(norm(process.cwd())) } catch { /* noop */ }
-    for (const c of cands) {
-      try {
-        if (c && (__existsSync(c + '/qqbot-mod/muu-shared.mjs') || __existsSync(c + '/dshqqbot'))) { cached = c; return cached }
-      } catch { /* noop */ }
-    }
-    cached = norm(cands.find(Boolean) || '.')
-    return cached
-  }
-})()
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// 保留 __repoRoot 这个名字，调用点不用改。
+const __repoRoot = repoRoot
 /**
  * tools/bili.mjs — B 站工具（扫码登录 / 读动态收藏 / 看视频评论 / 发评论 / 存表情）
  *
@@ -48,6 +20,8 @@ import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import * as B from '../lib/bili-api.mjs';
 import * as SH from '../lib/bili-share.mjs';
+
+import { repoRoot } from '../lib/repo-root.mjs'
 
 const requireVendor = createRequire(import.meta.url); // vendor 里的 CJS 库（qrcode）
 
@@ -95,7 +69,10 @@ function commentQuota(root, cfg) {
 
 /** 找插件包里的 sticker-store.js（同 hooks/sticker-trash.mjs 的做法） */
 function resolveStickerStore() {
-  const rel = join('node_modules', '@zaofan', 'dsh-qqbot', 'dist', 'features', 'sticker-store.js');
+  const rels = [
+    join('node_modules', 'dsh-qqbot-muu', 'dist', 'features', 'sticker-store.js'),
+    join('node_modules', '@zaofan', 'dsh-qqbot', 'dist', 'features', 'sticker-store.js'),
+  ];
   const roots = [];
   try { roots.push(process.cwd()); } catch { /* ignore */ }
   const appdata = process.env.APPDATA || '';
@@ -106,8 +83,10 @@ function resolveStickerStore() {
     } catch { /* ignore */ }
   }
   for (const r of roots) {
-    const p = join(r, rel);
-    if (existsSync(p)) return p;
+    for (const rel of rels) {
+      const p = join(r, rel);
+      if (existsSync(p)) return p;
+    }
   }
   return '';
 }

@@ -1,11 +1,17 @@
-$log = 'F:\qqbot\logs\fix-all-ps.log'
+﻿# 2026-12-19: repo root derived from this script's own location
+$QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
+# 2026-12-19: pythonw is discovered too
+$QQBOT_PYW = if ($env:QQBOT_PYW) { $env:QQBOT_PYW }
+    elseif (Test-Path "$QQBOT_ROOT\.venv-draw\Scripts\pythonw.exe") { "$QQBOT_ROOT\.venv-draw\Scripts\pythonw.exe" }
+    else { "pythonw" }
+$log = "$QQBOT_ROOT\logs\fix-all-ps.log"
 "start $(Get-Date -Format o)" | Out-File -Encoding utf8 $log
 
 function Log($m) { $m | Out-File -Append -Encoding utf8 $log }
 
 # --- A. 三个 qq 任务：用已修好的 XML 重注册 ---
 foreach ($t in @('QQBootWake', 'QQSleepReminder', 'QQSleep2325')) {
-    $p = 'F:\qqbot\tmp\fixtasks\' + $t + '.fixed.xml'
+    $p = "$QQBOT_ROOT\tmp\fixtasks\" + $t + '.fixed.xml'
     if (Test-Path $p) {
         try {
             $xml = [IO.File]::ReadAllText($p, [Text.Encoding]::Unicode)
@@ -17,8 +23,8 @@ foreach ($t in @('QQBootWake', 'QQSleepReminder', 'QQSleep2325')) {
 
 # --- B. ISLC：登录启动常驻(最小化) + 每 10 分钟定时 -purge（真正常态清理待机列表） ---
 try {
-    $pyw = 'E:\Anaconda\envs\ai25\pythonw.exe'
-    $act = New-ScheduledTaskAction -Execute $pyw -Argument 'F:\qqbot\scripts\purge-standby.py --quiet' -WorkingDirectory 'F:\qqbot\scripts'
+    $pyw = "$QQBOT_PYW"
+    $act = New-ScheduledTaskAction -Execute $pyw -Argument "$QQBOT_ROOT\scripts\purge-standby.py --quiet" -WorkingDirectory "$QQBOT_ROOT\scripts"
     $trg = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $rep = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Days 3650)
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew

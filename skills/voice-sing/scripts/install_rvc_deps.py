@@ -13,12 +13,19 @@ import subprocess
 import sys
 from pathlib import Path
 
-VENV = Path(r"F:\qqbot\.models\voice-sing-venv")
-PY = VENV / "Scripts" / "python.exe"
-WHEELS = Path(r"F:\qqbot\tmp\wheels")
-LOGDIR = Path(r"F:\qqbot\tmp")
-TUNA = "https://pypi.tuna.tsinghua.edu.cn/simple"
+# P1-d（2026-12-21）：不再绑定打包机的盘符，改从本文件位置往上推仓库根。
+#   找不到 package.json 说明层数估错了，再退一层（宁可多退，也不要拿到错的路径）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, '../../..'))
+if not os.path.exists(os.path.join(_ROOT, "package.json")):
+    _ROOT = os.path.abspath(os.path.join(_HERE, '../../../..'))
+_ROOT = _ROOT.replace("\\", "/")
 
+VENV = Path(_ROOT + "/" + '.models/voice-sing-venv')
+PY = VENV / "Scripts" / "python.exe"
+WHEELS = Path(_ROOT + "/" + 'tmp/wheels')
+LOGDIR = Path(_ROOT + "/" + 'tmp')
+TUNA = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 def run(args, log_name, timeout=3600, env_extra=None):
     log = LOGDIR / log_name
@@ -40,11 +47,9 @@ def run(args, log_name, timeout=3600, env_extra=None):
     print(f"[{log_name}] rc={cp.returncode}\n{tail}", flush=True)
     return cp.returncode
 
-
 def pip(*args, log, timeout=3600):
     return run([PY, "-m", "pip", "install", "--no-cache-dir", *args],
                log, timeout=timeout)
-
 
 def step_torch():
     tw = next(WHEELS.glob("torch-2.1.1+cu118-cp311-cp311-win_amd64.whl"), None)
@@ -56,13 +61,11 @@ def step_torch():
     pip(str(aw), "--no-deps", log="rvc-torch-install.log")
     return rc
 
-
 def step_fairseq():
     pip("Cython<3", "numpy==1.23.5", log="rvc-fairseq.log")
     rc = pip("fairseq==0.12.2", "--no-deps", "--no-build-isolation",
              log="rvc-fairseq.log", timeout=2400)
     return rc
-
 
 def step_deps():
     # demucs 与 rvc-python 一起装；rvc-python 若因 fairseq 失败，允许 --no-deps
@@ -77,7 +80,6 @@ def step_deps():
             log="rvc-deps2.log", timeout=3600)
     return rc2
 
-
 def step_verify():
     code = (
         "import torch, torchaudio;"
@@ -88,7 +90,6 @@ def step_verify():
         "import demucs; print('demucs ok')"
     )
     return run([PY, "-c", code], "rvc-verify.log", timeout=600)
-
 
 STEPS = {"torch": step_torch, "fairseq": step_fairseq, "deps": step_deps,
          "verify": step_verify}

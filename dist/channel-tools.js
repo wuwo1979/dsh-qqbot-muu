@@ -248,7 +248,7 @@ function buildWorkspaceQqPack(tag, dataRoot) {
         dataRoot: root,
         appId: mgr?.config?.appId,
         appSecret: mgr?.config?.appSecret,
-        owners: mgr?.config?.owners ?? [],
+        owners: [...new Set([...(mgr?.config?.owners ?? []), ...(mgr?.config?.groupAdmin?.owners ?? [])].map(String).filter(Boolean))],
         groups: all.filter((x) => x.scope === 'group').slice(0, 200).map((x) => ({ gid: x.id, name: x.name, lastAt: x.lastAt })),
         c2c: all.filter((x) => x.scope === 'c2c').slice(0, 200).map((x) => ({ openid: x.id, name: x.name, lastAt: x.lastAt })),
         sender,
@@ -3117,7 +3117,7 @@ export async function apply(ctx) {
                                 logger: ctx.logger,
                                 appId: mgr?.config?.appId,
                                 appSecret: mgr?.config?.appSecret,
-                                owners: mgr?.config?.owners,
+                                owners: [...new Set([...(mgr?.config?.owners ?? []), ...(mgr?.config?.groupAdmin?.owners ?? [])].map(String).filter(Boolean))],
                                 sender: sess?.ch.sender,
                                 replyTarget: (recAny?.replyTarget ?? sess?.rec.replyTarget),
                                 agent: recAny?.agent,
@@ -3893,8 +3893,9 @@ export function ensureExtToolsGlobal(globalCtx) {
                                     qq: pack,
                                 };
                                 // 若这一次调用恰好来自 QQ 会话，则会话级上下文优先（sender/replyTarget/manager 用当前会话的）
+                                let sess;
                                 try {
-                                    const sess = findSessionRec(channelOf(exec), exec);
+                                    sess = findSessionRec(channelOf(exec), exec);
                                     if (sess) {
                                         env.manager = sess.ch.manager;
                                         env.sender = sess.ch.sender;
@@ -3919,7 +3920,14 @@ export function ensureExtToolsGlobal(globalCtx) {
                                             owners: pack?.owners,
                                             sender: capSender,
                                             replyTarget: env.replyTarget,
-                                            actorOpenid: env.replyTarget?.openid,
+                                            // ★ 2026-12-17：原来写 `env.replyTarget?.openid` —— replyTarget 只有
+                                            //   {scope,targetId,msgId}，没有 openid 字段 ⇒ actorOpenid 恒空，
+                                            //   所有 "特别关心/主人" 鉴权（如私密出图）都会认不出请求者。
+                                            //   真实请求者在会话记录里（rec.senderId = 触发这一轮的人）。
+                                            actorOpenid: sess?.rec?.senderId,
+                                            agent: sess?.rec?.agent,
+                                            scope: sess?.rec?.scope,
+                                            peerId: sess?.rec?.peerId,
                                             selfName: def.name,
                                             kind: 'tools',
                                             kernel: globalCtx,

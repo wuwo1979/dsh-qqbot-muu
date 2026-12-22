@@ -11,7 +11,8 @@ server.py — 本地保密会话窗口（本地模型聊天 / 本地生图），
 
 2026-12-02 第二次修（主人实测「模型太少 / 服务起不来 / 回复就卡死 / 生图不行」）：
   · 模型清单：Ollama 默认库(11434) + 富模型库(.models/llm/ollama，按需起 11435) + Strata 全部档位
-    —— 以前只列 11434 的三个，主人要的 qwen3:8b / deepseek-r1:8b / qwen2.5:7b 等都在富库里
+    —— 以前只列 11434 的三个。（原文此处写「主人要的 qwen3:8b / deepseek-r1:8b / qwen2.5:7b 等都在富库里」，
+       2026-12-19 实测富库已无这三个型号，改为不在此处点名，详见 ensure_rich_ollama 的 docstring）
   · 聊天：Ollama 走原生 /api/chat（NDJSON）→ 统一转成 SSE，前端只认一种格式；
     每次只读一行就 flush，任何后端卡住都有硬超时，不再出现「整个页面僵住」
   · Strata：不再同步等 240 秒才回话；没起来就立刻告诉前端「正在启动」，后台拉起
@@ -38,6 +39,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# services/ 下的共享推导模块：Strata 版本目录漂移时用它的 restore_strata_profile 兜底
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+try:
+    from services.qqbot_paths import restore_strata_profile  # noqa: E402
+except Exception:                                     # pragma: no cover - 缺文件时别拖垮服务
+    def restore_strata_profile(_p):
+        return ''
 HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html')
 TMP = os.path.join(ROOT, 'data', 'secure-room')
 STRATA = 'http://127.0.0.1:8080/v1'
@@ -81,7 +90,7 @@ def spawn(args, cwd=None):
 
 
 def py_exe() -> str:
-    return os.environ.get('QQBOT_PYTHON') or sys.executable or r'E:\Anaconda\envs\ai25\python.exe'
+    return os.environ.get('QQBOT_PYTHON') or sys.executable or 'python'
 
 
 # ── Ollama：默认库 + 富模型库（第二个实例，11435）────────────────────────────
@@ -94,8 +103,15 @@ def rich_ollama_up() -> bool:
 
 
 def ensure_rich_ollama(wait=25) -> bool:
-    """富库（.models/llm/ollama）里放着 qwen3:8b / deepseek-r1:8b / qwen2.5:7b 等，
-    与默认库物理隔离，只能用第二个 ollama 实例（11435, OLLAMA_MODELS=富库）读到。"""
+    """富库（.models/llm/ollama）与默认库物理隔离，只能用第二个 ollama 实例
+    （11435, OLLAMA_MODELS=富库）读到。
+
+    2026-12-19 更正：这里以前写「富库里放着 qwen3:8b / deepseek-r1:8b / qwen2.5:7b」，
+    实测（manifests + manifests-v2 全枚举）**这三个一个都不在**。富库现在实际有：
+    muu-8b-v2/v3/v4/v5/v7 系列、qwen36-35b-a3b:q4、qwen3-vl:8b、dolphin3:8b、
+    huihui_ai/qwen3-abliterated:8b、nomic-embed-text、smollm:135m。
+    不要再往这句里写死具体型号 —— 会过时。要确认真实清单，起 11435 后调 /api/tags。
+    """
     global _rich_started_at
     if rich_ollama_up():
         return True
@@ -232,6 +248,15 @@ def ensure_strata(wait=120) -> dict:
         if not cmd:
             return {'ok': False, 'error': '找不到 strata.cmd（Strata 没装或目录变了）'}
         profile = os.path.join(ROOT, 'services', 'compute', 'strata-serve-32k.json')
+        # profile 里的 cwd 写的是打包机的 Strata 版本目录，升级后那个目录就没了；
+        # cwd 是交给 subprocess 当工作目录的，不存在则引擎直接起不来（报错是
+        # FileNotFoundError，看不出是 cwd；--plan 也不校验它）。启动前先修一遍。
+        try:
+            note = restore_strata_profile(profile)
+            if note:
+                print('[compute] ' + note, flush=True)
+        except Exception as exc:
+            print('[compute] 修 strata profile 失败: %s' % exc, flush=True)
         if not spawn(['cmd', '/c', cmd, 'serve', '--profile', profile, '--port', '8080', '--output', 'human']):
             return {'ok': False, 'error': '拉不起 strata（找不到 strata.cmd）'}
     for _ in range(max(1, wait)):

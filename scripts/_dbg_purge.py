@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
+from pathlib import Path
 import ctypes
 from ctypes import wintypes
 import sys
-sys.path.insert(0, r"F:\qqbot\scripts")
+sys.path.insert(0, str(REPO / "scripts"))
 import importlib.util
-spec = importlib.util.spec_from_file_location("ps", r"F:\qqbot\scripts\purge-standby.py")
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
+spec = importlib.util.spec_from_file_location("ps", str(REPO / "scripts" / "purge-standby.py"))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 

@@ -6,15 +6,17 @@ Usage:
   python _patch_curve.py add     # add guessed Linear curve + bind CPU Fan
   python _patch_curve.py show    # just print curve/control state
 """
+from pathlib import Path
 import io
 import json
 import os
 import shutil
 import sys
 import time
+REPO = Path(__file__).resolve().parent.parent  # 2026-12-19 仓库根从本文件位置推
 
 CFG = r"C:\Program Files (x86)\FanControl\Configurations\userConfig.json"
-BAKDIR = r"F:\qqbot\backups\fancontrol"
+BAKDIR = str(REPO / "backups" / "fancontrol")
 
 CURVE = {
     "Name": "CPU温度曲线",
