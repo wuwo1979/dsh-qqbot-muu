@@ -184,9 +184,13 @@ try {
       env: { ...process.env, NODE_OPTIONS: '' },
     })
     const out = `${r.stdout || ''}${r.stderr || ''}`
-    ok('真实环境预检能跑完（0 或 1 都算跑完，2 才是环境缺失）', r.status === 0 || r.status === 1,
-      `code=${r.status} ${out.trim().split('\n')[0]}`)
-    ok('★ 真实环境的输出必须点名真正在跑的那个 profile', /desktop|web/.test(out), out.trim().split('\n')[0])
+    if (process.env.CI && r.status === 2) {
+      console.log('  （跳过真实环境检查：CI runner 没有本机 DSH profile 目录）')
+    } else {
+      ok('真实环境预检能跑完（0 或 1 都算跑完，2 才是环境缺失）', r.status === 0 || r.status === 1,
+        `code=${r.status} ${out.trim().split('\n')[0]}`)
+      ok('★ 真实环境的输出必须点名真正在跑的那个 profile', /desktop|web/.test(out), out.trim().split('\n')[0])
+    }
   }
 } finally {
   try { rmSync(TMP, { recursive: true, force: true, maxRetries: 8, retryDelay: 300 }) } catch { /* 句柄 */ }

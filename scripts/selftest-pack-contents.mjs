@@ -333,19 +333,23 @@ console.log('\n[P1-d] strata profile 可移植（包里干净 + 运行时能还�
   //   所以这里**真的跑一遍** restore_strata_profile：给它一个带占位的临时 profile，
   //   看它能不能把 cwd 解析成一个真实存在的目录。这才是用户装完之后走的路径。
   const mkProbe = (cwdVal, extra = {}) => join(root, `probe-${Math.random().toString(36).slice(2)}.json`)
-  const runRestore = (file, cwdVal, extra = {}) => {
+  const runRestore = (file, cwdVal, extra = {}, env = {}) => {
     writeFileSync(file, JSON.stringify({ cwd: cwdVal, args: ['--model', '<REPO>/a.gguf'], ...extra }), 'utf8')
     try {
       execFileSync('python', ['-c',
         'import sys;sys.path.insert(0,r"' + join(pkgRoot, 'services').replace(/\\/g, '\\\\') + '");'
         + 'from qqbot_paths import restore_strata_profile as f;'
-        + 'print(f(sys.argv[1]))', file], { encoding: 'utf8', timeout: 60000 })
+        + 'print(f(sys.argv[1]))', file], { encoding: 'utf8', timeout: 60000, env: { ...process.env, ...env } })
     } catch (e) { return { err: String(e.stderr || e.message) } }
     try { return { data: JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } } catch (e) { return { err: String(e) } }
   }
 
   const p1 = mkProbe()
-  const r1 = runRestore(p1, '<STRATA:control>')
+  // 2026-12-22：CI 没装 Strata；造一个假的本机 Strata 组件目录，让还原逻辑真的走一遍，
+  // 而不是因为环境缺失把 "<STRATA:control>" 留在原地就判失败。
+  const fakeLocal = join(root, 'localappdata')
+  mkdirSync(join(fakeLocal, 'Strata', 'components', 'control', '9.9.9'), { recursive: true })
+  const r1 = runRestore(p1, '<STRATA:control>', {}, { LOCALAPPDATA: fakeLocal })
   if (r1.err) {
     ok('[P1-d] restore_strata_profile 能把 <STRATA:control> 还原成真实目录', false, r1.err)
   } else {

@@ -112,6 +112,9 @@ const cfg = (extra = {}) => ({
   comfyPollTimeoutMs: 1200,
   comfyViewTimeoutMs: 1500,
   comfyPollMissLimit: 2,
+  // 2026-12-22：禁用自动拉起真实 ComfyUI（Windows cmd 在 Linux CI 上不存在；
+  // 且本套用假 ComfyUI，不需要也不该 spawn 一个服务）；未提交/被拒路径仍照常测。
+  comfyStartBat: join(root, 'no-such-comfy-start.bat'),
   outputDir: join(root, 'out'),
   profiles: REAL_CFG.profiles || {},
   ...extra,

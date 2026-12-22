@@ -90,5 +90,7 @@ test('回复文本清洗与模板', () => {
   assert.ok(sanitizeReply('很长的回复'.repeat(10), 8).length <= 9);
   const t = pickTemplate({ type: 'gift', user: { name: '老板' }, gift: { name: '小花花' }, amount: { rmb: 5 } }, cfg, {}, () => 0);
   assert.ok(t.includes('老板') || t.includes('谢谢'));
-  assert.ok(inQuietHours({ quietHours: ['23:00-07:00'] }, new Date(2026, 0, 1, 2, 0).getTime()));
+  // 2026-12-22：inQuietHours 默认按 Asia/Shanghai 算；用一个显式带 +08 时间戳的点，
+  // 不看 CI runner 自己的时区（UTC 下旧写法会把 10:00 当成 02:00）。
+  assert.ok(inQuietHours({ quietHours: ['23:00-07:00'] }, new Date('2026-01-01T02:00:00+08:00').getTime()));
 });
