@@ -29,7 +29,7 @@ try {
 } catch { /* 拿不到真配置就让它自己报错 */ }
 
 const core = await import(pathToFileURL(join(E, 'lib', 'draw-core.mjs')).href)
-const { draw, readTaskLedger, taskLedgerPath, pendingTasks, upsertTask } = core
+const { draw, readTaskLedger, taskLedgerPath, pendingTasks, upsertTask, canAutoStartComfy } = core
 
 let pass = 0
 let fail = 0
@@ -249,6 +249,16 @@ console.log('\n[T8] 接线：所有出口都经过收口层')
   ok('[T8] 包装层会清理内部字段', /delete r\.__taskId; delete r\.__promptId;/.test(src))
   // 台账里绝不能出现提示词
   ok('[T8] 台账写入点不带提示词', !/upsertTask\(c, __tid, \{[^}]*prompt/.test(src) && !/upsertTask\(c, tid, \{[^}]*prompt/.test(src))
+}
+
+// ── T9 非 Windows 不尝试 cmd 自启 ─────────────────────────────────
+console.log('\n[T9] ComfyUI 自启的平台闸门')
+{
+  ok('[T9] win32 允许自启', canAutoStartComfy('win32') === true)
+  ok('[T9] linux/darwin 不允许', canAutoStartComfy('linux') === false && canAutoStartComfy('darwin') === false)
+  const src = readFileSync(join(E, 'lib', 'draw-core.mjs'), 'utf8').replace(/\r/g, '')
+  ok('[T9] ensureComfy 先过平台闸门', /if \(!canAutoStartComfy\(\)\) \{/.test(src))
+  ok('[T9] spawn 的异步 error 有监听', /child\.once\('error', \(e\) => \{/.test(src))
 }
 
 srv.close()

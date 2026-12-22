@@ -879,9 +879,21 @@ async function comfyHealth(c) {
   }
 }
 
+/**
+ * ComfyUI 自启只对 Windows 的 cmd/bat 启动器有意义。
+ * Linux/macOS 上不要 spawn('cmd')：那会抛异步 ENOENT 并可能直接带崩进程。
+ * 2026-12-22：0.1.31 的 Linux CI 就是被这条路径挂掉的。
+ */
+export function canAutoStartComfy(platform = process.platform) {
+  return platform === 'win32';
+}
+
 /** ComfyUI 没起就用本地 bat 拉起来（窗口隐藏、detached，不随扩展卸载而死） */
 async function ensureComfy(c, log) {
   if ((await comfyHealth(c)).ok) return { ok: true, started: false, device: 'cuda' };
+  if (!canAutoStartComfy()) {
+    return { ok: false, reason: 'comfy-down: auto-start is Windows-only; start ComfyUI manually' };
+  }
   const bat = String(c.comfyStartBat || '');
   if (!bat || !existsSync(bat)) return { ok: false, reason: 'comfy-down: ' + (bat || '(no comfyStartBat)') };
   // The bat launches the sibling .vbs. If that is missing, do not spawn: on
@@ -896,9 +908,16 @@ async function ensureComfy(c, log) {
   await freeLlm(c, log);
   try {
     log?.('info', `[draw] ComfyUI 没起，后台启动：${bat}`);
+    let spawnError = null;
     const child = spawn('cmd', ['/c', bat], {
       stdio: 'ignore', detached: true, windowsHide: true,
       env: { ...process.env, QQBOT_ROOT: root },
+    });
+    // spawn 的 ENOENT/EPERM 是异步 error 事件；只 try/catch 接不到，没监听器时
+    // Node 会把它升级成未捕获异常。这里接住，并在等待循环里提前返回。
+    child.once('error', (e) => {
+      spawnError = e;
+      log?.('warn', `[draw] ComfyUI 启动失败：${e?.message || e}`);
     });
     child.unref();
   } catch (e) {
@@ -906,6 +925,9 @@ async function ensureComfy(c, log) {
   }
   const until = Date.now() + num(c.bootWaitMs, 120000);
   while (Date.now() < until) {
+    if (spawnError) {
+      return { ok: false, reason: 'spawn-failed: ' + (spawnError instanceof Error ? spawnError.message : String(spawnError)) };
+    }
     await sleep(3000);
     if ((await comfyHealth(c)).ok) return { ok: true, started: true, device: 'cuda' };
   }

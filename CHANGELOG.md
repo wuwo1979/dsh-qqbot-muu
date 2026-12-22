@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.1.32 — 2026-12-22
+
+### 修 0.1.31 的 Linux CI 失败（并把非 Windows 自启真正挡住）
+
+- 0.1.31 的 tag 在 GitHub Actions（Linux）上挂了 4 项；0.1.31 已发布的 npm 包不含这些
+  后续测试修正，0.1.32 是修复版。四处都是测试/运行环境假设，不是 Windows 上的运行回归：
+  - `policy.test.mjs` 的静默时段用例把 runner 本地时区当成 Asia/Shanghai → 改成显式 +08 时间戳；
+  - `selftest-profile-preflight.mjs` 在没有本机 DSH profile 的 CI 上判 2 → CI 下跳过真实环境检查；
+  - `selftest-draw-terminal.mjs` 在 Linux 上走到真实 ComfyUI 启动器 → 测试里禁用自动拉起；
+  - `selftest-pack-contents.mjs` 依赖本机已装 Strata → 测试造临时 Strata 组件目录再验证还原。
+- **插件运行时加固**：ComfyUI 自启只在 Windows 尝试；Linux/macOS 上返回明确的
+  `comfy-down: auto-start is Windows-only; start ComfyUI manually`，不再 `spawn('cmd')`
+  抛异步 ENOENT。`spawn` 的 `error` 事件也接住了，等待启动时能提前返回失败而不是空等。
+  新增 `canAutoStartComfy()` 平台闸门与 `selftest-draw-terminal` 的 T9 检查。
+
 ## 0.1.31 — 2026-12-22
 
 ### Windows 启动器 / 隐私闸门 / 发布前清点（12-22 晚追加）
