@@ -39,7 +39,7 @@ import threading
 import time
 import uuid
 
-# P1-d（2026-12-21）：外部程序位置不再写死 Administrator 的用户目录
+# P1-d（2026-12-21）：外部程序位置不再写死某个本机用户的目录
 #   （换用户名/换盘装 = 进程起不来，面板上只显示一行"启动失败"，看不出是路径）
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from qqbot_paths import ROOT, local_appdata, rebase_localappdata as _rebase_localappdata, under_root  # noqa: E402

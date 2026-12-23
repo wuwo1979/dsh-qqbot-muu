@@ -68,7 +68,7 @@ def local_appdata(*parts: str) -> str:
 
 
 # 「别的用户的用户目录」长什么样：C:/Users/<任一名字>/AppData/Local/...
-# 用来把打包机上残留的 C:/Users/Administrator/AppData/Local/X 改挂到本机 %LOCALAPPDATA%/X。
+# 用来把打包机上残留的 C:/Users/<user>/AppData/Local/X 改挂到本机 %LOCALAPPDATA%/X。
 # ★ 分组必须**吃掉** AppData/Local 这一段：local_appdata() 自己会补上，
 #   否则拼出 .../AppData/Local/AppData/Local/X 这种加倍路径（实测过，别再踩）。
 _OTHER_PROFILE_RE = re.compile(

@@ -40,11 +40,16 @@ set "S="
 set "_SB=%LOCALAPPDATA%\Strata\components\control"
 for /f "delims=" %%D in ('dir /b /ad /o-n "%_SB%" 2^>nul') do if not defined S if exist "%_SB%\%%D\bin\strata.cmd" set "S=%_SB%\%%D\bin\strata.cmd"
 if not defined S set "S=strata"
-set "P=%QQBOT_ROOT%\services\compute\strata-qwen4-ud-fast.json"
+set "P_SRC=%QQBOT_ROOT%\services\compute\strata-qwen4-ud-fast.json"
+set "RUNTIME_DIR=%LOCALAPPDATA%\qqbot\strata-runtime"
+set "P=%RUNTIME_DIR%\strata-qwen4-ud-fast.json"
+if not exist "%RUNTIME_DIR%" mkdir "%RUNTIME_DIR%" >nul 2>&1
+copy /Y "%P_SRC%" "%P%" >nul 2>&1
+if not exist "%P%" set "P=%P_SRC%"
 rem P1-d: the packaged profile carries <STRATA:control>/<REPO> placeholders (it must stay
 rem portable for other machines). strata reads cwd straight out of it and passes cwd to
 rem subprocess -- a placeholder or a missing dir there is WinError 267 with no useful text.
-rem Resolve placeholders in place before serving. Failure is non-fatal on purpose.
+rem Resolve placeholders on a runtime copy; never write the packaged profile. Failure is non-fatal on purpose.
 if exist "%QQBOT_ROOT%\services\portable-profile.py" "%QQBOT_PY%" "%QQBOT_ROOT%\services\portable-profile.py" "%P%"
 set "STRATA_PREFILL_AUTO_MAX=16384"
 set "STRATA_AUX_CPUS=auto"

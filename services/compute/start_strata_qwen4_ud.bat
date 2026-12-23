@@ -40,11 +40,16 @@ set "PORT=8180"
 rem 2026-12-19: strata upgrades delete old version dirs -> pick newest dynamically
 if not defined STRATA for /f "delims=" %%D in ('dir /b /ad /o-n "%LOCALAPPDATA%\Strata\components\control" 2^>nul') do if not defined STRATA if exist "%LOCALAPPDATA%\Strata\components\control\%%D\bin\strata.cmd" set "STRATA=%LOCALAPPDATA%\Strata\components\control\%%D\bin\strata.cmd"
 rem (was: a hardcoded set "STRATA=<this user>\.local Strata control version>\bin\strata.cmd")
-set "CFG=%QQBOT_ROOT%\services\compute\strata-qwen4-ud-341k.json"
+set "CFG_SRC=%QQBOT_ROOT%\services\compute\strata-qwen4-ud-341k.json"
+set "RUNTIME_DIR=%LOCALAPPDATA%\qqbot\strata-runtime"
+set "CFG=%RUNTIME_DIR%\strata-qwen4-ud-341k.json"
+if not exist "%RUNTIME_DIR%" mkdir "%RUNTIME_DIR%" >nul 2>&1
+copy /Y "%CFG_SRC%" "%CFG%" >nul 2>&1
+if not exist "%CFG%" set "CFG=%CFG_SRC%"
 rem P1-d: the packaged profile carries <STRATA:control>/<REPO> placeholders (it must stay
 rem portable for other machines). strata reads cwd straight out of it and passes cwd to
 rem subprocess -- a placeholder or a missing dir there is WinError 267 with no useful text.
-rem Resolve placeholders in place before serving. Failure is non-fatal on purpose.
+rem Resolve placeholders on a runtime copy; never write the packaged profile. Failure is non-fatal on purpose.
 if exist "%QQBOT_ROOT%\services\portable-profile.py" "%QQBOT_PY%" "%QQBOT_ROOT%\services\portable-profile.py" "%CFG%"
 set "LOG=%QQBOT_ROOT%\logs\strata-qwen4-ud-console.log"
 

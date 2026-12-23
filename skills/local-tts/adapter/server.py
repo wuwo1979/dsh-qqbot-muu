@@ -878,9 +878,13 @@ class Supervisor:
             os.path.join(root, ".models", "gpt-sovits", ".venv", "Scripts"),
         ]
         env["PATH"] = ";".join(extra) + ";" + str(env.get("PATH", ""))
-        user = env.get("USERPROFILE") or r"C:\Users\Administrator"
-        for k, v in (("USERPROFILE", user), ("HOMEDRIVE", "C:"),
-                     ("HOMEPATH", "\\Users\\Administrator"),
+        user = env.get("USERPROFILE") or env.get("HOME") or os.path.expanduser("~")
+        if not user or user == "~":
+            user = os.path.join(env.get("SystemDrive", "C:") + os.sep, "Users", env.get("USERNAME", "user"))
+        home_drive, home_path = os.path.splitdrive(user)
+        for k, v in (("USERPROFILE", user),
+                     ("HOMEDRIVE", home_drive or "C:"),
+                     ("HOMEPATH", home_path or (os.sep + "Users" + os.sep + env.get("USERNAME", "user"))),
                      ("APPDATA", os.path.join(user, "AppData", "Roaming")),
                      ("LOCALAPPDATA", os.path.join(user, "AppData", "Local")),
                      ("SYSTEMROOT", r"C:\Windows"), ("SYSTEMDRIVE", "C:")):

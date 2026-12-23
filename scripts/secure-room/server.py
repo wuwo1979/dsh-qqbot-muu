@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import secrets
 import sys
@@ -247,7 +248,16 @@ def ensure_strata(wait=120) -> dict:
         cmd = strata_cmd()
         if not cmd:
             return {'ok': False, 'error': '找不到 strata.cmd（Strata 没装或目录变了）'}
-        profile = os.path.join(ROOT, 'services', 'compute', 'strata-serve-32k.json')
+        profile_src = os.path.join(ROOT, 'services', 'compute', 'strata-serve-32k.json')
+        # 2026-12-23: restore_strata_profile 会把真实本机路径写回文件；绝不能写回包里那份
+        # （否则运行一次就把作者用户名/本机目录带进工作区）。复制到忽略的 tmp/ 再还原。
+        profile = os.path.join(ROOT, 'tmp', 'strata-serve-32k.runtime.json')
+        try:
+            os.makedirs(os.path.dirname(profile), exist_ok=True)
+            shutil.copyfile(profile_src, profile)
+        except Exception as exc:
+            print('[compute] 复制 strata profile 失败，改用原文件: %s' % exc, flush=True)
+            profile = profile_src
         # profile 里的 cwd 写的是打包机的 Strata 版本目录，升级后那个目录就没了；
         # cwd 是交给 subprocess 当工作目录的，不存在则引擎直接起不来（报错是
         # FileNotFoundError，看不出是 cwd；--plan 也不校验它）。启动前先修一遍。

@@ -8,6 +8,10 @@ cwd 会被它直接当 subprocess 的 cwd 用（实测：相对路径 → WinErr
 
 用法（bat 里调，失败不阻断启动——真出错由 strata 自己的报错暴露）：
   python services/portable-profile.py services/compute/strata-xxx.json [more.json ...]
+
+⚠️ 2026-12-23: 这个函数会**就地写回**真实本机路径。不要对包内 services/compute/strata-*.json
+   直接调用（会污染工作区/泄露用户名）。请先复制到 tmp 或 %LOCALAPPDATA%\\qqbot\\strata-runtime
+   的运行时副本再调；启动 bat 已改成先复制再还原。
 """
 import io
 import os

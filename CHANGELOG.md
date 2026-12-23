@@ -21,6 +21,12 @@
   新增 `selftest-bot-attribution`（28 项）守这条归属边界。
 - **隐私复核**：发布前再次跑 `check-pack-privacy`、`security-check`、`release-check --strict`；
   私聊库、聊天导出工具、个人归档、真名/密钥仍不进 npm 包或当前仓库。
+- **Strata 配置不再被启动改脏**：`<STRATA:control>` / `<REPO>` 这类占位必须在启动时还原，
+  但旧逻辑是就地写回包内 `services/compute/strata-*.json`，运行一次就把本机用户名写回工作区
+  （0.1.32 第一次发版就是被发版闸门的「含本机用户目录」硬拦下）。三套 `start_strata_*.bat`
+  现在先复制到 `%LOCALAPPDATA%\qqbot\strata-runtime` 再还原；secure-room 用 `tmp/` 副本；
+  `strata-qwen4-ud-fast.json` 恢复占位符，`local-tts` 的 USERPROFILE 兜底不再写死某个用户名。
+  包内 profile 保持可移植，运行时副本不进 git。
 
 ## 0.1.31 — 2026-12-22
 
