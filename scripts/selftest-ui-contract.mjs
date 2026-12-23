@@ -19,7 +19,7 @@ const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 console.log('[1] 浮窗右上角版本：不再写死构建号，走 /version');
 await ok('settings-host 暴露 /api/qqbot-settings/version，读 package.json', () => {
   const src = read('../settings-host.js');
-  assert.match(src, /PLUGIN_VERSION/);
+  assert.match(src, /readPluginVersion/);
   assert.match(src, /'\/api\/qqbot-settings\/version'/);
   assert.match(src, /package\.json/);
 });

@@ -7,7 +7,7 @@ import { traceContextless } from '../features/contextless-store.js';
 import { applyInjectRules } from './inject-rules.js';
 import { inferMediaKind, mediaKindLabel } from './media-kind.js';
 import { replaceBotMention, mentionsOthers } from '../shared/mention-clean.js';
-import { formatSenderName } from '../shared/sender-label.js';
+import { formatSenderName, formatHistorySenderName } from '../shared/sender-label.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { MK, QUOTE_BEGIN_ALL, QUOTE_END_ALL, findFirstMarker, findLastMarker, escapeBlockMarkers, stripBlockMarkers } from './markers.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
@@ -1167,6 +1167,7 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
                     senderName: String(r.n ?? r.s ?? ''),
                     content: String(r.x ?? ''),
                     mentioned: false,
+                    ...(r.me ? { me: true } : {}),
                     ...(r.bot ? { bot: true } : {}),
                 }));
             if (filled.length > 0)
@@ -1621,7 +1622,7 @@ function splitStableBlocks(base, scope) {
     rest = rest.replace(/\n{3,}/g, '\n\n').trim();
     return { header: headerParts.join('\n'), rest };
 }
-function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = false, aggregated = false, scope = '') {
+export function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = false, aggregated = false, scope = '') {
     const includeHistory = isGroup && (wasMentioned || batchDispatch) && !!history && history.length > 0;
     // 稳定块置顶（私聊/群聊都生效；历史里旧注入会被剥掉，稳定区永远有一份最新的）
     const { header: stableHeader, rest: currentBody } = splitStableBlocks(base, scope);
@@ -1636,7 +1637,12 @@ function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = fa
         return [stableHeader, aggregatedNote + currentBody].filter(Boolean).join('\n\n');
     }
     const historyLines = history.map((h, _hi) => {
-        const name = formatSenderName(h.senderName ?? shortSenderId(h.senderId), h.bot === true);
+        // 本实例自己发过的消息（台账 me:true / senderId=self）必须显示成「你」；
+        // 别的机器人显示成「其他机器人:名字#短码」。两者不能再共用「机器人」。
+        const self = h.me === true || String(h.senderId ?? '') === 'self';
+        const name = self
+            ? '你'
+            : formatHistorySenderName(h.senderName ?? shortSenderId(h.senderId), h.senderId, h.bot === true);
         // 2026-09-12 token 瘦身(主人定): 历史行默认**只给昵称**; 只有"当时 @ 过 bot 的那条"带 openid。
         // 2026-11-01: 历史条目剥掉一切注入块/时间头 → 裸对话（注入只活在稳定区与当前轮）。
         const mentioned = h.mentioned === true;
@@ -1646,8 +1652,8 @@ function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = fa
         return mentioned && h.senderId ? `${_hi + 1}. [${name} (${h.senderId})] ${c}` : `${_hi + 1}. [${name}] ${c}`;
     }).filter(Boolean);
     // 2026-11-01 主人: 说明性文字精简 —— 一行说清"独立消息+编号"就够
-    const hasOtherBot = history.some((h) => h.bot === true);
-    const historyExplainer = `（群聊近况 ${historyLines.length} 条，逐条独立${hasOtherBot ? '；标「其他机器人:」的不是群友，也不是你' : ''}）`;
+    const hasOtherBot = history.some((h) => h.bot === true && h.me !== true && String(h.senderId ?? '') !== 'self');
+    const historyExplainer = `（群聊近况 ${historyLines.length} 条，逐条独立；标「你」的是你自己之前发的${hasOtherBot ? '；标「其他机器人:」的不是群友，也不是你' : ''}）`;
     return [
         stableHeader,
         aggregated ? '[系统提示] 以下是上次回复前群友所发(非对你的回应), 通读后综合回应。' : '',

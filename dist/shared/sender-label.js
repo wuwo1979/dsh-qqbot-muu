@@ -11,3 +11,17 @@ export function formatSenderName(name, senderIsBot = false) {
   if (!senderIsBot) return s;
   return s.startsWith(OTHER_BOT_PREFIX) ? s : `${OTHER_BOT_PREFIX}${s}`;
 }
+
+/**
+ * 历史行用的发送者标签：比 formatSenderName 多两件事：
+ *   1. 本实例自己发的消息用「你」，不再和别的机器人共用「机器人」；
+ *   2. 别的机器人带上 senderId 短码，同名机器人也能分开。
+ * 当前消息/插话仍走 formatSenderName，避免无谓增加 token。
+ */
+export function formatHistorySenderName(name, senderId, senderIsBot = false) {
+  if (String(senderId ?? '') === 'self') return '你';
+  const base = formatSenderName(name, senderIsBot);
+  if (!senderIsBot) return base;
+  const id = String(senderId ?? '').replace(/[^0-9A-Za-z]/g, '').slice(0, 8);
+  return id ? `${base}#${id}` : base;
+}

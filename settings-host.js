@@ -44,11 +44,11 @@ import { getStickerStore } from 'dsh-qqbot-muu/sticker-store';
 import { getScheduleStore } from 'dsh-qqbot-muu/schedule-store';
 
 export const name = 'qqbot-settings';
-/** 浮窗右上角版本戳：永远读包内 package.json，别在客户端写死构建号。 */
-const PLUGIN_VERSION = (() => {
+/** 浮窗右上角版本戳：每次请求现读包内 package.json，别在客户端写死构建号。 */
+function readPluginVersion() {
   try { return String(JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')).version || 'unknown'); }
   catch { return 'unknown'; }
-})();
+}
 function localPythonCandidates() {
   const out = [];
   for (const root of [__repoRoot(), process.cwd()]) {
@@ -661,7 +661,7 @@ export function apply(ctx) {
   } catch { /* 断言失败不影响装载 */ }
   // ── 临时诊断(排查"设置读取失败"): settings 服务可用性 + 已注册命名空间 ──
   route(ctx, 'GET', '/api/qqbot-settings/version', async (_req, res) => {
-    writeJson(res, 200, { ok: true, version: PLUGIN_VERSION });
+    writeJson(res, 200, { ok: true, version: readPluginVersion() });
   });
   route(ctx, 'GET', '/api/qqbot-settings/_debug', async (_req, res) => {
     try {

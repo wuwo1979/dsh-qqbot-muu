@@ -588,6 +588,7 @@ function clearTimer(w) {
                         content: m.wasMentioned ? `${baseContent} (@you)` : baseContent,
                         timestamp: m.ts,
                         messageId: m.messageId,
+                        ...(m.me ? { me: true } : {}),
                         ...(m.bot ? { bot: true } : {}),
                         ...(m.wasMentioned ? { mentioned: true } : {}),
                     };

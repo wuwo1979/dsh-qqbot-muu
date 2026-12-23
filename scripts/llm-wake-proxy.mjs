@@ -431,6 +431,15 @@ function portHas(ids, entry) {
  */
 async function freePort(entry) {
   const ids = await upstreamModels(entry.port);
+  // 2026-12-23：strata serve 的 /v1/models 回的是 profile 里的 model_name，
+  // 登记表里 5 条 8180 条目名字各不同 → 谁都对不上，于是每个请求都先"停掉占卡的模型"，
+  // 再冷启 2 分钟，引擎一辈子进不了 idle，显存也不归零。
+  // 同一个端口的 strata 实例一律当成"同一个引擎"，只靠 idle_sec 到点卸载。
+  if (ids.length && String(entry.start || '').includes('start_strata')) return;
+  if (ids.length && !namesOf(entry).some((n) => ids.some((id) => sameModel(id, n)))) {
+    const any = REG.models.some((m) => m.id !== entry.id && Number(m.port) === Number(entry.port) && namesOf(m).some((n) => ids.some((id) => sameModel(id, n))));
+    if (any) return;
+  }
   for (const other of enabledModels()) {
     if (other.id === entry.id || other.port !== entry.port) continue;
     if (other.start && entry.start && other.start === entry.start) continue;

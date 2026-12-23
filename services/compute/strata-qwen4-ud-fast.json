@@ -7,15 +7,13 @@
     "--native",
     "F:/Ollama/strata-model/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
     "--max-context",
-    "131072",
+    "32768",
     "--prefill",
     "auto",
     "--mtp",
     "2",
     "--kv",
-    "int8",
-    "--kv-resident",
-    "20480"
+    "int8"
   ],
   "cwd": "<STRATA:control>",
   "tokenizer": "F:/Ollama/strata-model/packs/qwen36-ud-q4_k_xl/tokenizer",
@@ -26,5 +24,8 @@
   "port": 8180,
   "gpu": 0,
   "gpus_asked": true,
-  "open_browser": false
+  "open_browser": false,
+  "_说明_20261223": "16GB 显存档：0.1.81 的 --kv-resident 仍被引擎忽略（日志 'ignoring --kv-resident 20480'），KV 按 --max-context 全量常驻。降 --max-context 到 65536 让 KV 只占约 6.5 GiB，空出的显存留给专家。真要用满 128k 再改回 131072。",
+  "autostart": false,
+  "auto_start": false
 }
