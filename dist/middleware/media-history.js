@@ -108,6 +108,7 @@ export function mediaHistoryBuffer(options) {
             content: foldMedia(raw, ctx.state.quote, stickerDir, ctx.message.kind === 'group' ? ctx.message.groupOpenid : undefined),
             timestamp: Date.parse(ctx.message.timestamp) || Date.now(),
             messageId: ctx.message.messageId,
+            ...(ctx.message.senderIsBot ? { bot: true } : {}),
             ...(wasMentioned ? { mentioned: true } : {}),
         };
         try {

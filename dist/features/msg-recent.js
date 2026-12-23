@@ -60,6 +60,7 @@ export function rememberInbound(scope, peerId, rec) {
         ...rec,
         text: snippetOf(rec.text),
         kind: rec.kind ?? 'text',
+        senderIsBot: rec.senderIsBot === true,
         fromSelf: rec.fromSelf === true,
     });
     if (arr.length > RECENT_MAX)
@@ -72,6 +73,7 @@ export function rememberSelf(scope, peerId, rec) {
         msgId: rec.msgId,
         senderId: 'self',
         senderName: rec.senderName ?? '机器人',
+        senderIsBot: true,
         at: rec.at ?? Date.now(),
         text: rec.text,
         kind: rec.kind,

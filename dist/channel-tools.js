@@ -2269,7 +2269,7 @@ export async function apply(ctx) {
             });
             if (list.length === 0)
                 return { ok: true, msg: '台账里没有命中的消息（默认只查最近 2 小时）。' + historyDebug('group', gid) };
-            const lines = list.map((m, i) => `${i + 1}. ${m.me ? '🤖' : '👤'}${m.n || m.s} [${m.k ?? 'text'}] ${m.x || '(无正文)'}｜id=${String(m.id).slice(0, 16)}…｜${new Date(m.t).toLocaleTimeString('zh-CN')}`);
+            const lines = list.map((m, i) => `${i + 1}. ${m.me ? '🤖' : m.bot ? '🤖别' : '👤'}${m.n || m.s} [${m.k ?? 'text'}] ${m.x || '(无正文)'}｜id=${String(m.id).slice(0, 16)}…｜${new Date(m.t).toLocaleTimeString('zh-CN')}`);
             return {
                 ok: true,
                 msg: `命中 ${list.length} 条（默认最近 2 小时）:\n${lines.join('\n')}\n→ 用 group_recall_batch 传 msg_ids 批量撤回（也可以直接给它 keyword/kind 让它自己挑）`,
@@ -2524,7 +2524,7 @@ export async function apply(ctx) {
             const gid = String(args.gid ?? '').trim() || ga.gid || latestGroupId();
             if (!gid)
                 return { ok: false, msg: '当前不是群会话且未指定 gid' };
-            const brief = (m) => `${m.me ? '🤖' : '👤'}${m.n || m.s} [${m.k ?? 'text'}] ${(m.x ?? '').slice(0, 24)}`;
+            const brief = (m) => `${m.me ? '🤖' : m.bot ? '🤖别' : '👤'}${m.n || m.s} [${m.k ?? 'text'}] ${(m.x ?? '').slice(0, 24)}`;
             let ids = (Array.isArray(args.msg_ids) ? args.msg_ids : []).map((v) => String(v).trim()).filter(Boolean);
             let picked = [];
             if (ids.length === 0) {
@@ -2532,11 +2532,11 @@ export async function apply(ctx) {
                     keyword: args.keyword ? String(args.keyword) : undefined,
                     kind: (args.kind ? String(args.kind) : undefined),
                     limit: 20,
-                }).map((r) => ({ me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id }));
+                }).map((r) => ({ me: r.me, bot: r.bot === true, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id }));
                 ids = picked.map((p) => p.msgId);
             }
             else {
-                const all = readMsgHistory('group', gid, { withinMs: 120_000, limit: 200 }).map((r) => ({ me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id }));
+                const all = readMsgHistory('group', gid, { withinMs: 120_000, limit: 200 }).map((r) => ({ me: r.me, bot: r.bot === true, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id }));
                 picked = all.filter((p) => ids.includes(p.msgId));
             }
             ids = ids.slice(0, 20);
@@ -2562,7 +2562,7 @@ export async function apply(ctx) {
             let muteNote = '';
             const secs = Math.max(0, Math.round(Number(args.mute_seconds) || 0));
             if (secs > 0 && picked.length > 0) {
-                const senders = [...new Set(picked.filter((p) => !p.me && /^[0-9A-Za-z]{32}$/u.test(p.s)).map((p) => p.s))].slice(0, 20);
+                const senders = [...new Set(picked.filter((p) => !p.me && !p.bot && /^[0-9A-Za-z]{32}$/u.test(p.s)).map((p) => p.s))].slice(0, 20);
                 if (senders.length > 0) {
                     const pad = (n) => String(n).padStart(2, '0');
                     const ex = new Date(Date.now() + secs * 1000);

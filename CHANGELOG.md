@@ -14,6 +14,13 @@
   `comfy-down: auto-start is Windows-only; start ComfyUI manually`，不再 `spawn('cmd')`
   抛异步 ENOENT。`spawn` 的 `error` 事件也接住了，等待启动时能提前返回失败而不是空等。
   新增 `canAutoStartComfy()` 平台闸门与 `selftest-draw-terminal` 的 T9 检查。
+- **多机器人不串认**：群里有多个机器人 / 别的 bot 时，不能把 `senderIsBot=true` 一刀切
+  当成自己的回声。现在只按本实例出站 `pushSent()` 拿到的 `messageId` 精确过滤自己的回声；
+  别的机器人消息保留，在群历史、当前消息、插话和台账里标成「其他机器人:…」，且不会进
+  `me=true`、`known-chats` 或群成员/可禁言名单；最近消息缓冲的 `from_self` 也不含它们。
+  新增 `selftest-bot-attribution`（28 项）守这条归属边界。
+- **隐私复核**：发布前再次跑 `check-pack-privacy`、`security-check`、`release-check --strict`；
+  私聊库、聊天导出工具、个人归档、真名/密钥仍不进 npm 包或当前仓库。
 
 ## 0.1.31 — 2026-12-22
 

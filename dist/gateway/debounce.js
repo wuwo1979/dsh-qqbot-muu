@@ -1,6 +1,7 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dataRootOf } from './data-root.js';
 import { handleInbound } from '../transport/inbound.js';
+import { formatSenderName } from '../shared/sender-label.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
 import { analyzeBatch, buildBatchHint } from '../features/meme-signals.js';
@@ -127,6 +128,7 @@ export function mergeWindowWithStore(storeHist, entries) {
         content: h.content,
         senderId: h.senderId,
         senderName: h.senderName,
+        ...(h.bot ? { bot: true } : {}),
         // 2026-09-15 修: store 条目上的[@过bot]标记要接过来(media-history 写入的 mentioned),
         //   否则只有[当前还在窗口里]的那条能靠 entries 循环补上, store 来源的会丢。
         wasMentioned: h.mentioned === true,
@@ -140,6 +142,8 @@ export function mergeWindowWithStore(storeHist, entries) {
             //   窗口条目 = 链上实时判定（mentionGate 之后、可能已被 .qqbot-extensions/inbound/*.mjs 改写）；
             //   store 条目 = 链第 4 步的原始平台信号。分歧只可能出现在"被入站扩展压掉 @ 判定"的那种。
             hit.wasMentioned = e.wasMentioned === true;
+            // 2026-12-23: 其它机器人的标记以窗口里的实时消息为准；为真时一直带着。
+            hit.bot = e.msg?.senderIsBot === true || hit.bot === true;
             // ⚠️ 2026-09-10 去重(主人实测: "图片链接重复两次, 那不是又回原来的长上下文咯?"):
             //   store 条目只带 foldMedia 折叠文本(`[图片: url]` / `[语音: url]`), **窗口条目才带
             //   原始 content + attachments**。命中时若不给 hit 补 msg, current 就会取 store 版本,
@@ -153,6 +157,7 @@ export function mergeWindowWithStore(storeHist, entries) {
                 messageId: id, ts: e.ts, msg: e.msg, wasMentioned: e.wasMentioned,
                 // 从 msg 提上来: 合成消息(如 /资源 求助)的 senderName 只在 msg 里, 不带上历史行会渲染成 []
                 senderId: String(e.msg.senderId ?? ''), senderName: String(e.msg.senderName ?? ''),
+                bot: e.msg.senderIsBot === true,
             });
         }
     }
@@ -285,7 +290,7 @@ function buildInterjectText(entries, note) {
         const m = e.msg;
         const atts = attachmentNote(m.attachments, e.processed);
         const body = [String(m.content ?? '').trim(), atts].filter(Boolean).join(' ') || '(无文字内容)';
-        lines.push(`[${shortSender(m.senderName ?? m.senderId)}] ${body}${e.wasMentioned ? ' (@you)' : ''}`);
+        lines.push(`[${formatSenderName(shortSender(m.senderName ?? m.senderId), m.senderIsBot === true)}] ${body}${e.wasMentioned ? ' (@you)' : ''}`);
     }
     if (lines.length === 0)
         return '';
@@ -583,6 +588,7 @@ function clearTimer(w) {
                         content: m.wasMentioned ? `${baseContent} (@you)` : baseContent,
                         timestamp: m.ts,
                         messageId: m.messageId,
+                        ...(m.bot ? { bot: true } : {}),
                         ...(m.wasMentioned ? { mentioned: true } : {}),
                     };
                 });
@@ -596,6 +602,8 @@ function clearTimer(w) {
                     senderName: cur.senderName,
                     timestamp: new Date(cur.ts).toISOString(),
                 };
+                // 窗口/store 任一路径都可判定别的机器人；当前消息也要带上，供 buildUserMessage 标注。
+                curMsg.senderIsBot = cur.bot === true || cur.msg?.senderIsBot === true;
                 // 系统时间提示只在「LLM 回合中 defer 攒批」时带; 普通连发聚合(等用户停口)不带
                 const state = { history: hist, aggregated: w.turnDeferred === true };
                 if (moodHint)

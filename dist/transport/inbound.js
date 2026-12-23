@@ -7,6 +7,7 @@ import { traceContextless } from '../features/contextless-store.js';
 import { applyInjectRules } from './inject-rules.js';
 import { inferMediaKind, mediaKindLabel } from './media-kind.js';
 import { replaceBotMention, mentionsOthers } from '../shared/mention-clean.js';
+import { formatSenderName } from '../shared/sender-label.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { MK, QUOTE_BEGIN_ALL, QUOTE_END_ALL, findFirstMarker, findLastMarker, escapeBlockMarkers, stripBlockMarkers } from './markers.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
@@ -136,6 +137,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             t: Date.now(),
             k: _kind,
             x: _text,
+            ...(msg.senderIsBot ? { bot: true } : {}),
         });
     }
     catch { /* 台账失败不影响主流程 */ }
@@ -1136,7 +1138,7 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
     const wasMentioned = state.mention?.wasMentioned ?? false;
     const batchDispatch = state.batchDispatch === true;
     const aggregated = state.aggregated === true;
-    const userMessage = buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned, msgRef);
+    const userMessage = buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned, msgRef, msg.senderIsBot === true);
     const dynamicCtx = buildDynamicCtx(msg, downloaded);
     const base = dynamicCtx ? `${dynamicCtx}${userMessage}` : userMessage;
     // ⚠️ 2026-09-10 去重(主人: "图片链接重复两次"): 聚合/冷却重新派发时, 同一条消息会**既被
@@ -1165,6 +1167,7 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
                     senderName: String(r.n ?? r.s ?? ''),
                     content: String(r.x ?? ''),
                     mentioned: false,
+                    ...(r.bot ? { bot: true } : {}),
                 }));
             if (filled.length > 0)
                 history = [...filled, ...history].slice(-LEDGER_FILL_MAX);
@@ -1490,13 +1493,13 @@ function extractQuotedContent(msg) {
  *   被 @ 了 → `[昵称 (openid) #短号]` + 正文后 ` (@you)`  ← 要回 @ 他/认人才给 id
  *   短号两边都留(引用标记 + id_lookup 反查 openid 的入口, 不能省)。
  */
-export function buildUserMessage(userContent, quotePart, senderId, senderName, isGroup, wasMentioned, msgRef) {
+export function buildUserMessage(userContent, quotePart, senderId, senderName, isGroup, wasMentioned, msgRef, senderIsBot = false) {
     if (!isGroup) {
         const idPart = msgRef ? `[消息号: ${msgRef}]\n` : '';
         return `${quotePart}${idPart}${userContent}`;
     }
     const mentionTag = wasMentioned ? ' (@you)' : '';
-    const displayName = senderName ?? shortSenderId(senderId);
+    const displayName = formatSenderName(senderName ?? shortSenderId(senderId), senderIsBot === true);
     // 省 token(2026-09-12 定, 2026-09-15 主人复查"没 @ 的只显示昵称呢?"):
     //   和**群历史行**一个口径 —— 没被 @ 的消息只给昵称, 32 位 openid 只在"被 @ 了"(要回 @ 他/认人)时才给。
     //   ⚠️ 短消息号 `#ref` **两边都留**: 那是引用标记([rf:xxxx] 靠它), 也是 id_lookup 反查 openid 的入口 ——
@@ -1633,7 +1636,7 @@ function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = fa
         return [stableHeader, aggregatedNote + currentBody].filter(Boolean).join('\n\n');
     }
     const historyLines = history.map((h, _hi) => {
-        const name = h.senderName ?? shortSenderId(h.senderId);
+        const name = formatSenderName(h.senderName ?? shortSenderId(h.senderId), h.bot === true);
         // 2026-09-12 token 瘦身(主人定): 历史行默认**只给昵称**; 只有"当时 @ 过 bot 的那条"带 openid。
         // 2026-11-01: 历史条目剥掉一切注入块/时间头 → 裸对话（注入只活在稳定区与当前轮）。
         const mentioned = h.mentioned === true;
@@ -1643,7 +1646,8 @@ function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = fa
         return mentioned && h.senderId ? `${_hi + 1}. [${name} (${h.senderId})] ${c}` : `${_hi + 1}. [${name}] ${c}`;
     }).filter(Boolean);
     // 2026-11-01 主人: 说明性文字精简 —— 一行说清"独立消息+编号"就够
-    const historyExplainer = `（群友近况 ${historyLines.length} 条，逐条独立）`;
+    const hasOtherBot = history.some((h) => h.bot === true);
+    const historyExplainer = `（群聊近况 ${historyLines.length} 条，逐条独立${hasOtherBot ? '；标「其他机器人:」的不是群友，也不是你' : ''}）`;
     return [
         stableHeader,
         aggregated ? '[系统提示] 以下是上次回复前群友所发(非对你的回应), 通读后综合回应。' : '',

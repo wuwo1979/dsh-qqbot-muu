@@ -38,6 +38,7 @@ import { chatLedgerRecorder } from '../features/chat-ledger.js';
 import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
 import { createInboundDedupeMiddleware } from '../features/inbound-dedupe.js';
+import { isOwnEcho } from '../features/self-echo.js';
 export async function setupMiddlewares(bot, config, manager, logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
 pluginCtx) {
@@ -135,7 +136,18 @@ pluginCtx) {
         inboundTail = run.catch(() => undefined);
         await run;
     });
-    // 2. 消息过滤：bot 回声 + 消息去重
+    // 2. 消息过滤：只丢“本实例自己发出去的回声” + 消息去重。
+    //   ⚠️ 不能用 messageFilter({ skipSelfEcho: true })：它的实现是把 *所有* senderIsBot
+    //   都当 self-echo 丢掉。群里有多个机器人/多个 bot 类型时，别的机器人的消息会被误删，
+    //   反过来把它们当自己的回声。这里只按本实例 pushSent 拿到的 messageId 精确过滤；
+    //   其他机器人仍放行，并在上下文里标成「其他机器人:…」。
+    bot.use(async (ctx, next) => {
+        if (isOwnEcho(ctx.message)) {
+            ctx.stop('own-echo');
+            return;
+        }
+        await next();
+    });
     bot.use(messageFilter({ skipSelfEcho: false }));
     // 2.5 持久化入站去重（0.1.6）：SDK 的 messageFilter 只有内存 5 秒窗口，
     //     断线重连/重启后积压帧会重放 ⇒ 同一句话回两遍（用户说的"重复发送会话"）。

@@ -213,6 +213,7 @@ export function appendMsgHistory(scope, peerId, rec) {
         k: (rec.k ?? 'text'),
         x: (function (v) { var t = stripInjectedBlocks(stripToolMarkup(v)); return t.replace(/\s+/gu, ' ').trim().slice(0, TEXT_MAX); })(rec.x), // qqs-clean-injected
         ...(rec.me ? { me: true } : {}),
+        ...(rec.bot ? { bot: true } : {}),
     };
     try {
         const dir = dirOf(scope, peerId);

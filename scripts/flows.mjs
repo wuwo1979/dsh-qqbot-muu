@@ -273,6 +273,7 @@ const SUITES = [
   { file: 'selftest-lifecycle.mjs',            group: 'core',    note: '看门狗/timer 释放/turn 记账' },
   { file: 'selftest-ui-contract.mjs',          group: 'core',    note: '浮窗契约（版本/硬件/聊天页）' },
   { file: 'selftest-chat-parse.mjs',           group: 'core',    note: '历史打包与气泡拆分' },
+  { file: 'selftest-bot-attribution.mjs',      group: 'core',    note: '多机器人：自己的回声/别的机器人/群成员账归属' },
   // local
   { file: 'selftest-local-models.mjs',         group: 'local',   note: '本地模型能力层（假后端）' },
   { file: 'selftest-local-pipeline.mjs',       group: 'local',   note: '视觉链路/本地代答/打标' },

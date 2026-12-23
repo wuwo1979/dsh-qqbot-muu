@@ -294,7 +294,12 @@ export function chatLedgerRecorder(dataDir) {
         try {
             const msg = ctx.message;
             const now = Date.now();
-            if (msg.kind === 'group' && msg.groupOpenid) {
+            // 2026-12-23: 别的机器人不是群成员；别把它记进“可禁言名单”/对端。
+            // 本实例自己的回声由更早的 self-echo 过滤器拦掉，这里再兜一层。
+            if (msg.senderIsBot === true) {
+                /* 不记录 */
+            }
+            else if (msg.kind === 'group' && msg.groupOpenid) {
                 appendLedger(dataDir, { ts: now, scope: 'group', id: msg.groupOpenid, name: msg.senderName || undefined });
                 // 群成员兜底名单(官方成员列表未开放): 每个发言者都记, 禁言面板按群聚合可"选人"
                 if (msg.senderId) {

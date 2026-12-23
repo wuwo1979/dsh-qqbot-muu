@@ -311,6 +311,7 @@ import { configureScheduleStore, getScheduleStore } from '../features/schedule-s
 import { initContextlessStore, traceContextless, describeStorePath } from '../features/contextless-store.js';
 import { rememberInbound, rememberSelf } from '../features/msg-recent.js';
 import { initMsgHistory, appendMsgHistory } from '../features/msg-history.js';
+import { rememberOwnMessage } from '../features/self-echo.js';
 import { setChannelBridge } from '../channel-tools.js';
 import { QqApprovalController, setApprovalDispatch, makeApprovalListener, registerApprovalController } from '../features/qq-approval.js';
 import { QqUserQuestionsController, registerQuestionController } from '../features/qq-user-questions.js';
@@ -593,6 +594,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 msgId: String(msg.messageId ?? ''),
                 senderId: String(msg.senderId ?? ''),
                 senderName: String(msg.senderName ?? msg.senderId ?? ''),
+                senderIsBot: msg.senderIsBot === true,
                 at: Date.now(),
                 text: inText,
                 kind: inKind,
@@ -694,6 +696,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     const pushSent = (target, id, text, kind) => {
         if (!id)
             return;
+        // 本实例自己的出站 messageId：入站回声只按它精确过滤（不能把所有 bot 都当自己）。
+        rememberOwnMessage(id);
         const k = keyOf(target);
         let arr = sentByPeer.get(k);
         if (!arr) {
@@ -935,7 +939,11 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         recallLast: (target) => doRecall(target, 1),
         recallByIndex: (target, index) => doRecall(target, index),
         // c2c 主动召回(官方 is_wakeup:true; 群聊调用会抛, 由调用方保证只用于 c2c)
-        sendC2cWakeup: (target, content) => bot.sendWakeup(target, content),
+        sendC2cWakeup: async (target, content) => {
+            const r = await bot.sendWakeup(target, content);
+            pushSent(target, r?.id);
+            return r;
+        },
     };
     // 把发送能力注入 SessionManager，供 QQ 会话 provide qqChannel 服务给通道工具
     manager.installChannelSender(sender);
