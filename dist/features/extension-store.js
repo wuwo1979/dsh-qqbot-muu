@@ -141,10 +141,12 @@ export function treeVersion(entryAbs) {
                 if (target.includes('node_modules')) continue;
                 const h = sha1Of(target);
                 if (!h) continue;
-                // 统一成 loader 侧的比较格式: 小写 + 正斜杠 + 去盘符前导斜杠。
-                // 不一致(如这里存 Windows 反斜杠)会让 loader 永远匹配不上, 钩子形同虚设 —— 2026-12-24 修。
-                _depHashByPath.set(target.toLowerCase().replace(/\\/g, '/'), h);
-                parts.push(target.toLowerCase() + ':' + h);
+                // 统一成 loader 侧的比较格式: 正斜杠 + 去盘符前导斜杠。
+                // Windows 大小写不敏感才转小写; Linux/macOS 路径大小写敏感, 整体转小写
+                // 会让 loader 里的 hashOf 读不到文件, 依赖版本钩子静默失效。
+                const depKey = process.platform === 'win32' ? target.toLowerCase().replace(/\\/g, '/') : target.replace(/\\/g, '/');
+                _depHashByPath.set(depKey, h);
+                parts.push(depKey + ':' + h);
                 queue.push(target);
             }
         }
@@ -172,7 +174,8 @@ const DEP_LOADER_SRC = [
     'function norm(u) {',
     '  let p = decodeURIComponent(u.pathname);',
     '  if (/^\\/[A-Za-z]:/.test(p)) p = p.slice(1);',
-    '  return p.replace(/\\\\/g, "/").toLowerCase();',
+    '  p = p.replace(/\\\\/g, "/");',
+    '  return process.platform === "win32" ? p.toLowerCase() : p;',
     '}',
     'function hashOf(p) { try { return createHash("sha1").update(readFileSync(p)).digest("hex").slice(0, 16); } catch { return null; } }',
     'export async function resolve(spec, ctx, next) {',

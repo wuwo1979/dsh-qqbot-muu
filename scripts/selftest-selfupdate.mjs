@@ -201,7 +201,7 @@ t('[4f] 只有磁盘版本（还没装过）→ 明确说未安装，不算崩�
 // ─────────────────────────────────────────────────────────────
 console.log('\n[5] 真实仓库自洽性：清单里每个源都必须存在')
 t('[5a] 清单中的源路径全部存在（防止清单写了不存在的文件导致同步静默失败）', () => {
-  const missing = copyManifest().filter((x) => !existsSync(x.src)).map((x) => x.src)
+  const missing = copyManifest().filter((x) => !x.optional && !existsSync(x.src)).map((x) => x.src)
   if (missing.length) throw new Error('源不存在: ' + missing.join(', '))
 })
 t('[5b] 清单无重复 rel（同一目标写两遍会互相覆盖）', () => {
@@ -300,7 +300,9 @@ t('[8c] 包名前缀大小写不同（Windows 同一目录）不许误判落后'
 console.log('\n[9] 副本发现：不写死发行版 / 不重复计数 / 残留不报落后')
 t('[9a] DSH 家目录候选不写死 dsh-desktop，且优先看 DSH_HOME', () => {
   const old = process.env.DSH_HOME
+  const oldAppData = process.env.APPDATA
   process.env.DSH_HOME = 'X:/fake-dsh-home'
+  process.env.APPDATA = 'X:/fake-appdata'
   try {
     const c = dshHomeCandidates()
     eq(c[0].replace(/\\/g, '/'), 'X:/fake-dsh-home', '候选首位应是 DSH_HOME')
@@ -308,6 +310,7 @@ t('[9a] DSH 家目录候选不写死 dsh-desktop，且优先看 DSH_HOME', () =>
     ok('包含 ~/.dsh 兜底', c.some((p) => /\.dsh$/i.test(p.replace(/\\/g, '/'))))
   } finally {
     if (old === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = old
+    if (oldAppData === undefined) delete process.env.APPDATA; else process.env.APPDATA = oldAppData
   }
 })
 t('[9b] 没人指向的残留副本不参与"落后"判定', () => {

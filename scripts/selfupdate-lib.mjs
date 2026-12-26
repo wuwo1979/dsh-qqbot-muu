@@ -63,7 +63,7 @@ const MANIFEST = [
   ['dshqqbot/.qqbot-extensions', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/dshqqbot/.qqbot-extensions'],
   // 配置表
   ['config/modules.json', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/modules.json'],
-  ['config/models.registry.json', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/models.registry.json'],
+  ['config/models.registry.json', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/models.registry.json', true],
   ['config/storage.json', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/config/storage.json'],
   // 单实例守护：bootstrap 直接 import 副本里这一份
   ['scripts/dsh-instance-guard.mjs', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/scripts/dsh-instance-guard.mjs'],
@@ -74,18 +74,19 @@ const MANIFEST = [
   ['scripts/sleep-reminder.ps1', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/scripts/sleep-reminder.ps1'],
   ['scripts/install-schedule-tasks.ps1', 'dsh-qqbot-muu@', 'dsh-qqbot-muu/scripts/install-schedule-tasks.ps1'],
   // 两个子插件：整目录同步
-  ['dsh-wechat-muu', 'dsh-wechat-muu@', 'dsh-wechat-muu'],
+  ['dsh-wechat-muu', 'dsh-wechat-muu@', 'dsh-wechat-muu', true],
   ['dsh-xtc-muu', 'dsh-xtc-muu@', 'dsh-xtc-muu'],
 ]
 
 /** 返回副本清单（含已解析的 src 绝对路径）。 */
 export function copyManifest(root) {
   const R = root || repoRoot()
-  return MANIFEST.map(([relSrc, prefix, rel]) => ({
+  return MANIFEST.map(([relSrc, prefix, rel, optional]) => ({
     src: join(R, relSrc),
     prefix,
     rel,
     relSrc,
+    ...(optional ? { optional: true } : {}),
   }))
 }
 

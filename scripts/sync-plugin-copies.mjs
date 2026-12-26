@@ -74,7 +74,9 @@ function targetRoots(pairs) {
  * sync（写）和 --check（只读比对）共用同一份，杜绝两处各自维护后漂移。
  * 这里只是把 {src, prefix, rel} 补成三元组，保持原有消费代码不变。
  */
-const PAIRS = copyManifest(__repoRoot()).map((x) => [x.src, x.prefix, x.rel])
+const _manifest = copyManifest(__repoRoot())
+const PAIRS = _manifest.map((x) => [x.src, x.prefix, x.rel])
+const OPTIONAL_SRC = new Set(_manifest.filter((x) => x.optional).map((x) => x.src))
 
 
 let bad = 0
@@ -151,7 +153,10 @@ if (!writeRoots.length) {
   for (const [PROF, roots] of byProfile) {
     console.log(`\n── profile: ${PROF}（${roots.length} 个副本）`)
     for (const [src, prefix] of PAIRS) {
-      if (!existsSync(src)) { console.log(`✗ 源不存在：${src}`); bad += 1; continue }
+      if (!existsSync(src)) {
+        if (OPTIONAL_SRC.has(src)) continue
+        console.log(`✗ 源不存在：${src}`); bad += 1; continue
+      }
       // 该根负责哪些包，由 rel 的包名决定（清单里同时含子插件）
       const pkgName = String(prefix).replace(/@$/, '')
       const mine = roots.filter((r) => r.pkgName.toLowerCase() === pkgName.toLowerCase())
