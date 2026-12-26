@@ -10,6 +10,7 @@ const profile=process.argv.find(x=>x.startsWith('--profile='))?.slice(10)||'desk
 const apply=process.argv.includes('--apply')
 const assets=['client/qqbot-settings.js',...[
   'lib/interview-auth.mjs','lib/face-core.mjs','lib/remote-open.mjs',
+  'lib/pet-anim.mjs','lib/pet-media.mjs','lib/interview-core.mjs',
   'interview/page.html','interview/face.html','hooks/interview-panel.mjs',
   'hooks/pet-panel.mjs','hooks/companion-panel.mjs','commands/companion.mjs'
 ].map(x=>'dshqqbot/.qqbot-extensions/'+x)]

@@ -421,27 +421,28 @@ window.__ModuleLoader__.load({
       },
       {
         id: 'rotate', icon: '⑩', kw: '换档 会话 轮换 摘要 压缩 上下文 记忆 rotate 长期', title: '换新会话 & 多级记忆(聊久了自动换档, 不丢事)',
-        desc: '聊够 N 轮(或上下文太大)且中途空闲≥5 分钟, 她会「换一个新会话」接着聊:'
-          + '先把这段聊的写进摘要(在聊什么 / 你的稳定偏好 / 还没做完的事), 记进长期记忆, 新会话第一条只带摘要+相关记忆, 不再把整段历史拖过去。'
+        desc: '默认按「真实上下文占用」换档: 占用达到阈值(任务 60% / 闲聊 75%, 已预留 8% 输出)且中途空闲≥5 分钟, 她会「换一个新会话」接着聊:'
+          + '先把这段聊的写进摘要, 记进长期记忆, 新会话第一条只带摘要+相关记忆。轮数默认只是提醒/最小样本门槛, 不单独换档; 不勾总开关=关闭所有常规轮换。'
           + '摘要默认调本机 ollama 写(失败或 20 秒没动静就退回「摘句子」, 不会卡住回消息)。改完点保存即生效; 换摘要模型/地址需重启 qqbot 进程。',
         fields: [
-          { k: 'sessionRotate', kw: '换档 会话 轮换 自动 新会话 rotate 开', t: 'bool', label: '开启「聊够轮数自动换新会话」(不勾=一直用同一个会话)', def: true },
+          { k: 'sessionRotate', kw: '换档 会话 轮换 自动 新会话 rotate 开', t: 'bool', label: '开启「自动换新会话」(不勾=关闭所有常规轮换, 一直用同一个会话)', def: true },
           {
             k: 'sessionRotateMode', kw: '换档 模式 自动 强制 任务 闲聊 scenario auto task chat', t: 'radio', label: '换档模式:', def: 'auto',
             options: [
-              { v: 'auto', label: '自动判场景(推荐: 任务型 250 轮 / 闲聊型 1000 轮)' },
-              { v: 'task', label: '强制任务型(250 轮)' },
-              { v: 'chat', label: '强制闲聊型(1000 轮)' },
+              { v: 'auto', label: '自动判场景(推荐: 任务型 600-800 轮 / 闲聊型 1000-1200 轮提示)' },
+              { v: 'task', label: '强制任务型(默认 700 轮提示)' },
+              { v: 'chat', label: '强制闲聊型(默认 1100 轮提示)' },
             ],
           },
-          { k: 'sessionRotateTaskTurns', kw: '任务型 轮数 250 干活 写代码', t: 'num', label: '任务型最多多少轮(默认 250; 有工具/代码/路径/反复追问的会话)', def: 250 },
-          { k: 'sessionRotateChatTurns', kw: '闲聊型 轮数 1000 纯聊天 能聊久点', t: 'num', label: '闲聊型最多多少轮(默认 1000; 短句/表情/没工具的往来)', def: 1000 },
-          { k: 'sessionRotateTaskTokens', kw: '任务型 token 兜底 60000', t: 'num', label: '任务型 token 兜底(默认 60000, 超了照样换)', def: 60000 },
-          { k: 'sessionRotateChatTokens', kw: '闲聊型 token 兜底 100000', t: 'num', label: '闲聊型 token 兜底(默认 100000)', def: 100000 },
+          { k: 'sessionRotateStrictTurns', kw: '严格 轮数 硬上限 到线 暂缓 空闲 安全入站', t: 'bool', label: '严格轮数硬上限(勾选后到线会挂起换档请求，仍须空闲≥5分钟并在下一次安全入站边界最多换一次；不勾=到线只记诊断提醒)', def: false },
+          { k: 'sessionRotateTaskTurns', kw: '任务型 轮数 700 600 800 干活 写代码', t: 'num', label: '任务型轮数(合法 600–800 整数，默认 700；仅提醒/或开启严格硬上限后到线暂缓换档)', def: 700 },
+          { k: 'sessionRotateChatTurns', kw: '闲聊型 轮数 1100 1000 1200 纯聊天 能聊久点', t: 'num', label: '闲聊型轮数(合法 1000–1200 整数，默认 1100；仅提醒/或开启严格硬上限后到线暂缓换档)', def: 1100 },
+          { k: 'sessionRotateTaskTokens', kw: '任务型 token 兜底 60000', t: 'num', label: '任务型 token 兜底(默认 60000；仅在没有任何可靠窗口证据时作小窗口保护，不再"超了照样换")', def: 60000 },
+          { k: 'sessionRotateChatTokens', kw: '闲聊型 token 兜底 100000', t: 'num', label: '闲聊型 token 兜底(默认 100000；仅无可靠窗口证据时兜底)', def: 100000 },
           { k: 'sessionTitleAuto', kw: '会话 标题 命名 群名 昵称 窗口', t: 'bool', label: '新会话自动命名「群·<群名> 会话N」/「私聊·<昵称> 会话N」(方便侧边栏检索)', def: true },
           { k: 'sessionRotateWindow', kw: '判定 窗口 最近 条数 信号', t: 'num', label: '场景判定看最近几条消息(默认 12)', def: 12 },
           { k: 'sessionRotateTaskScore', kw: '判定 阈値 分数 保守 信号 加权', t: 'num', label: '判定任务型的分数阈值(默认 3, 调高=更不容易算任务型)', def: 3 },
-          { k: 'maxTurnsPerSession', kw: '轮数 旧版 兜底 阈值 maxTurns', t: 'num', label: '旧版统一轮数(仅场景判定失效时兜底, 默认 60)', def: 60 },
+          { k: 'maxTurnsPerSession', kw: '轮数 旧版 兼容 阈值 maxTurns', t: 'num', label: '旧版统一轮数(仅兼容保留，默认 60 不再作为强制上限)', def: 60 },
           { k: 'sessionRotateTokens', kw: 'token 旧版 兜底 太大 上下文', t: 'num', label: '旧版统一 token 兜底(同上, 默认 30000)', def: 30000 },
           { k: 'ctxBudgetOn', kw: '预算 压缩 摘要 上下文 太长 裁剪', t: 'bool', label: '开启「上下文预算压缩」(超预算就把更早的历史换成摘要)', def: true },
           { k: 'ctxBudgetTokens', kw: '预算 token 多少 压缩', t: 'num', label: '上下文预算是多少 tokens(默认 12000)', def: 12000 },
@@ -5376,6 +5377,29 @@ try { ensureDockCss10() } catch (e) {}
           + (st ? '<span class="q-pill ' + (st.enabled ? (st.running ? 'ok' : '') : '') + '">' + (st.enabled === false ? '○ 已关闭' : (st.running ? (st.publicOrigin ? '● HTTPS 已配置' : '● 局域网') : '○ 未监听')) + '</span>' : '<span class="q-pill unk">读取中…</span>')
           + '<button class="dk-btn" id="dk-companion-refresh" style="font-size:11px;padding:1px 8px;margin-left:auto" title="重新读取远程打开状态">🔄 刷新</button>'
           + '</div>'
+        if (st) {
+          // 证据分开亮（v20）：入口已配置 / 近期授权访问 / 客户端自检 / 设备授权 / 实际采集与播放；
+          // 没有证据不点亮，过期恢复未验证；配置了 HTTPS 不等于音视频可用。
+          var remOnline = st.enabled !== false && st.running === true
+          var nowMs = Date.now()
+          var lastAt = Number(st.lastDeviceAt || 0)
+          var remConn = lastAt > 0 && (nowMs - lastAt) < 10 * 60000
+          var scAt = Number(st.lastSelfcheckAt || 0)
+          var sc = st.lastSelfcheck || {}
+          var scFresh = scAt > 0 && (nowMs - scAt) < 30 * 60000
+          var triText = function (v) { return v === 'ok' ? '已授权' : v === 'fail' ? '未通过' : '未测' }
+          var scText = scFresh
+            ? ('客户端自检：' + (sc.secure === true ? '安全上下文满足' : sc.secure === false ? '非安全上下文' : '安全上下文未知')
+              + ' · 麦克风' + triText(sc.mic) + ' · 摄像头' + triText(sc.cam) + '（' + Math.max(1, Math.round((nowMs - scAt) / 60000)) + ' 分钟前）')
+            : '客户端自检：未验证或已过期'
+          h += '<div style="display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 4px">'
+            + '<span class="q-pill ' + (remOnline ? 'ok' : '') + '">' + (remOnline ? '● 本机服务在线' : '○ 本机服务离线') + '</span>'
+            + '<span class="q-pill ' + (st.publicOrigin ? 'ok' : '') + '" title="跨网 HTTPS 入口配置状态（不等于音视频已验证）">' + (st.publicOrigin ? '● 入口：跨网 HTTPS 已配置' : '○ 入口：仅局域网 HTTP') + '</span>'
+            + '<span class="q-pill ' + (remConn ? 'ok' : '') + '" title="最近 10 分钟内是否有带链接的授权访问">' + (remConn ? '● 近期有授权访问（' + Math.max(1, Math.round((nowMs - lastAt) / 60000)) + ' 分钟前）' : '○ 近期无授权访问证据') + '</span>'
+            + '<span class="q-pill ' + (scFresh && sc.secure === true && sc.mic === 'ok' ? 'ok' : '') + '" title="手机打开发送 /selfcheck 并实际授权后的回传，30 分钟内有效">' + ((scFresh ? '● ' : '○ ') + scText) + '</span>'
+            + '<span class="q-pill" title="需真机完成一次语音/摄像头通话才有证据">○ 实际采集与播放：未验证</span>'
+            + '</div>'
+        }
         if (state.companionErr) {
           h += '<div class="dk-msg" style="font-size:11px;color:#b8860b;line-height:1.6">' + esc(state.companionErr) + '</div>'
         }
@@ -6551,9 +6575,13 @@ try { ensureDockCss10() } catch (e) {}
         dlg.style.cssText='width:min(1100px,96vw);height:92vh;max-width:96vw;max-height:96vh;padding:0;border:1px solid #326078;border-radius:16px;background:#091b2d;color:white;overflow:hidden;box-shadow:0 16px 80px #0007'
         dlg.innerHTML='<div style="display:flex;align-items:center;height:42px;gap:12px;padding:0 12px"><button type="button" style="color:inherit;background:#194762;border:none;border-radius:8px;padding:6px 12px;cursor:pointer">‹ 返回控制台</button><span>潮汐 · 陪伴</span><span role="status" style="margin-left:auto;font-size:12px">连接中…</span></div><iframe title="陪伴场景" style="display:block;border:0;width:100%;height:calc(100% - 42px)"></iframe>'
         var frame=dlg.querySelector('iframe')
+        // 明确委托麦克风/摄像头/自动播放，避免内嵌页 getUserMedia 与朗读被权限策略拦下
+        try{frame.setAttribute('allow','microphone; camera; autoplay; fullscreen')}catch(e){}
         dlg.querySelector('button').onclick=function(){dlg.close()}
         dlg.onclose=function(){
           if(companionWindows[name]===frame.contentWindow)delete companionWindows[name]
+          // 离开场景先卸载内嵌页，立即释放麦克风/摄像头与在途 TTS
+          try{frame.src='about:blank'}catch(e){}
           frame.remove()
           dlg.remove()
         }
@@ -9506,6 +9534,9 @@ try { ensureDockCss10() } catch (e) {}
       //   2026-12-23 P0-B：以前这里是手写一串赋值，切一次号补一次，永远漏（草稿、草稿回执、群列表、
       //   私聊列表、广播任务都漏过）。现在集中一处，新加账号相关字段只改这里。
       function resetAccountScopedState() {
+        state.careRequest = null
+        state.careNs = state.careTiers = state.careData = state.memPanel = null
+        state.careError = ''
         state.gid = ''
         state.sendTo = ''
         state.sendName = ''
@@ -10306,7 +10337,7 @@ try { ensureDockCss10() } catch (e) {}
                       .then(function (r) { _afterTier(r, '已移除') })
                     return
                   }
-                  var star = node.getAttribute('data-person-star') || node.getAttribute('data-chat-star')
+                  var star = node.getAttribute('data-person-star')
                   if (star) {
                     var k2 = node.getAttribute('data-kind') || (node.getAttribute('data-chat-star') ? 'person' : 'group')
                     var on = node.getAttribute('data-on') === '1'
@@ -10630,12 +10661,11 @@ try { ensureDockCss10() } catch (e) {}
             + '<button class="dk-btn ok" id="dk-chat-refresh">🔄 刷新</button>'
             + '<button class="dk-btn" id="dk-chat-companion" title="打开陪伴，不自动带入聊天记录">🐋 陪伴</button>'
             + (modOn('interview',false)?'<button class="dk-btn" id="dk-chat-face" title="打开面对面闲聊">面对面</button>':'')
-            // [qqbot-mod] chat-tier-toggle（主人 2026-10-26）：群等级设置挪进聊天页——正在看的群一键设/取消特别关心；
-            // [qqbot-mod] chat-tier-unify（主人 2026-10-27）：群聊/私聊统一——同一个按钮，私聊用 set-person-tier，群聊用 set-tier；
-            // 查看板块（⭐特别关心列表/批量门槛）仍留在记忆页
-            + '<button class="dk-btn" id="dk-chat-grouptier" style="display:none" title="当前会话一键设/取消特别关心（群聊/私聊都支持，即时生效）">☆ 特别关心</button>'
+            + '<button class="dk-btn" id="dk-chat-grouptier" disabled>读取权限…</button>'
+            + '<button class="dk-btn" id="dk-care-list">⭐ 群 / 人</button>'
             + '<span class="dk-msg" id="dk-chat-status" style="flex:1">QQ 会话记录(注入/系统文本已滤)</span>'
             + '</div>'
+            + '<div id="dk-care-info" style="max-height:120px;overflow:auto;flex:none;font-size:12px;line-height:1.8" aria-live="polite"></div>'
             + '<div class="dk-chat-box" id="dk-chat-box"></div>'
             + '<button class="dk-jump-latest" id="dk-jump-latest" title="跳到最新消息">↓ 最新</button>'
             + '</div>'
@@ -11511,58 +11541,31 @@ try { ensureDockCss10() } catch (e) {}
         var goFace=panel.querySelector('#dk-chat-face')
         if(goFace) goFace.onclick=function(){openCompanionPage('/api/qqbot-settings/interview/face','qqbot-face','width=1000,height=780')}
         if (crf) crf.onclick = function () { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; loadChat(true) }
-        // [qqbot-mod] chat-tier-toggle：群特别关心开关（聊天页头部）
-        // [qqbot-mod] chat-tier-unify 2026-10-27：群聊/私聊统一——
-        //   群聊走 set-tier（tiers.priority），私聊走 set-person-tier（tiers.priorityPeople，存 c2c:<id>）
-        var _tierPeopleOf = function () {
-          var pp = ((state.memPanel || {}).tiers || {}).priorityPeople || []
-          return pp.map(function (x) { return String(x).replace(/^c2c:/, '') })
-        }
-        var syncGroupTierBtn = function () {
-          var gt = panel.querySelector('#dk-chat-grouptier')
-          if (!gt) return
-          var isGroup = state.sendScope !== 'c2c' && !!state.gid
-          var isPerson = state.sendScope === 'c2c' && !!state.sendTo
-          gt.style.display = (isGroup || isPerson) ? '' : 'none'
-          if (!isGroup && !isPerson) return
-          if (isGroup) {
-            var pri = ((state.memPanel || {}).tiers || {}).priority || []
-            var on = pri.indexOf(String(state.gid)) >= 0 || pri.indexOf('group:' + state.gid) >= 0
-            gt.textContent = on ? '⭐ 已特别关心' : '☆ 特别关心'
-          } else {
-            var on2 = _tierPeopleOf().indexOf(String(state.sendTo)) >= 0
-            gt.textContent = on2 ? '⭐ 已特别关心(' + (state.sendName || 'TA') + ')' : '☆ 特别关心(' + (state.sendName || 'TA') + ')'
+        if (panel.querySelector('#dk-care-list')) {
+          panel.querySelector('#dk-care-list').onclick = function () {
+            state.careOpen = !state.careOpen
+            requestCare()
           }
-          gt.style.color = (gt.textContent.indexOf('已特别关心') >= 0) ? '#e8590c' : ''
-        }
-        var gtBtn = panel.querySelector('#dk-chat-grouptier')
-        if (gtBtn) gtBtn.onclick = function () {
-          var isGroup = state.sendScope !== 'c2c'
-          var target = isGroup ? state.gid : state.sendTo
-          if (!target) { state.msg = isGroup ? '先选一个群' : '先选一个私聊对象'; paintBody(); return }
-          var on
-          if (isGroup) {
-            var pri = ((state.memPanel || {}).tiers || {}).priority || []
-            on = pri.indexOf(String(target)) >= 0 || pri.indexOf('group:' + target) >= 0
-          } else {
-            on = _tierPeopleOf().indexOf(String(target)) >= 0
+          if (!panel._careBound) {
+            panel._careBound = true
+            panel.addEventListener('click', function (ev) {
+              var el = ev.target.closest('[data-chat-star],[data-care-remove],#dk-chat-grouptier,#dk-care-refresh')
+              if (!el || el.disabled || state.tab !== 'chat' || state.careRequest) return
+              ev.preventDefault()
+              if (el.id === 'dk-care-refresh' || !state.careData) { requestCare(); return }
+              var kind = el.getAttribute('data-kind')
+              var id = el.getAttribute('data-chat-star') || el.getAttribute('data-care-remove') || el.getAttribute('data-care-id')
+              if (!id || !kind || state.careNs !== state.ns) return
+              var d = state.careData, group = kind === 'group'
+              var on = d.tiers[group?'priority':'priorityPeople'].indexOf(id) < 0
+              var label = el.getAttribute('data-name') || d.names[kind][id] || (group?'该群':'该用户')
+              if (!window.confirm(state.ns + ' · ' + (on?'加入':'移出') + (group?'特别关心群':'特别关心的人') + ' · ' + label + ' (#' + id.slice(-4) + ')？ 当前' + (group?'群聊':'私聊') + '模式 ' + (group?d.groupMode:d.personMode) + '。care 模式下会影响准入，还可能影响记忆与主动互动。其他白名单和委托独立生效。' + (d.shared?'注意：多机器人共用此名单。':''))) return
+              requestCare({kind:kind,id:id,on:on,ns:state.ns,revision:d.revision})
+            })
           }
-          gtBtn.disabled = true
-          memPost(isGroup
-            ? { action: 'set-tier', ids: [target], tier: on ? 'normal' : 'priority' }
-            : { action: 'set-person-tier', ids: [target], tier: on ? 'clear' : 'priority' }).then(function (r) {
-            gtBtn.disabled = false
-            if (!r || !r.ok) { state.msg = '设置失败：' + ((r && r.error) || '接口没有返回'); paintBody(); return }
-            if (r.tiers) state.memPanel = Object.assign({}, state.memPanel || {}, { tiers: r.tiers })
-            else loadMemoryPanel(true)
-            state.msg = isGroup
-              ? (on ? '已取消该群的特别关心' : '已设为特别关心群')
-              : (on ? '已取消特别关心：' + (state.sendName || '') : '已特别关心：' + (state.sendName || ''))
-            paintBody()
-          })
+          if (!state.careRequest && (state.careNs !== state.ns || Date.now()-state.careAt>15000)) requestCare()
+          else syncCare()
         }
-        if (!state.memPanel) loadMemoryPanel(true)
-        syncGroupTierBtn()
         var cbox = panel.querySelector('#dk-chat-box')
         // 「↓ 最新」跳转按钮（2026-10-04 主人要求）：往上翻历史后一键回到最新。
         //   显示条件 = 距底部超过 40px；点一下滚到底、并顺手拉一次更新的消息。
@@ -12132,6 +12135,59 @@ try { ensureDockCss10() } catch (e) {}
         try { if (state.chatDebug) st.title = JSON.stringify(state.chatDebug) } catch (e) { /* ignore */ }
       }
       // 2026-10-01: 单条气泡 HTML 抽成函数 —— renderChatList 与"增量追加"共用同一套渲染
+      function careStarHtml(id,label) {
+        var ready = state.careNs === state.ns && state.careTiers && !state.careRequest
+        var on = ready && state.careTiers.priorityPeople.indexOf(String(id)) >= 0
+        return '<button type="button" style="background:none;border:none;padding:2px 5px" class="dk-star' + (on?' on':'') + '" data-chat-star="' + esc(String(id)) + '" data-kind="person" data-name="' + esc(label) + '" data-on="' + (ready?(on?'1':'0'):'?') + '" ' + (ready?'aria-pressed="'+!!on+'"':'disabled') + ' title="手动特别关心 · 涉及私聊准入和记忆">' + (ready?(on?'★':'☆'):'…') + '</button>'
+      }
+      // END careStarHtml
+      function requestCare(change) {
+        if (!state.ns || state.careRequest) return
+        var ns=state.ns, token=state.careRequest={}
+        state.careError=''
+        syncCare()
+        var task=change ? apiPost('care-list',change) : api('care-list','ns='+encodeURIComponent(ns))
+        task.then(function(d){
+          if (state.careRequest!==token || state.ns!==ns) return
+          state.careRequest=null
+          state.careNs=ns
+          state.careAt=Date.now()
+          state.careData=d && d.ok && d.ns===ns && d.tiers && d.revision ? d : null
+          state.careTiers=state.careData && d.tiers
+          if (!state.careData) state.careError=(d && d.error)||'权限状态未知，请刷新或重启宿主'
+          else if (change) state.memPanel=null
+          syncCare()
+        })
+      }
+      function syncCare() {
+        if (!panel) return
+        var btn=panel.querySelector('#dk-chat-grouptier'), box=panel.querySelector('#dk-care-info')
+        if (!btn || !box) return
+        var group=state.sendScope!=='c2c', id=String((group?state.gid:state.sendTo)||'')
+        var d=state.careNs===state.ns && !state.careRequest && state.careData
+        var on=d && d.tiers[group?'priority':'priorityPeople'].indexOf(id)>=0
+        btn.disabled=!id || !d
+        btn.setAttribute('data-kind',group?'group':'person')
+        btn.setAttribute('data-care-id',id)
+        btn.setAttribute('data-name',group?((state.groups.find(function(g){return g.gid===id})||{}).name||''):(state.sendName||''))
+        btn.textContent=!d?(state.careError?'权限未知':'读取权限…'):(on?'★ 已特别关心':'☆ 特别关心')+(group?' · 群':' · 人')
+        btn.style.color=on?'#e8590c':''
+        Array.prototype.forEach.call(panel.querySelectorAll('[data-chat-star]'),function(el){
+          el.outerHTML=careStarHtml(el.getAttribute('data-chat-star'),el.getAttribute('data-name')||'')
+        })
+        panel.querySelector('#dk-care-list').textContent=d?'⭐ 群 '+d.tiers.priority.length+' / 人 '+d.tiers.priorityPeople.length:'⭐ 群 / 人'
+        var html=esc(state.careError||'')
+        if (d && state.careOpen) {
+          html='手动名单 · 群聊 '+esc(d.groupMode)+' / 私聊 '+esc(d.personMode)+' · care 模式影响准入，其他白名单与委托独立生效。'+(d.shared?'多机器人共享名单。':'')
+          ;['group','person'].forEach(function(k){
+            var ids=d.tiers[k==='group'?'priority':'priorityPeople']
+            html+='<div>'+(k==='group'?'群聊':'个人')+' · '+(ids.length?ids.map(function(x){
+              return '<button class="dk-tier-chip" data-kind="'+k+'" data-care-remove="'+esc(x)+'">'+esc(d.names[k][x]||'匿名')+' ×</button>'
+            }).join(''):'暂无')+'</div>'
+          })
+        }
+        box.innerHTML=html?html+' <button class="dk-btn" id="dk-care-refresh">刷新名单</button>':''
+      }
       function chatRowHTML(it) {
         {
           var isOut = it.dir === 'out'
@@ -12146,9 +12202,7 @@ try { ensureDockCss10() } catch (e) {}
           var ava = isOut ? '🐳' : chatAvaOf(who)
           var meta = '<span>' + esc(who) + '</span>'
             // [qqbot-mod] tier-v2：这条是谁说的 → 一键加/取消「特别关心」
-            + (!isOut && it.sid
-              ? '<a class="dk-star" data-chat-star="' + esc(String(it.sid)) + '" data-kind="person" data-on="0" title="特别关心（加/取消）">☆</a>'
-              : '')
+            + (!isOut && it.sid ? careStarHtml(it.sid,who) : '')
             + (it.tag ? '<span class="dk-ctag">' + esc(it.tag) + '</span>' : '')
             + (function () {
                 // qqbot-mod chat-badge：标出这句话是谁说的（本地小模型 / 死梗直答 / 跳过不花 token）

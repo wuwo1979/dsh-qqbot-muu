@@ -1,5 +1,98 @@
 # 更新日志
 
+## 0.1.37 — 会话、附件、陪伴与权限浮窗
+
+- 群与个人的手动特别关心按机器人读取、显示及回读，旧请求失效，修改前提示准入和共享范围。
+- 设置桥卸载清理路由和 SSE，扩展工具跟踪二级 ESM 依赖，坏版本保留上一可用工具。插件主程序和客户端升级仍需重启。降级到 0.1.36 必须完全退出再启动，以清除旧版的路由缓存。
+- 已确认的上下文溢出优先尝试宿主摘要裁剪，压缩后沿用补答机制；关闭图片直通时跳过两阶段图库预检和引用预取。
+- 合并下列候选期的轮换、附件隔离、面试资料、手机自检与面对面提示词改动。
+
+## 未发布 — v23 发版候选：附件隔离、会话承接与陪伴提示词（工作树，基于 0.1.36，未发布）
+
+### 修：附件错读/覆盖/中文撞名与超限绕过
+- `dist/transport/attachment.js` 重写：声明超限直接跳过不拉取；读取流式累计限额（20 MiB/单文件、50 MiB/单条消息）并在超限时取消读取；先写 `.part-*` 再原子改名，失败只清本次半成品；重定向逐跳复核协议/DNS。
+- 落盘按 消息哈希目录 + 附件序号 + 稳定附件 ID 哈希 + 净化名 隔离；中文名保留可读字符；仅成功下载项返回 `localPath/displayPath`，超限/失败明确返回 `too_large`/`failed` 与“尚未读取”。
+- `dist/transport/inbound.js` 文件引用按附件序号归属，不再用文件名匹配旧文件；未下载/失败/超限不回退原始临时 URL。
+
+### 修：摘要消费写失败伪成功、承接状态写失败伪成功
+- `dist/features/session-rotate.js`：`consumePendingIntro` 检查写盘返回值；`claimPendingIntro` 原子领取预留（并发第二个入站返回 null）、`releasePendingIntroClaim`、`introGen` 同文不同代；`maybeRotate` 召回/组装前移，提交后同步检查 `saveTurns(next)`，失败写 `.handoff` 侧车且返回 `committed:true / handoff-state-write-failed`；`loadTurns` 幂等恢复一次；`saveTurns` rename 失败不再直接覆盖目标，保持原子性。
+
+### 陪伴提示词（面对面部分）
+- `face-core.mjs` 去除固定“你是小蓝”，支持本场称呼；倾听改为接住具体细节不机械复述，建议一个可执行动作，提问一次最多一个允许自然结束；禁止无证据声称听到/看到/读取；模型超时文案改为“暂未收到有效回复”，移除无法核实的隐私承诺。
+
+### 测试与未完成
+- 原交接脚本 `docs/发布复核-v23.mjs` 11/11；新增 `scripts/selftest-v23.mjs` 29/0 并进入 flows core。未发布、未改版本号、未发真实消息。
+- 未完成放行条件：真实隔离 DSH 宿主升级/十次真实热重载/回退/冷启动；超长先压缩再重试链路；附件全类型唤醒/历史/引用边界与入站全路径入口测试；四场景提示词场景测试表；设置页原因面板与成本诊断；真机音视频/直播。结论：暂缓正式发布 v0.1.37。
+
+## 未发布 — v22 会话持久化与竞争修复（工作树，基于 0.1.36）
+
+### 修：换档写盘失败仍报成功
+- `PrefsStore.setSessionId` 写盘失败回滚内存并返回 false（保留 `.tmp` 注入路径）；`commitSessionId` 带期望旧值提交；`ModelResolver.setSessionId` 透传结果。
+- `SessionManager.forceRotate` 先确认持久化成功并读回校验，再删除记录/取消/释放旧会话；失败返回 `{rotated:false,reason:'persist-failed'}`，保留旧映射、活动记录、轮数与待处理消息；无活动记录分支同样以写盘成功为前提；记录已被替换时不误删新记录。
+
+### 修：摘要期间同 SID 新回合仍误切
+- `bumpTurns` 递增修订号 `rev` 并清换档锁与 token；`maybeRotate` 锁带所有者 token，摘要后/写记忆后/提交前校验 SID、记录身份、`turnActive`、轮数与 `rev`；过期决定中止为 `stale-turn`/`stale-sid`，不覆盖最新轮数、不写旧摘要到 pendingIntro/记忆，下一安全点可再成功换档一次；失败仅释放自己持有的锁。
+
+### 轮数范围、旧配置迁移与本机生效
+- 新增 `dist/features/rotate-config.js` 唯一规则：任务 600–800 默认 700、聊天 1000–1200 默认 1100（含端点）；保存校验整数/范围；运行时旧默认迁移（任务 250→700、聊天 600→1100；合法 1000 保留）；严格开关只认布尔 true；设置页文案更新并纠正“超了照样换”。
+- 活动 profile 已备份并窄范围迁移 `sessionRotateTaskTurns: 250 → 700`，保留 `sessionRotateChatTurns: 1000` 与 `sessionRotateChatTokens: 90000`；重启日志确认生效：`rotate=true strict=false task=700(config) chat=1000(config)`。
+
+### 其他
+- 首条承接两阶段：`claimPendingIntro`（按新 SID 只读领取）→ 宿主确认接收后 `consumePendingIntro`（SID+claim 校验）；失败保留待下次恢复；旧 `takePendingIntro` 保留兼容。
+- 诊断新增 `maxTurnsSource/maxTurnsWarning` 与只读 API `/api/qqbot-settings/rotate-diagnostics`（脱敏；无数据标未知）。
+- 测试：新增 `scripts/selftest-rotate-v22.mjs` 51/0；`docs/会话发布复核-v22.mjs` 15/15；`selftest-rotate-style` 明确严格阈值 700/1100、反例保留；`selftest-rotate-threshold` 最小样本门槛 20 轮。未发布、未改版本号、未发真实消息。
+
+### 未完成（放行前仍缺）
+- 真实 DSH 隔离宿主升级/回退/十次连续热重载；超长先压缩/裁剪的有界重试接入；入站全部新建 SID 路径入口级测试与首条承接故障注入；成本/缓存用量诊断与设置页原因面板；真机音视频/直播未验。
+
+## 未发布 — v21 会话轮换稳定性修复（工作树，基于 0.1.36）
+
+### 修：低占用仍换新会话的所有自动路径
+- 轮换改为默认 **pressure-first**：以真实上下文占用为主，轮数默认只作提醒/安全样本门槛，不再单独触发换档；任务/闲聊轮数默认值改为 700/1100（位于维护者要求的 600-800 / 1000-1200 区间）。只有显式开启 `sessionRotateStrictTurns=true`（设置页独立开关，默认关）才按轮数硬上限换档；旧「到轮数就换」用例改为默认不换 + 显式硬上限换两段验证，反例保留。
+- 关闭 `sessionRotate` 时关闭所有常规轮换：出站不再走 `turn-limit`、`QQBOT_SESSION_MAX_TURNS`、`sessionRotateByTurns` 或 strict 兜底。
+- 出站错误分类（新增 `dist/features/turn-error-kind.js`）：只认结构化上下文错误码或明确的上下文长度诊断短语；取消、重试耗尽、超时、401/403/408/413/429、鉴权、限流、附件/上传过大、payload too large 不再误判为 context-overflow。真溢出且轮换开启时自动恢复一次，同一会话 10 分钟内只换一次。
+- 压力证据：区分有效零/缺失/非法占用；活投影残缺候选不再截断完整候选；投影缓存按 mtime/size+SID 失效并拒绝 SID 不一致文件；`sessionContextWindow` 等配置字段进入 schema。
+- 并发与失败：`rotating` 重入返回 `already-rotating`；摘要 await 期间 SID 已变返回 `stale-sid` 不覆盖新映射；`forceRotate` 抛错/空 SID 保留原 sid 与轮数。
+- 新增只读诊断 `.qqbot/session-rotate/diagnostics.json`（匿名 keyHash/sidHash、占用/窗口来源、决策与原因），保留与换档均记录。
+- 测试：保留 `docs/会话轮换复核-v21.mjs` 基线 10/10；新增 `scripts/selftest-rotate-v21.mjs` 48/0；`selftest-outbound-turnlimit.mjs` 改写为真实 handler 行为测试 24/0；`selftest-rotate-style.mjs` 52/0。未发布、未改版本号。
+
+### 未做（v21 其余项，下一轮）
+- 入站新建 SID 全部路径审计与行为测试、压缩优先恢复、成本/缓存用量诊断、设置页“为什么会换会话”面板、隔离包/十次热重载验证。
+
+## 未发布 — v20 上下文轮换与面试资料库（工作树，基于 0.1.36）
+
+### 修：会话过早换新（会话 8 在 7% 上下文时被切换）
+- 轮换窗口/占用改读会话真实投影（活会话 `contextPressure` → DSH 投影缓存 `storages/session_projcache/sessions/<sid>.json`）→ 显式配置 → 才回退 32768；占用优先用 `pressureTokens`（与界面同口径）。
+- 窗口可信时容量只按占用比判（task 60% / chat 75%），旧 60k/100k 绝对值仅在无窗口证据时兜底；新增 `selftest-rotate-reality.mjs` 10 项（含旧逻辑 93.5% 误换复现 → 修复后 8.1% 不换）。
+
+### 修：面试资料 P0
+- 增量题库按题目稳定 ID 合并；空题组/半残包整包隔离留副本并给出文件/字段/原因；基础库缺失/损坏/空对象走上次有效快照 → 占位（明确标识与告警）；`requires` 缺依赖明确提示；`replace:true` 才整组替换并记差异；`removedQuestionIds` 显式删除留可恢复记录。
+- 资料 ID 冲突统一索引与唯一 key（`<id>@<file>`），裸 id 歧义不再按遍历顺序猜；显式失效/无可用题返回可恢复错误且不退回内置题库；题项校验题干/答案/引用/页码，`questionCount` 与实际出题数一致；自定义 `rubricFile` 缺失明确报错不再用占位评分表。
+- 新增 `selftest-interview-data-v20.mjs` 37 项。
+
+### 修：手机证据灯与 v19 全量失败
+- 自检页回传能力状态（只记安全上下文/麦克风/摄像头三态，无内容/地址/令牌）；面板改为五枚证据灯：入口配置、近期授权访问、客户端自检、设备授权、实际采集与播放（未验证），过期恢复未验证。
+- `selftest-local-models.mjs`：Strata/Gateway 假后端加 `/__ready` 就绪探针与安全 JSON，功能断言超时 3s→15s（断言未减）；全量 `flows.mjs selftest` 通过 86 / 失败 0（645.1s）。
+
+### 未做（下一轮）
+- P1：自定义互动名称、AI 自主补库、模拟复试/错题/薄弱项、可迁移数据备份迁移模板、热更新十连重载与真机音视频验收。
+
+## 未发布 — v19 陪伴执行（工作树，基于 0.1.36）
+
+### 修：面试预览动画与形态切换
+- 素材解析按形态走同一只读入口（新增 `lib/pet-media.mjs`）：xiaolan/classic/de 读 `dsh-pet/pet/<form>-animation`，muu 读 live `dsh-pet+*` 素材；`/pet-media` 与 `/interview/portrait` 对本机与手机远端一致，支持真实 MIME、ETag/304、Range 206/416、HEAD/405/400；路径遍历与未登记动作拒绝。
+- 面试页新增素材诊断、切形态竞态防护与失败保留上一可用画面（带原因与重试上限）；预览待机间隙播放真实动作（挥手/开心/指），四形态在真实 DSH 窗口实测可播。
+- 语音：浏览器语音识别失败时改用服务器转写，朗读可被打断且迟到 TTS 丢弃，通话结束/隐藏释放媒体；摄像头 track 断开自动清理。
+
+### 新：手机入口证据与自检
+- 陪伴页手机区新增 `本机服务在线 / 手机已连接 / 手机音视频可用（HTTPS）` 三枚证据灯，无证据不点亮；记录最近带凭据访问。
+- 手机首页新增 `/selfcheck` 自检页（只在本机检查安全上下文/媒体接口，无令牌与账号）。
+- 远程白名单显式化：未登记 interview 子路径默认拒绝，`interview/model`、`interview/review/dm` 仅主人。
+
+### 验证与边界
+- 新增 `scripts/selftest-v19-companion.mjs`（62 项通过）；基线 `selftest-companion-open` 98/0，其余专项自测见 `docs/陪伴与手机直达-v19.md`。
+- 未发布新版本、未改版本号；真机手机、跨网 HTTPS 反代、真实麦克风/摄像头与真实模型语音通话待验。
+
 ## 0.1.36 — 2026-12-26
 
 ### 修：Linux CI 假红

@@ -492,11 +492,20 @@ const SUITES = [
   // style
   { file: 'selftest-rotate-style.mjs',         group: 'style',   note: '削腔 A/B/C' },
   { file: 'selftest-rotate-threshold.mjs',     group: 'core',    note: 'R2 轮换阈值按窗口占用比，含 131072 vs 32768 反例' },
+  // 2026-12-26 v20：会话8 事故复现（22 轮 / 界面 7% / 1M 窗口却按 fallback 32768 提前换档）
+  { file: 'selftest-rotate-reality.mjs',       group: 'core',    note: '轮换用会话真实窗口与真实占用（contextPressure 投影），无窗口证据不拿假 32k 算占比' },
+  { file: 'selftest-rotate-v21.mjs',          group: 'core',    note: 'v21 会话轮换：默认 pressure-first（轮数只提醒）、显式硬上限、真实压力证据、诊断、并发/stale-sid 只换一次' },
+  { file: 'selftest-rotate-v22.mjs',          group: 'core',    note: 'v22 发布阻断：写盘失败不报成功且回滚内存/保留旧会话；摘要期间同 SID 新回合中止；轮数范围/旧配置迁移/严格边界' },
+  { file: 'selftest-hot-tree.mjs', group: 'core', note: '二级依赖十连更新与失败保留' },
+  { file: 'selftest-care-dock.mjs', group: 'core', note: '特别关心名单读写及星标' },
+  { file: 'selftest-v23.mjs',                 group: 'core',    note: 'v23 发布阻断：摘要消费写失败/并发领取；承接状态写失败不报完整成功与侧车一次恢复；附件唯一隔离/超限不拉取/流式限额' },
+  { file: 'selftest-interview-data-v20.mjs',   group: 'core',    note: '面试资料 v20 P0：增量合并/空题组隔离/快照占位/资料冲突与显式选择/评分表配套' },
+  { file: 'selftest-v19-companion.mjs',        group: 'core',    note: 'v19/v20 陪伴素材统一解析/远程白名单/手机自检与证据回传' },
   { file: 'selftest-scenario-share.mjs',       group: 'core',    note: 'C 分享链接不得算本地路径（https 的 s:// 被当盘符）' },
   { file: 'selftest-style-refine.mjs',         group: 'style',   note: '风格精修（固定 now/rng）' },
   { file: 'selftest-draw-chinese.mjs',         group: 'style',   note: '中文文字档位判定' },
   { file: 'selftest-selfupdate-sync.mjs',      group: 'core',    note: 'B 段更新/同步的假绿陷阱：checked=0 报同步、实体直装被当残留、扩展依赖热更' },
-  { file: 'selftest-outbound-turnlimit.mjs',   group: 'core',    note: 'R2 第二条换档入口：轮数只是必要条件，还要过占用比/绝对值；判据算不出来时不换' },
+  { file: 'selftest-outbound-turnlimit.mjs',   group: 'core',    note: 'v21 出站行为测试：关闭轮换不暗中换档；非溢出错误（取消/重试/413/限流）不换；真溢出有界恢复一次' },
   { file: 'selftest-module-gate.mjs',          group: 'core',    note: '模块清单层级（真实 dataRoot 下也要能找到），层数少一层会变成 registry-missing 保守拒绝' },
 ]
 

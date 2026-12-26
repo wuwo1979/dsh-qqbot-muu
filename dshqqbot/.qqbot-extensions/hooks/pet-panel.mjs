@@ -19,6 +19,7 @@ import { listBackgrounds, setBackground, addDir, removeDir, resolveImage, conten
 import { topFamiliarity } from '../lib/profile-core.mjs';
 import { createModuleGate } from '../lib/module-gate.mjs';
 import { animSourcePath } from '../lib/pet-anim.mjs';
+import { serveAnimMedia, sniffMediaMime } from '../lib/pet-media.mjs';
 import { readFile as readAnimation } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -541,21 +542,23 @@ function attach(serverCtx) {
             const form0 = u.searchParams.get('form') || 'xiaolan';
             const form = form0 === 'main' ? 'muu' : form0; // 兼容：旧页面把大肥鱼的 petId(main) 当 form 传
             const name = (u.searchParams.get('name') || '').trim();
-            const petId = Object.hasOwn(PET_MEDIA_PETIDS, form) && PET_MEDIA_PETIDS[form];
-            if (!petId || !name || name.length > 80) return notFound('需要 form(xiaolan|classic|de|muu) 与 name');
-            // 本机预览只读已登记动作。禁止把请求里的任意路径交给素材查找器。
-            if (!_remoteOnly && (form === 'xiaolan' || form === 'muu')) {
-              const anim = FORMS[form].anims.find(a => a.name === name);
-              const file = anim && animSourcePath(anim.name);
-              const bytes = file && await readAnimation(file).catch(() => null);
-              if (bytes?.length && bytes.subarray(0, 4).toString('hex') === '1a45dfa3') {
-                res.writeHead(200, { 'content-type': 'video/webm', 'cache-control': 'private, max-age=60', 'content-length': bytes.length });
-                res.end(bytes);
-                return;
-              }
+            // v19：本机与手机网桥共用同一只读解析（白名单形态+登记动作，按形态分目录）。
+            // 之前 _remoteOnly 会跳过本地读取，手机端素材必然 404；这里不再按来源分流权限。
+            const local = await serveAnimMedia(req, res, { form, name });
+            if (local.served) return;
+            // 本机仍找不到时（例如 dsh-pet 某版本把大肥鱼素材挪了位置），桌面端可回退到桌宿缩略图代理
+            if (_remoteOnly) {
+              try {
+                const b = Buffer.from(JSON.stringify({ ok: false, reason: local.reason || 'missing-file', message: local.message || '素材不存在' }), 'utf8');
+                res.writeHead(local.status || 404, { 'content-type': 'application/json; charset=utf-8', 'content-length': b.length, 'cache-control': 'no-store' });
+                res.end(b);
+              } catch { /* ignore */ }
+              return;
             }
+            const petId = Object.hasOwn(PET_MEDIA_PETIDS, form) && PET_MEDIA_PETIDS[form];
+            if (!petId) return notFound(local.message || '该形态没有素材来源');
             let ep = webEndpoint();
-            if (!ep) return notFound('桌宿没启动');
+            if (!ep) return notFound((local.message || '素材不存在') + '；桌宿未启动');
             const call = (e2) => fetch(`http://127.0.0.1:${e2.port}/dsh-pet-7340/thumb/${encodeURIComponent(petId)}/${encodeURIComponent(name)}.webm?token=${encodeURIComponent(e2.token)}`, { signal: AbortSignal.timeout(10000) });
             let r = await call(ep);
             if (r.status === 401 || r.status === 403) {
@@ -563,10 +566,11 @@ function attach(serverCtx) {
               if (!ep) return notFound('token 刷新失败');
               r = await call(ep);
             }
-            if (!r.ok) return notFound(`素材不存在（http-${r.status}）`);
+            if (!r.ok) return notFound(`${local.message || '素材不存在'}（http-${r.status}）`);
             const buf = Buffer.from(await r.arrayBuffer());
-            // 素材会被重新烘焙（同名换内容），长缓存会让页面继续播旧文件；短缓存 + 页面侧 v 参数即可拿到新素材
-            res.writeHead(200, { 'content-type': 'video/webm', 'cache-control': 'private, max-age=60', 'content-length': buf.length });
+            const mime = sniffMediaMime(buf);
+            if (!mime) return notFound('桌宿返回的不是可识别媒体');
+            res.writeHead(200, { 'content-type': mime, 'cache-control': 'private, max-age=60', 'content-length': buf.length, 'x-media-source': 'remote' });
             res.end(buf);
           } catch { return notFound('代理失败'); }
         },

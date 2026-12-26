@@ -181,6 +181,10 @@ async function statusObj() {
   }
   return {
     ...remoteStatusForRoot(DATA_ROOT, { running, port, host, error: err }),
+    lastDeviceAt: (bridge && bridge.lastDeviceAt) || 0,
+    lastDeviceUa: (bridge && bridge.lastDeviceUa) || '',
+    lastSelfcheckAt: (bridge && bridge.lastSelfcheckAt) || 0,
+    lastSelfcheck: (bridge && bridge.lastSelfcheck) || { secure: null, mic: 'unverified', cam: 'unverified', ua: '' },
     kindTargets: KIND_TARGETS,
     kindLabels: KIND_LABELS,
     modules: panelModules(),

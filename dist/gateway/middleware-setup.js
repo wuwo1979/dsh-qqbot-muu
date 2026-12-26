@@ -282,7 +282,7 @@ pluginCtx) {
     bot.use(async (ctx, next) => {
         try {
             const q = ctx.state.quote;
-            await prefetchQuoteImages(q, dataRootOf(config), logger);
+            if (config.localModel?.attachmentPassthrough?.image !== false) await prefetchQuoteImages(q, dataRootOf(config), logger);
         }
         catch { /* 预取失败不影响主链 */ }
         await next();

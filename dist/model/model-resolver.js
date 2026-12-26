@@ -98,7 +98,8 @@ export class ModelResolver {
      * 记录指定 sessionKey 的最新 sessionId（fork 后调用）并持久化
      */
     setSessionId(sessionKey, sessionId) {
-        this.prefs.setSessionId(sessionKey, sessionId);
+        // v22：返回持久化结果（false=写盘失败且 PrefsStore 已回滚内存值）
+        return this.prefs.setSessionId(sessionKey, sessionId);
     }
     /**
      * 清除指定 sessionKey 的 sessionId 记录

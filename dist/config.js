@@ -450,19 +450,24 @@ const ConfigSchemaRaw = Schema.object({
     ctxSummaryMaxChars: Schema.number().default(600).description('压缩摘要最大字数(<=600)'),
     // ── 2026-11-25 提交 B：QQ 会话轮换（默认开；阈值可在设置页/浮窗改）──
     sessionRotate: Schema.boolean().default(true)
-        .description('QQ会话轮换(默认开): 轮数/上下文到阈值且中途空闲≥5分钟 → 出摘要换新会话(新会话首条带上一段要点/相关记忆)'),
-    maxTurnsPerSession: Schema.number().default(60).description('会话轮换: 旧版统一轮数(仅在场景判定不可用时兜底; 默认 60)'),
-    sessionRotateTokens: Schema.number().default(30000).description('会话轮换: 旧版统一 token 兜底(场景判定不可用时用; 默认 30000)'),
-    // ── 2026-11-25 任务 A：按场景自适应换档（任务型 250 轮 / 闲聊型 1000 轮；token 兜底）──
+        .description('QQ会话轮换(默认开): 上下文真实占用到线且中途空闲≥5分钟 → 出摘要换新会话; 关闭=关闭所有常规轮换(含旧轮数/token兜底)'),
+    maxTurnsPerSession: Schema.number().default(60).description('旧版统一轮数(仅在无法判场景且显式 strict / 旧兜底时使用; 默认 60, 默认 pressure-first 下不单独换档)'),
+    sessionRotateTokens: Schema.number().default(30000).description('旧版统一 token 兜底(仅在无可靠窗口且无法判场景时兜底; 默认 30000)'),
+    // ── v21（2026-12-26）：默认 pressure-first；轮数默认只作提醒/最小样本门槛，显式 strict 才作硬上限 ——
     sessionRotateMode: Schema.union(['auto', 'task', 'chat']).default('auto')
         .description('换档模式: auto=按最近 N 条的信号自动判任务型/闲聊型; task/chat=强制按该场景阈值'),
     sessionRotateWindow: Schema.number().default(12).description('场景判定的观察窗口(最近 N 条消息, 默认 12)'),
     sessionRotateTaskScore: Schema.number().default(3)
         .description('判定任务型的分数阈值(默认 3): 工具调用0.9/代码块0.7/长消息0.9/文件路径0.8/反复追问…, 越高越保守'),
-    sessionRotateTaskTurns: Schema.number().default(250).description('任务型会话最多轮数(默认 250, 可调)'),
-    sessionRotateChatTurns: Schema.number().default(1000).description('闲聊型会话最多轮数(默认 1000, 可调)'),
-    sessionRotateTaskTokens: Schema.number().default(60000).description('任务型会话 token 兜底(默认 60000; 到轮数前先兜底)'),
-    sessionRotateChatTokens: Schema.number().default(100000).description('闲聊型会话 token 兜底(默认 100000)'),
+    sessionRotateStrictTurns: Schema.boolean().default(false)
+        .description('严格轮数硬上限(默认关): 关=轮数只作提醒/最小样本门槛, 只按真实占用换档; 开=达到任务/闲聊轮数上限也强制换档(与占用判据并列)'),
+    sessionRotateTaskTurns: Schema.number().default(700).description('任务型轮数(默认 700, 建议 600-800; 默认 pressure-first 下仅作提醒/样本门槛, 显式 strict 开启时作为硬上限)'),
+    sessionRotateChatTurns: Schema.number().default(1100).description('闲聊型轮数(默认 1100, 建议 1000-1200; 默认 pressure-first 下仅作提醒/样本门槛, 显式 strict 开启时作为硬上限)'),
+    sessionRotateTaskTokens: Schema.number().default(60000).description('任务型 token 兜底(默认 60000; 仅在没有可靠窗口证据时作小窗口保护)'),
+    sessionRotateChatTokens: Schema.number().default(100000).description('闲聊型 token 兜底(默认 100000; 仅在没有可靠窗口证据时作小窗口保护)'),
+    sessionRotateTaskUsedRatio: Schema.number().default(0.6).description('任务型占用比阈值(默认 0.6: 真实占用/可用窗口(已预留 8% 输出) 达到即换档)'),
+    sessionRotateChatUsedRatio: Schema.number().default(0.75).description('闲聊型占用比阈值(默认 0.75: 真实占用/可用窗口(已预留 8% 输出) 达到即换档)'),
+    sessionContextWindow: Schema.number().default(0).description('显式上下文窗口覆盖(默认 0=自动读取会话投影/模型窗口; >0 作为真实上限或运营预算, 单位 token)'),
     sessionTitleAuto: Schema.boolean().default(true)
         .description('新会话自动命名(默认开): 「群·<群名> 会话N」/「私聊·<昵称> 会话N」, 方便在 dsh 侧边栏检索'),
     // ── 2026-11-25 提交 C：换档摘要真调模型（ollama 原生 / OpenAI 兼容；失败自动回退抽取式）──

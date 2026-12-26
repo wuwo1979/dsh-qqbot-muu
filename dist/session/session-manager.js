@@ -20,6 +20,7 @@ import { takePendingMemoText } from '../features/people-memo.js';
 import { isContextlessActive, contextlessSmartOf, contextlessMemoMaxOf, contextlessWindowOf, getContextless, listContextless, describeStorePath } from '../features/contextless-store.js';
 import { trimHistoryForContextless, maybeTrimByBudget, buildExtractiveSummary } from '../features/contextless-trim.js';
 import { maybeRotate } from '../features/session-rotate.js';
+import { normalizeTurnLimit, normalizeStrictTurns } from '../features/rotate-config.js';
 import { nameSession } from '../features/session-title.js';
 import { makeSummarizer } from '../features/rotate-summarizer.js';
 // 2026-11-25 任务 C：风格层提示（去鱼味反例清单 + 按情境注入 1~2 条梗候选）
@@ -174,6 +175,17 @@ export class SessionManager {
             record.agent.cancel({ kind: 'user' });
             void record.handle.dispose().catch(() => { });
         });
+        // v22：启动时记录实际生效的轮换配置（脱敏：只含轮数/开关/迁移提示，不含账号与密钥）
+        try {
+            const _t = normalizeTurnLimit('task', config?.sessionRotateTaskTurns, { allowLegacy: true });
+            const _c = normalizeTurnLimit('chat', config?.sessionRotateChatTurns, { allowLegacy: true });
+            const _s = normalizeStrictTurns(config?.sessionRotateStrictTurns);
+            logger?.info?.('[rotate] 生效配置 rotate=' + (config?.sessionRotate === true) + ' strict=' + _s.value
+                + ' task=' + _t.value + '(' + _t.source + ')' + (_t.warning ? ' [' + _t.warning + ']' : '')
+                + ' chat=' + _c.value + '(' + _c.source + ')' + (_c.warning ? ' [' + _c.warning + ']' : '')
+                + ' tokensTask=' + Number(config?.sessionRotateTaskTokens ?? 0) + ' tokensChat=' + Number(config?.sessionRotateChatTokens ?? 0));
+        }
+        catch { /* 配置诊断不影响启动 */ }
         // 2026-09-11 主人定: 被归档的 QQ 会话在**被消息触发时**自动拉回可见(见 workspace-attach.ts)。
         // 这里不装任何守卫/拦截/定时器 —— 纯触发式, 落点在 getOrCreate 的两条路径上:
         //   ① 命中已有活跃记录 → unarchiveSession(); ② 新建/恢复 → attachSessionToWorkspace()。
@@ -1785,25 +1797,51 @@ export class SessionManager {
     async forceRotate(scope, peerId, reason = 'context') {
         const key = this.sessionKey(scope, peerId);
         const record = this.sessions.get(key);
+        const oldSid = record?.sessionId ? String(record.sessionId) : '';
         const fresh = SessionId(randomUUID());
+        // v22 P0-A：先确认持久化成功，再发布内存状态与释放旧句柄。
+        // 写盘失败必须保留旧映射、活动记录、轮数与待处理消息；不得伪造 rotated:true。
+        let saved;
         try {
-            this.modelResolver.setSessionId(key, fresh);
+            saved = this.modelResolver.setSessionId(key, fresh);
         }
-        catch { /* 记不下就算了，下面照样清内存 */ }
+        catch (err) {
+            this.logger.warn?.(`forceRotate(persist-failed): key=${key} reason=${reason} err=${err instanceof Error ? err.message : String(err)}`);
+            return { rotated: false, reason: 'persist-failed', sessionId: oldSid || this.modelResolver.getSessionId?.(key) || '' };
+        }
+        if (saved === false) {
+            this.logger.warn?.(`forceRotate(persist-failed): key=${key} reason=${reason}`);
+            return { rotated: false, reason: 'persist-failed', sessionId: oldSid || this.modelResolver.getSessionId?.(key) || '' };
+        }
+        // 写成功后复核读回值，避免模型解析器/偏好层不一致时悄悄把内存与磁盘拆开。
+        try {
+            const back = this.modelResolver.getSessionId?.(key);
+            if (back !== undefined && back !== fresh) {
+                this.logger.warn?.(`forceRotate(persist-verify-failed): key=${key} back=${String(back)}`);
+                return { rotated: false, reason: 'persist-verify-failed', sessionId: String(back || oldSid) };
+            }
+        }
+        catch { /* 读回复核失败不影响已确认的写盘结果 */ }
         if (!record) {
             this.logger.warn(`forceRotate(no-record): key=${key} new=${fresh} reason=${reason}`);
             return { rotated: true, sessionId: fresh };
         }
-        this.sessions.delete(key);
-        try {
-            record.agent.cancel({ kind: 'user' });
+        // 文件已提交：若同 key 已被别的路径替换成新记录，绝不能误删新记录/释放新句柄。
+        if (this.sessions.get(key) === record) {
+            this.sessions.delete(key);
+            try {
+                record.agent?.cancel?.({ kind: 'user' });
+            }
+            catch { /* ignore */ }
+            try {
+                await record.handle?.dispose?.();
+            }
+            catch { /* ignore */ }
         }
-        catch { /* ignore */ }
-        try {
-            await record.handle.dispose();
+        else {
+            this.logger.warn?.(`forceRotate(stale-record): key=${key} 记录已变化，保留新记录只提交新 SID=${fresh.slice(0, 8)}…`);
         }
-        catch { /* ignore */ }
-        this.logger.warn(`forceRotate: key=${key} old=${record.sessionId} new=${fresh} reason=${reason}`);
+        this.logger.warn(`forceRotate: key=${key} old=${oldSid} new=${fresh} reason=${reason}`);
         return { rotated: true, sessionId: fresh };
     }
     async remove(scope, peerId) {

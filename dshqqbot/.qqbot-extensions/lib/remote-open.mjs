@@ -365,6 +365,40 @@ export const REMOTE_GET_ONLY = new Set([
   '/api/qqbot-settings/pet-status',
 ]);
 
+// v19：访谈前缀不再「整段放行」——逐条显式登记手机端需要的接口。
+// 新增接口默认不对手机开放；主人专属能力（切模型、复盘私发）显式拒绝。
+export const REMOTE_INTERVIEW_ALLOW = new Set([
+  INTERVIEW_BASE,
+  `${INTERVIEW_BASE}/status`,
+  `${INTERVIEW_BASE}/portrait`,
+  `${INTERVIEW_BASE}/whoami`,
+  `${INTERVIEW_BASE}/start`,
+  `${INTERVIEW_BASE}/state`,
+  `${INTERVIEW_BASE}/answer`,
+  `${INTERVIEW_BASE}/proceed`,
+  `${INTERVIEW_BASE}/back`,
+  `${INTERVIEW_BASE}/end`,
+  `${INTERVIEW_BASE}/tts`,
+  `${INTERVIEW_BASE}/audio`,
+  `${INTERVIEW_BASE}/record`,
+  `${INTERVIEW_BASE}/frame`,
+  `${INTERVIEW_BASE}/media/init`,
+  `${INTERVIEW_BASE}/media/chunk`,
+  `${INTERVIEW_BASE}/media/finish`,
+  `${INTERVIEW_BASE}/privacy`,
+  `${INTERVIEW_BASE}/models`,
+  `${INTERVIEW_BASE}/face`,
+  `${INTERVIEW_BASE}/face/state`,
+  `${INTERVIEW_BASE}/face/chat`,
+  `${INTERVIEW_BASE}/face/recent`,
+  `${INTERVIEW_BASE}/live/status`,
+  `${INTERVIEW_BASE}/live/feed`,
+]);
+// 明确列出的主人专属接口：手机持链者也拿不到（服务端仍会再查主体绑定）
+export const REMOTE_INTERVIEW_OWNER_ONLY = new Set([
+  `${INTERVIEW_BASE}/model`,      // 切换全局/本场工作模型
+  `${INTERVIEW_BASE}/review/dm`,  // 复盘发到真实 QQ 私聊
+]);
 export function isAllowedRemotePath(pathname, method) {
   const m = String(method || 'GET').toUpperCase();
   if (m !== 'GET' && m !== 'HEAD' && m !== 'POST') return false;
@@ -372,8 +406,9 @@ export function isAllowedRemotePath(pathname, method) {
   if (!p.startsWith('/api/qqbot-settings/')) return false;
   if (p.includes('\\') || p.includes('\0') || /(^|\/)\.\.(\/|$)/.test(p)) return false;
   if (REMOTE_GET_ONLY.has(p)) return m !== 'POST';
+  if (REMOTE_INTERVIEW_OWNER_ONLY.has(p)) return false;
   if (p === '/api/qqbot-settings/pet-anim') return true;
-  if (p === INTERVIEW_BASE || p.startsWith(INTERVIEW_BASE + '/')) return true;
+  if (REMOTE_INTERVIEW_ALLOW.has(p)) return true;
   return false;
 }
 
@@ -458,9 +493,66 @@ ${gamesTip}
 <div class="meta">
   <div>本次链接有效至 <b>${escHtml(fmtExp(exp))}</b>（过期自动失效，不保存登录态）。</div>
   <div>链接失效后：在 QQ 私聊里再发一次 <b>/陪伴</b>（可带 桌宠 / 面对面 / 面试 / 直播 / 日常）。</div>
+  <div>📱 <a href="/selfcheck" style="color:#67e8f9">手机自检</a>（检查麦克风/摄像头/HTTPS 能力；只回传是否授权，不含内容）</div>
   <div>🔒 请勿分享链接或二维码。电脑浮窗「🐋 陪伴」可撤销访问。手机语音与摄像头建议使用 HTTPS 和系统浏览器。</div>
 </div>
 </div></body></html>`;
+}
+
+/** 手机自检页：只在本机检查浏览器能力，不发网络请求、不含令牌/地址/账号 */
+export function renderSelfCheckHtml() {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>手机自检 · 陪伴</title>
+<style>body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#07111f;color:#e6f1ff;padding:18px 14px;line-height:1.7}
+.wrap{max-width:560px;margin:0 auto}h1{font-size:18px}li{margin:6px 0;font-size:13px;list-style:none;padding:8px 10px;border:1px solid #1e3a5f;border-radius:10px;background:#0f2036}
+.ok{color:#34d399}.bad{color:#fbbf24}button{font:inherit;margin:10px 0;padding:8px 12px;border-radius:10px;border:1px solid #1e3a5f;background:#12263f;color:#e6f1ff}
+a{color:#67e8f9}.small{font-size:11.5px;color:#93acc7}</style></head><body><div class="wrap">
+<h1>📱 手机自检</h1><p class="small">本页只在你手机上做能力检查；结果只回传「安全上下文/麦克风/摄像头是否授权」给电脑端作设备凭证，不含内容、地址或令牌。</p>
+<ul id="list"><li>检查中…</li></ul>
+<button id="mic">点此测试麦克风授权（会弹出系统/浏览器询问）</button>
+<button id="cam">点此测试摄像头授权</button>
+<p class="small" id="msg"></p>
+<p class="small">局域网 HTTP 能打开页面不等于能调用麦克风：浏览器只在 HTTPS（或 localhost）下开放麦克风/摄像头。QQ 内置页可能限制权限，并且切到系统浏览器后 Cookie 不共享——请从系统浏览器重新打开 /陪伴 链接。</p>
+<p><a href="/hub">返回陪伴首页</a></p>
+</div><script>
+(function(){
+  function row(k,v,ok){var li=document.createElement('li');li.innerHTML='<b>'+k+'</b>：<span class="'+(ok?'ok':'bad')+'">'+v+'</span>';document.getElementById('list').appendChild(li);}
+  var list=document.getElementById('list');list.innerHTML='';
+  var ua=navigator.userAgent||'';
+  var inQQ=/QQ\\/|MQQBrowser|MicroMessenger/i.test(ua);
+  var sec=!!window.isSecureContext;
+  row('安全上下文', sec?'是（HTTPS 或本机）':'否：局域网 HTTP 下麦克风/摄像头会被浏览器禁用', sec);
+  row('麦克风/摄像头接口', navigator.mediaDevices&&navigator.mediaDevices.getUserMedia?'存在':'不存在（浏览器不支持或被策略禁用）', !!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia));
+  row('录音 MediaRecorder', window.MediaRecorder?'存在':'不存在', !!window.MediaRecorder);
+  row('浏览器语音识别', (window.SpeechRecognition||window.webkitSpeechRecognition)?'存在（多数需要联网）':'不存在（面试页会改用服务器转写）', !!(window.SpeechRecognition||window.webkitSpeechRecognition));
+  row('QQ 内置浏览器', inQQ?'是：可能限制麦克风/摄像头，且与系统浏览器不共享登录；建议复制链接到系统浏览器打开':'否', !inQQ);
+  row('局域网语音结论', sec?'可以申请麦克风/摄像头授权':'页面与文字可用；音视频需 HTTPS 域名（电脑设置页 → 陪伴 → 跨网络打开）', sec);
+  var state={mic:'unverified',cam:'unverified'};
+  function report(){
+    try{
+      fetch('/selfcheck/report',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({secure:sec,mic:state.mic,cam:state.cam})}).catch(function(){});
+    }catch(e){}
+  }
+  report();
+  function tryMedia(kind){
+    var m=document.getElementById('msg');
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){state[kind]='fail';report();m.textContent=kind+'：浏览器不支持（或非安全上下文被禁用）';return;}
+    m.textContent=kind+'：等待授权…';
+    navigator.mediaDevices.getUserMedia(kind==='mic'?{audio:true}:{video:true}).then(function(s){
+      s.getTracks().forEach(function(t){t.stop();});
+      state[kind]='ok';report();
+      m.textContent=kind+'：授权成功（已立即关闭设备；实际采集与播放仍需真机通话验证）';
+    }).catch(function(e){
+      var n=(e&&e.name)||'';
+      state[kind]='fail';report();
+      m.textContent=kind+'：被拒绝或不可用（'+n+'）——检查浏览器站点权限或改用 HTTPS';
+    });
+  }
+  document.getElementById('mic').onclick=function(){tryMedia('mic');};
+  document.getElementById('cam').onclick=function(){tryMedia('cam');};
+})();
+</script></body></html>`;
 }
 
 function setBaseHeaders(res) {
@@ -509,6 +601,12 @@ export function createRemoteBridge(opts = {}) {
   let actualPort = 0;
   let listening = false;
   let lastError = '';
+  // 手机访问证据：仅在带有效凭据的请求上更新，界面据此点亮「手机已连接」
+  let lastDeviceAt = 0;
+  let lastDeviceUa = '';
+  // 客户端自检证据：手机上实际跑过自检并回传的能力状态（不含内容/地址/令牌）
+  let lastSelfcheckAt = 0;
+  let lastSelfcheck = { secure: null, mic: 'unverified', cam: 'unverified', ua: '' };
 
   const server = createServer((req, res) => {
     setBaseHeaders(res);
@@ -536,6 +634,8 @@ export function createRemoteBridge(opts = {}) {
       return sendHtml(res, 401, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>链接已失效</title></head><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;padding:32px;line-height:1.8;color:#333"><h2 style="margin:0 0 8px">🌊 陪伴链接已失效</h2><p>${escHtml(msg)}</p></body></html>`);
     }
 
+    try { lastDeviceAt = now; lastDeviceUa = String((req.headers && req.headers['user-agent']) || '').slice(0, 80); } catch { /* ignore */ }
+
     // 首次带 ?k= 进来：种 HttpOnly cookie，后续页面/接口不再需要在 URL 里带令牌
     if (fromQuery) {
       const secure=loadRemoteConfig(dataRoot).publicOrigin ? '; Secure' : '';
@@ -558,6 +658,46 @@ export function createRemoteBridge(opts = {}) {
 
     if (pathname === '/hub') {
       return sendHtml(res, 200, renderHubHtml({ token: '', exp: v.exp, kind: v.kind, mod: (id) => { try { return isModuleOn(id) !== false; } catch { return false; } } }));
+    }
+
+    if (pathname === '/selfcheck' && (method === 'GET' || method === 'HEAD')) {
+      try {
+        const body = Buffer.from(renderSelfCheckHtml(), 'utf8');
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': body.length,
+          'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        });
+        res.end(method === 'HEAD' ? undefined : body);
+      } catch { /* ignore */ }
+      return;
+    }
+
+    // 手机自检结果回传：只记能力状态（安全上下文/麦克风/摄像头授权），不存内容与地址
+    if (pathname === '/selfcheck/report' && method === 'POST') {
+      let raw = '';
+      let tooBig = false;
+      req.on('data', (chunk) => {
+        raw += chunk;
+        if (raw.length > 4096) { tooBig = true; try { req.destroy(); } catch { /* ignore */ } }
+      });
+      req.on('end', () => {
+        if (tooBig) return sendJson(res, 413, { ok: false, reason: 'too-large' });
+        let b = {};
+        try { b = JSON.parse(raw || '{}'); } catch { return sendJson(res, 400, { ok: false, reason: 'bad-json' }); }
+        if (!b || typeof b !== 'object' || Array.isArray(b)) return sendJson(res, 400, { ok: false, reason: 'bad-json' });
+        const tri = (x) => (x === true || x === 'ok' ? 'ok' : (x === false || x === 'fail' ? 'fail' : 'unverified'));
+        lastSelfcheckAt = Date.now();
+        lastSelfcheck = {
+          secure: b.secure === true ? true : (b.secure === false ? false : null),
+          mic: tri(b.mic),
+          cam: tri(b.cam),
+          ua: String((req.headers && req.headers['user-agent']) || '').slice(0, 80),
+        };
+        return sendJson(res, 200, { ok: true });
+      });
+      req.on('error', () => { try { sendJson(res, 400, { ok: false, reason: 'bad-request' }); } catch { /* ignore */ } });
+      return;
     }
 
     if (!pathname.startsWith('/api/')) {
@@ -622,8 +762,18 @@ export function createRemoteBridge(opts = {}) {
       return issueLinkForRoot(dataRoot, { ...o, portOverride: actualPort });
     },
     revokeAll() { return revokeRemoteLinks(dataRoot); },
+    get lastDeviceAt() { return lastDeviceAt; },
+    get lastDeviceUa() { return lastDeviceUa; },
+    get lastSelfcheckAt() { return lastSelfcheckAt; },
+    get lastSelfcheck() { return { ...lastSelfcheck }; },
     status() {
-      return remoteStatusForRoot(dataRoot, { running: listening, port: actualPort, host: hostWant, error: lastError });
+      return {
+        ...remoteStatusForRoot(dataRoot, { running: listening, port: actualPort, host: hostWant, error: lastError }),
+        lastDeviceAt,
+        lastDeviceUa,
+        lastSelfcheckAt,
+        lastSelfcheck: { ...lastSelfcheck },
+      };
     },
     close,
     listen() {

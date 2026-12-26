@@ -15,7 +15,7 @@
  * 隐私：会话记录、评分、转写全部落在 secrets/interview/sessions/<sid>/。
  * 本模块只负责流程与落盘，HTTP / TTS / 录音由 hooks/interview-panel.mjs 负责。
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, unlinkSync, statSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, unlinkSync, statSync, renameSync, copyFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
@@ -290,51 +290,274 @@ function validRubric(r) {
     && r.dimensions.every((d) => d && typeof d.id === 'string' && Array.isArray(d.keywords));
 }
 
-export function loadQuestionBank(dataRoot) {
-  const r = loadContract(dataRoot, 'question-bank.json', 'question-bank.placeholder.json');
-  if (!validBank(r.data)) {
-    return { data: { categories: [], rules: [] }, source: 'invalid', path: r.path, warning: '题库格式不合法（需要 categories[].questions[]）' };
-  }
-  // 补充题库：secrets/ 在本机被打成低完整性只读，改不动官方题库；
-  // 允许往可写的 <dataRoot>/data/interview-bank/*.json 放增量分类/模式，按 id 覆盖或追加。
-  const extras = loadBankExtras(dataRoot);
-  if (extras.length) {
-    const merged = { ...r.data, categories: [...r.data.categories.map((c) => ({ ...c }))] };
-    merged.modes = Array.isArray(r.data.modes) ? r.data.modes.map((m) => ({ ...m })) : [];
-    for (const pack of extras) {
-      for (const c of Array.isArray(pack.categories) ? pack.categories : []) {
-        if (!c || typeof c.id !== 'string' || !Array.isArray(c.questions)) continue;
-        const i = merged.categories.findIndex((x) => x.id === c.id);
-        if (i >= 0) merged.categories[i] = c; else merged.categories.push(c);
-      }
-      for (const m of Array.isArray(pack.modes) ? pack.modes : []) {
-        if (!m || typeof m.id !== 'string') continue;
-        const i = merged.modes.findIndex((x) => x.id === m.id);
-        if (i >= 0) merged.modes[i] = m; else merged.modes.push(m);
-      }
-    }
-    return { ...r, data: merged, extras: extras.length };
-  }
-  return r;
+function interviewCacheDirOf(dataRoot) {
+  return join(str(dataRoot) || DATA_ROOT_FALLBACK, '.qqbot', 'interview-cache');
 }
 
-/** <dataRoot>/data/interview-bank/*.json，按文件名排序合并。 */
-function loadBankExtras(dataRoot) {
-  const dir = join(dataRoot, 'data', 'interview-bank');
-  let names = [];
-  try { names = readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.json')).sort(); } catch { return []; }
-  const packs = [];
-  for (const n of names) {
-    const j = readJson(join(dir, n), null);
-    if (j && typeof j === 'object') packs.push(j);
+/** 合法增量校验：整包原子；任何字段不合法整包隔离，不做部分写入。 */
+function validateBankPack(pack) {
+  if (!pack || typeof pack !== 'object' || Array.isArray(pack))
+    return { ok: false, field: '$', reason: '增量包必须是 JSON 对象' };
+  if (pack.requires !== undefined) {
+    if (!Array.isArray(pack.requires) || pack.requires.some((x) => typeof x !== 'string' || !x.trim()))
+      return { ok: false, field: 'requires', reason: 'requires 必须是字符串数组' };
   }
-  return packs;
+  const hasCats = pack.categories !== undefined;
+  const hasModes = pack.modes !== undefined;
+  if (!hasCats && !hasModes)
+    return { ok: false, field: 'categories', reason: '增量包缺少 categories 或 modes' };
+  if (hasCats) {
+    if (!Array.isArray(pack.categories) || pack.categories.length === 0)
+      return { ok: false, field: 'categories', reason: '空题组不能作为增量（categories 为空数组）' };
+    for (let i = 0; i < pack.categories.length; i++) {
+      const c = pack.categories[i];
+      const base = `categories[${i}]`;
+      if (!c || typeof c !== 'object' || Array.isArray(c))
+        return { ok: false, field: base, reason: '分类必须是对象' };
+      if (typeof c.id !== 'string' || !c.id.trim())
+        return { ok: false, field: base + '.id', reason: '分类缺少 id' };
+      if (c.questions !== undefined) {
+        if (!Array.isArray(c.questions))
+          return { ok: false, field: base + '.questions', reason: 'questions 必须是数组' };
+        if (c.questions.length === 0)
+          return { ok: false, field: base + '.questions', reason: '空题组无效：questions 不能为空数组（如需删除请用显式 removedQuestionIds）' };
+        const seen = new Set();
+        for (let j = 0; j < c.questions.length; j++) {
+          const q = c.questions[j];
+          const qb = `${base}.questions[${j}]`;
+          if (!q || typeof q !== 'object' || Array.isArray(q))
+            return { ok: false, field: qb, reason: '题目必须是对象' };
+          if (typeof q.id !== 'string' || !q.id.trim())
+            return { ok: false, field: qb + '.id', reason: '题目缺少稳定 ID' };
+          if (seen.has(q.id.trim()))
+            return { ok: false, field: qb + '.id', reason: '题目 ID 在包内重复：' + q.id };
+          seen.add(q.id.trim());
+          if (typeof q.text !== 'string' || !q.text.trim())
+            return { ok: false, field: qb + '.text', reason: '题目缺少题干' };
+        }
+      }
+      if (c.removedQuestionIds !== undefined) {
+        if (!Array.isArray(c.removedQuestionIds) || c.removedQuestionIds.some((x) => typeof x !== 'string' || !x.trim()))
+          return { ok: false, field: base + '.removedQuestionIds', reason: 'removedQuestionIds 必须是字符串数组' };
+      }
+      if (c.questions === undefined && c.removedQuestionIds === undefined)
+        return { ok: false, field: base + '.questions', reason: '分类既无 questions 也无 removedQuestionIds' };
+    }
+  }
+  if (hasModes) {
+    if (!Array.isArray(pack.modes))
+      return { ok: false, field: 'modes', reason: 'modes 必须是数组' };
+    for (let i = 0; i < pack.modes.length; i++) {
+      const m = pack.modes[i];
+      if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id.trim())
+        return { ok: false, field: `modes[${i}].id`, reason: '模式缺少 id' };
+    }
+  }
+  return { ok: true };
+}
+
+function unmetRequiresOf(pack, merged, dataRoot) {
+  const out = [];
+  for (const raw of (Array.isArray(pack.requires) ? pack.requires : [])) {
+    const s = str(raw);
+    if (!s) continue;
+    const mc = /^category:(.+)$/.exec(s);
+    if (mc) { if (!merged.categories.some((c) => c.id === mc[1])) out.push(s); continue; }
+    const mm = /^mode:(.+)$/.exec(s);
+    if (mm) { if (!merged.modes.some((x) => x.id === mm[1])) out.push(s); continue; }
+    const ml = /^material:(.+)$/.exec(s);
+    if (ml) { if (!existsSync(join(materialsDirOf(dataRoot), ml[1] + '.json'))) out.push(s); continue; }
+    out.push(s);
+  }
+  return out;
+}
+
+function quarantinePack(dataRoot, filePath, fileName) {
+  try {
+    const dir = join(interviewCacheDirOf(dataRoot), 'quarantine');
+    mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dst = join(dir, `${stamp}-${fileName.replace(/[^A-Za-z0-9._-]/g, '_')}`);
+    copyFileSync(filePath, dst);
+    return dst;
+  } catch { return ''; }
+}
+
+function recordDeletions(dataRoot, fileName, entries) {
+  try {
+    const dir = join(interviewCacheDirOf(dataRoot), 'deletions');
+    mkdirSync(dir, { recursive: true });
+    const p = join(dir, `${Date.now()}-${fileName.replace(/[^A-Za-z0-9._-]/g, '_')}.json`);
+    writeFileSync(p, JSON.stringify({ at: new Date().toISOString(), file: fileName, entries }, null, 2) + '\n', 'utf8');
+    return p;
+  } catch { return ''; }
+}
+
+function saveBankSnapshot(dataRoot, bank) {
+  try {
+    const p = join(interviewCacheDirOf(dataRoot), 'question-bank.last-good.json');
+    const want = JSON.stringify(bank);
+    let cur = '';
+    try { cur = readFileSync(p, 'utf8'); } catch { /* 首次 */ }
+    if (cur.trim() === want) return true;
+    mkdirSync(dirname(p), { recursive: true });
+    const tmp = p + '.tmp-' + process.pid;
+    writeFileSync(tmp, want, 'utf8');
+    try { renameSync(tmp, p); } catch { writeFileSync(p, want, 'utf8'); try { unlinkSync(tmp); } catch { /* ignore */ } }
+    return true;
+  } catch { return false; }
+}
+
+function normalizeQuestionForMerge(q, catId, i) {
+  if (!q || typeof q !== 'object') return { id: `${str(catId)}-q${i + 1}`, text: str(q) };
+  const id = str(q.id) || `${str(catId)}-q${i + 1}`;
+  return { ...q, id };
+}
+
+/**
+ * v20：正式库缺失/损坏 → 上次有效快照 → 占位（placeholder=true 明确标识）；
+ * 增量包按题目稳定 ID 合并；空题组/半残包整包隔离并留副本；requires 缺依赖明确提示；
+ * 整组替换需显式 replace:true 并记录增删差异；显式删除走 removedQuestionIds 并留可恢复记录。
+ */
+export function loadQuestionBank(dataRoot) {
+  const officialPath = join(interviewRootOf(dataRoot), 'question-bank.json');
+  const snapPath = join(interviewCacheDirOf(dataRoot), 'question-bank.last-good.json');
+  const placeholderPath = join(EXT_DIR, 'interview', 'question-bank.placeholder.json');
+  let base = null, source = '', warning = '';
+  let offExists = false, offOk = false, offData = null;
+  try { offExists = existsSync(officialPath); } catch { /* ignore */ }
+  if (offExists) {
+    try { offData = JSON.parse(readFileSync(officialPath, 'utf8')); offOk = true; } catch { offOk = false; }
+  }
+  if (offOk && validBank(offData)) {
+    base = offData; source = 'secrets'; warning = '';
+    saveBankSnapshot(dataRoot, offData);
+  } else {
+    const why = !offExists ? '正式题库缺失' : (!offOk ? '正式题库 JSON 解析失败' : (offData && typeof offData === 'object' && Object.keys(offData).length === 0 ? '正式题库为空对象' : '正式题库格式不合法或为空题库'));
+    const snap = readJson(snapPath, null);
+    if (validBank(snap)) {
+      base = snap; source = 'snapshot'; warning = `${why}，已使用上次有效快照`;
+    } else {
+      const ph = readJson(placeholderPath, null);
+      if (validBank(ph)) {
+        base = ph; source = 'placeholder'; warning = `${why}，正在使用占位题库（非正式数据）`;
+      } else {
+        base = null; source = 'missing'; warning = `${why}，且无可用快照或占位题库`;
+      }
+    }
+  }
+  const merged = base
+    ? {
+      ...base,
+      categories: (base.categories || []).map((c) => ({ ...c, questions: (Array.isArray(c.questions) ? c.questions : []).map((q, i) => normalizeQuestionForMerge(q, c.id, i)) })),
+      modes: Array.isArray(base.modes) ? base.modes.map((m) => ({ ...m })) : [],
+    }
+    : { categories: [], modes: [], rules: [] };
+  if (!Array.isArray(merged.modes)) merged.modes = [];
+  if (!Array.isArray(merged.rules)) merged.rules = [];
+
+  // 补充题库：<dataRoot>/data/interview-bank/*.json，按文件名排序合并。
+  const dir = join(str(dataRoot) || DATA_ROOT_FALLBACK, 'data', 'interview-bank');
+  let names = [];
+  try { names = existsSync(dir) ? readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.json')).sort() : []; } catch { names = []; }
+  const diagnostics = [];
+  const warnings = [];
+  let extrasApplied = 0;
+  for (const n of names) {
+    const fp = join(dir, n);
+    let pack = null, parsed = true;
+    try { pack = JSON.parse(readFileSync(fp, 'utf8')); } catch { parsed = false; }
+    if (!parsed) {
+      const q = quarantinePack(dataRoot, fp, n);
+      diagnostics.push({ file: n, ok: false, field: '$', reason: 'JSON 解析失败', ...(q ? { quarantine: q } : {}) });
+      warnings.push(`增量 ${n} 已隔离：JSON 解析失败`);
+      continue;
+    }
+    const v = validateBankPack(pack);
+    if (!v.ok) {
+      const q = quarantinePack(dataRoot, fp, n);
+      diagnostics.push({ file: n, ok: false, field: v.field, reason: v.reason, ...(q ? { quarantine: q } : {}) });
+      warnings.push(`增量 ${n} 已隔离：${v.reason}（${v.field}）`);
+      continue;
+    }
+    const unmet = unmetRequiresOf(pack, merged, dataRoot);
+    if (unmet.length) {
+      diagnostics.push({ file: n, ok: false, field: 'requires', reason: '缺少依赖：' + unmet.join(', ') });
+      warnings.push(`增量 ${n} 未加载：缺少依赖 ${unmet.join(', ')}`);
+      continue;
+    }
+    for (const c of (Array.isArray(pack.categories) ? pack.categories : [])) {
+      const incoming = (Array.isArray(c.questions) ? c.questions : []).map((q) => ({ ...q, id: str(q.id) }));
+      const idx = merged.categories.findIndex((x) => x.id === c.id);
+      const existing = idx >= 0 ? merged.categories[idx] : null;
+      const beforeIds = existing ? existing.questions.map((q) => str(q.id)) : [];
+      const meta = { ...c };
+      delete meta.questions; delete meta.removedQuestionIds; delete meta.replace;
+      let nextCat;
+      if (c.replace === true) {
+        nextCat = { ...(existing || {}), ...meta, questions: incoming.map((q) => ({ ...q })) };
+        const afterIds = incoming.map((q) => q.id);
+        diagnostics.push({
+          file: n, ok: true, action: 'replace', categoryId: c.id,
+          diff: { added: afterIds.filter((id) => !beforeIds.includes(id)), removed: beforeIds.filter((id) => !afterIds.includes(id)) },
+        });
+      } else {
+        const list = existing ? existing.questions.map((q) => ({ ...q })) : [];
+        for (const q of incoming) {
+          const qi = list.findIndex((x) => str(x.id) === q.id);
+          if (qi >= 0) list[qi] = { ...list[qi], ...q }; else list.push({ ...q });
+        }
+        nextCat = { ...(existing || {}), ...meta, questions: list };
+        if (incoming.length) {
+          diagnostics.push({
+            file: n, ok: true, action: 'merge', categoryId: c.id,
+            diff: { added: incoming.filter((q) => !beforeIds.includes(q.id)).map((q) => q.id), updated: incoming.filter((q) => beforeIds.includes(q.id)).map((q) => q.id) },
+          });
+        }
+      }
+      const rm = Array.isArray(c.removedQuestionIds) ? c.removedQuestionIds.map(str).filter(Boolean) : [];
+      if (rm.length) {
+        const removedQs = [];
+        nextCat.questions = (nextCat.questions || []).filter((q) => { const hit = rm.includes(str(q.id)); if (hit) removedQs.push(q); return !hit; });
+        if (removedQs.length) {
+          const rec = recordDeletions(dataRoot, n, [{ categoryId: c.id, removed: removedQs }]);
+          diagnostics.push({ file: n, ok: true, action: 'remove', categoryId: c.id, removed: removedQs.map((q) => q.id), ...(rec ? { record: rec } : {}) });
+        } else {
+          diagnostics.push({ file: n, ok: true, action: 'remove', categoryId: c.id, removed: [], note: '指定题目不存在' });
+        }
+      }
+      if (idx >= 0) merged.categories[idx] = nextCat;
+      else if ((nextCat.questions || []).length) merged.categories.push(nextCat);
+    }
+    for (const m of (Array.isArray(pack.modes) ? pack.modes : [])) {
+      const id = str(m.id);
+      const mi = merged.modes.findIndex((x) => str(x.id) === id);
+      diagnostics.push({ file: n, ok: true, action: mi >= 0 ? 'mode-override' : 'mode-add', modeId: id });
+      if (mi >= 0) merged.modes[mi] = { ...m }; else merged.modes.push({ ...m });
+    }
+    extrasApplied += 1;
+  }
+  const finalWarning = [warning, ...warnings].filter(Boolean).join('；');
+  if (!merged.categories.length) {
+    return { data: { categories: [], rules: [] }, source: base ? source : 'invalid', path: officialPath, warning: finalWarning || '题库为空且无可用增量', extras: extrasApplied, diagnostics, placeholder: source === 'placeholder' };
+  }
+  return { data: merged, source, path: officialPath, warning: finalWarning, extras: extrasApplied, diagnostics, placeholder: source === 'placeholder' };
 }
 
 export function loadRubric(dataRoot, fileName = 'rubric.json') {
-  const r = loadContract(dataRoot, fileName, 'rubric.placeholder.json');
+  const name = str(fileName) || 'rubric.json';
+  let r;
+  if (name === 'rubric.json') {
+    r = loadContract(dataRoot, name, 'rubric.placeholder.json');
+  } else {
+    const official = join(interviewRootOf(dataRoot), name);
+    const j = readJson(official, null);
+    r = j && typeof j === 'object'
+      ? { data: j, source: 'secrets', path: official, warning: '' }
+      : { data: null, source: 'missing', path: official, warning: `模式所需的评分表 ${name} 不存在` };
+  }
   if (!validRubric(r.data)) {
-    return { data: { dimensions: [], levels: [] }, source: 'invalid', path: r.path, warning: '评分表格式不合法（需要 dimensions[].keywords[]）' };
+    return { data: { dimensions: [], levels: [] }, source: r.source === 'missing' ? 'missing' : 'invalid', path: r.path, warning: r.source === 'missing' ? r.warning : `评分表格式不合法（需要 dimensions[].keywords[]）` };
   }
   return r;
 }
@@ -397,54 +620,159 @@ function materialsDirOf(dataRoot) {
   return join(interviewRootOf(dataRoot), 'materials');
 }
 
-export function loadMaterials(dataRoot) {
+/**
+ * v20：资料题项统一校验（列表/详情/练习/复盘共用同一索引）。
+ * 可用题最低条件：稳定题目 ID（资料内唯一）、题干、答案、引用能在原文定位；
+ * 缺任意一项进入 dropped 并记原因，questionCount == items.length == 实际可出题数。
+ */
+function validateMaterialDoc(raw, file) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const fileBase = file.replace(/\.json$/i, '');
+  const baseId = str(raw.id) || fileBase;
+  const text = str(raw.text);
+  const title = str(raw.title) || baseId;
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const seen = new Set();
+  const items = [];
+  const dropped = [];
+  const normSource = normText(text);
+  for (let i = 0; i < rawItems.length; i++) {
+    const it = rawItems[i];
+    const reasons = [];
+    const iid = str(it && it.id);
+    if (!iid) reasons.push('缺少题目 ID');
+    else if (seen.has(iid)) reasons.push('题目 ID 重复');
+    if (!it || typeof it !== 'object' || !str(it.text)) reasons.push('缺少题干');
+    if (!it || typeof it !== 'object' || !str(it.answer)) reasons.push('缺少答案');
+    const quote = str(it && it.sourceQuote);
+    if (!quote) reasons.push('缺少引用');
+    else if (!normSource.includes(normText(quote))) reasons.push('引用无法在原文定位');
+    if (it && it.page !== undefined && it.page !== null && it.page !== '') {
+      const pg = String(it.page).trim();
+      if (!/^[0-9]{1,6}(?:\s*[-–~至]\s*[0-9]{1,6})?$/.test(pg)) reasons.push('页码格式非法');
+    }
+    if (reasons.length) { dropped.push({ index: i, id: iid, reasons }); continue; }
+    seen.add(iid);
+    items.push({
+      ...it,
+      id: iid,
+      topic: str(it.topic),
+      text: str(it.text),
+      answer: str(it.answer),
+      keywords: Array.isArray(it.keywords) ? it.keywords : [],
+      avoid: Array.isArray(it.avoid) ? it.avoid : [],
+      sourceQuote: quote,
+      correction: str(it.correction),
+      supplement: str(it.supplement),
+    });
+  }
+  const sig = createHash('sha1').update(JSON.stringify({ title, source: str(raw.source), text, items: items.map((x) => [x.id, x.text, x.answer, x.sourceQuote]) })).digest('hex');
+  return { baseId, file, fileBase, title, source: str(raw.source), text, items, total: rawItems.length, dropped, sig };
+}
+
+function materialReasonOf(doc) {
+  if (!doc) return '资料不可读';
+  if (!doc.items.length) {
+    if (!doc.total) return '资料里没有题目';
+    const first = doc.dropped[0];
+    return `共 ${doc.total} 题，0 题通过校验` + (first ? `（示例：第 ${first.index + 1} 题 ${first.reasons.join('、')}）` : '');
+  }
+  return doc.dropped.length ? `共 ${doc.total} 题，${doc.dropped.length} 题未通过校验` : '';
+}
+
+function sanitizeFileBase(s) {
+  return String(s || 'file').replace(/[^A-Za-z0-9_-]/g, '_') || 'file';
+}
+
+function buildMaterialIndex(dataRoot) {
   const dir = materialsDirOf(dataRoot);
   let names = [];
-  try { names = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.json')) : []; } catch { names = []; }
-  return names.map((f) => {
+  try { names = existsSync(dir) ? readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.json')).sort() : []; } catch { names = []; }
+  const docs = [];
+  const diagnostics = [];
+  for (const f of names) {
     const raw = readJson(join(dir, f), null);
-    if (!raw || typeof raw !== 'object') return null;
-    const id = str(raw.id) || f.replace(/\.json$/i, '');
-    const items = Array.isArray(raw.items) ? raw.items : [];
-    const grounded = items.filter((it) => {
-      const quote = normText(it && it.sourceQuote);
-      return quote && normText(raw.text).includes(quote) && str(it.text);
-    }).length;
-    return {
-      id,
-      title: str(raw.title) || id,
-      source: str(raw.source),
-      questionCount: grounded,
-      total: items.length,
-    };
-  }).filter(Boolean);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      diagnostics.push({ file: f, ok: false, reason: 'JSON 损坏或不是对象' });
+      continue;
+    }
+    const doc = validateMaterialDoc(raw, f);
+    if (doc) docs.push(doc);
+  }
+  const groups = new Map();
+  for (const d of docs) {
+    const arr = groups.get(d.baseId) || [];
+    arr.push(d);
+    groups.set(d.baseId, arr);
+  }
+  const entries = [];
+  const keys = new Map(); // key -> {doc, key} | {ambiguous:true, baseId, candidates}
+  for (const [baseId, group] of groups) {
+    const sigs = new Set(group.map((d) => d.sig));
+    if (group.length === 1 || sigs.size === 1) {
+      const d = group[0];
+      entries.push({
+        id: baseId, baseId, title: d.title, source: d.source, file: d.file,
+        files: group.map((g) => g.file), conflict: false,
+        questionCount: d.items.length, total: d.total, usable: d.items.length > 0,
+        ...(d.items.length ? {} : { reason: materialReasonOf(d) }),
+      });
+      keys.set(baseId, { doc: d, key: baseId });
+    } else {
+      const candidates = [];
+      for (const d of group) {
+        const key = `${baseId}@${sanitizeFileBase(d.fileBase)}`;
+        candidates.push(key);
+        entries.push({
+          id: key, baseId, title: d.title, source: d.source, file: d.file,
+          files: group.map((g) => g.file), conflict: true,
+          questionCount: d.items.length, total: d.total, usable: d.items.length > 0,
+          ...(d.items.length ? {} : { reason: materialReasonOf(d) }),
+        });
+        keys.set(key, { doc: d, key });
+      }
+      keys.set('!' + baseId, { ambiguous: true, baseId, candidates });
+    }
+  }
+  return { dir, entries, keys, diagnostics };
+}
+
+export function loadMaterials(dataRoot) {
+  const idx = buildMaterialIndex(dataRoot);
+  return idx.entries.slice().sort((a, b) => String(a.title).localeCompare(String(b.title), 'zh') || String(a.id).localeCompare(String(b.id)));
+}
+
+/** 统一解析资料选择：显式 key / 无歧义 id → 可用资料；歧义/失效/无可用题 → 可恢复错误，绝不按遍历顺序猜。 */
+export function resolveMaterial(dataRoot, id) {
+  const want = str(id);
+  const idx = buildMaterialIndex(dataRoot);
+  const usableKeys = idx.entries.filter((e) => e.usable).map((e) => e.id);
+  if (!want) return { ok: false, code: 'MATERIAL_NOT_FOUND', message: '未指定资料', candidates: usableKeys };
+  const amb = idx.keys.get('!' + want);
+  if (amb && amb.ambiguous) {
+    return { ok: false, code: 'MATERIAL_CONFLICT', message: `资料「${want}」存在多份不同来源：${amb.candidates.join(' / ')}，请明确选择来源`, candidates: amb.candidates };
+  }
+  const hit = idx.keys.get(want);
+  if (!hit) {
+    return { ok: false, code: 'MATERIAL_NOT_FOUND', message: `没有「${want}」这份资料。可用：${usableKeys.join(' / ') || '（暂无）'}`, candidates: usableKeys };
+  }
+  const doc = hit.doc;
+  if (!doc.items.length) {
+    return { ok: false, code: 'MATERIAL_UNUSABLE', message: `资料「${doc.title}」没有可用题（${materialReasonOf(doc)}）`, candidates: usableKeys };
+  }
+  return {
+    ok: true, key: hit.key,
+    material: {
+      id: hit.key, title: doc.title, source: doc.source, text: doc.text,
+      file: doc.file, baseId: doc.baseId,
+      items: doc.items.map((it) => ({ ...it, source: `${doc.title}${it.topic ? ` · ${it.topic}` : ''}` })),
+    },
+  };
 }
 
 export function loadMaterial(dataRoot, id) {
-  const want = str(id);
-  if (!want) return null;
-  const dir = materialsDirOf(dataRoot);
-  let names = [];
-  try { names = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.json')) : []; } catch { names = []; }
-  for (const f of names) {
-    const raw = readJson(join(dir, f), null);
-    if (!raw || typeof raw !== 'object') continue;
-    const mid = str(raw.id) || f.replace(/\.json$/i, '');
-    if (mid !== want) continue;
-    const text = str(raw.text);
-    const title = str(raw.title) || mid;
-    const items = (Array.isArray(raw.items) ? raw.items : []).filter((it) => {
-      const quote = str(it && it.sourceQuote);
-      return quote && normText(text).includes(normText(quote)) && str(it.text);
-    }).map((it) => ({
-      ...it,
-      id: str(it.id),
-      source: `${title}${it.topic ? ` · ${str(it.topic)}` : ''}`,
-    }));
-    if (!items.length) continue;
-    return { id: mid, title, source: str(raw.source), text, items };
-  }
-  return null;
+  const r = resolveMaterial(dataRoot, id);
+  return r.ok ? r.material : null;
 }
 
 // ── 评分（纯函数，不调模型）────────────────────────────────────────────
@@ -948,11 +1276,23 @@ export function createSession(dataRoot, opts = {}) {
     ? { data: { dimensions: [], levels: [] }, source: 'none', warning: '' }
     : loadRubric(dataRoot, mode.rubricFile);
   const templates = loadTemplates(dataRoot);
-  if (!bank.data.categories.length) throw new Error(bank.warning || '题库为空');
   if (mode.feedback !== 'verdict' && !rubric.data.dimensions.length) throw new Error(rubric.warning || '评分表为空');
 
-  // 问答式可以选一份资料包；没有资料时退回内置问答题库
-  const material = mode.feedback === 'verdict' ? loadMaterial(dataRoot, opts.materialId) : null;
+  // 问答式可以选一份资料包；显式选择的资料必须真实可用（不退回内置题库、不按遍历顺序猜）；
+  // 只有未指定 materialId 时才允许用内置问答题库（v20）。
+  let material = null;
+  const wantMaterial = str(opts.materialId);
+  if (mode.feedback === 'verdict' && wantMaterial) {
+    const picked = resolveMaterial(dataRoot, wantMaterial);
+    if (!picked.ok) {
+      const err = new Error(picked.message);
+      err.code = picked.code;
+      err.known = picked.candidates || [];
+      throw err;
+    }
+    material = picked.material;
+  }
+  if (!material && !bank.data.categories.length) throw new Error(bank.warning || '题库为空');
   const queue = buildQueue(bank.data, mode, material);
   if (!queue.length) throw new Error('题库里没有可用题目');
   cleanupSessions(dataRoot);

@@ -116,9 +116,33 @@ export class PrefsStore {
     getSessionId(sessionKey) {
         return this.sessionIds.get(sessionKey);
     }
+    /**
+     * v22：确认式设置 sessionId —— 先写盘，成功才保留内存值；失败回滚内存并返回 false。
+     * （同一进程内所有 key 共用一份偏好文件，write() 总是序列化当前完整 Map，不会丢其他 key 的更新。）
+     */
     setSessionId(sessionKey, sessionId) {
+        const had = this.sessionIds.has(sessionKey);
+        const prev = this.sessionIds.get(sessionKey);
         this.sessionIds.set(sessionKey, sessionId);
-        this.write();
+        const ok = this.write();
+        if (!ok) {
+            if (had) this.sessionIds.set(sessionKey, prev);
+            else this.sessionIds.delete(sessionKey);
+        }
+        return ok;
+    }
+    /**
+     * v22：带期望旧值的 sessionId 提交。只有当前映射仍等于 expectOld 时才尝试写盘；
+     * 写失败保留旧映射与磁盘一致；返回 {ok, current}。
+     */
+    commitSessionId(sessionKey, sessionId, expectOld) {
+        const cur = this.sessionIds.get(sessionKey);
+        if (expectOld !== undefined && cur !== expectOld) {
+            return { ok: false, error: 'session-id-changed', current: cur };
+        }
+        const ok = this.setSessionId(sessionKey, sessionId);
+        if (!ok) return { ok: false, error: 'prefs-write-failed', current: this.sessionIds.get(sessionKey) };
+        return { ok: true, current: sessionId };
     }
     clearSessionId(sessionKey) {
         const deleted = this.sessionIds.delete(sessionKey);
@@ -218,6 +242,7 @@ export class PrefsStore {
             };
             // 2026-09-06 (PR #41): 原子写入 —— 先写 .tmp 再 renameSync 覆盖(同卷 rename 原子, OS 保证)。
             // 旧行为 writeFileSync 就地全量覆盖, 写盘瞬间进程被 kill → 留下半截 JSON, 下次 load 静默重置。
+            // v22：保留 .tmp 名称（既有故障注入依赖它），并明确返回成功/失败给调用者。
             const tmpPath = `${this.prefsPath}.tmp`;
             writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
             try {
@@ -232,9 +257,11 @@ export class PrefsStore {
                 catch { /* ignore */ }
                 throw renameErr;
             }
+            return true;
         }
         catch (err) {
             this.debugLog?.(`writePrefs failed: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
         }
     }
 }

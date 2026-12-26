@@ -32,6 +32,7 @@ import { synthesize } from '../lib/tts-core.mjs';
 import { toLocalFull } from '../lib/timefmt.mjs';
 import { createModuleGate } from '../lib/module-gate.mjs';
 import * as face from '../lib/face-core.mjs';
+import { serveAnimMedia } from '../lib/pet-media.mjs';
 
 const BASE = '/api/qqbot-settings/interview';
 const FILE_DIR = dirname(fileURLToPath(import.meta.url));                 // …/.qqbot-extensions/hooks
@@ -878,26 +879,21 @@ function mount(ctx, gen = GENERATION) {
     catch (e) { logWarn('[interview] 注册路由失败', path, String((e && e.message) || e)); }
   };
 
-  // 桌宠路由未挂载时，面试仍可独立读取登记的本机动作。手机沿用原素材代理。
+  // 桌宠路由未挂载时的只读预览备用路径。v19：只读白名单与 form 目录解析统一到 pet-media，
+  // 本机与手机网桥都能命中（此前 companionRemote 直接跳过，手机备用路径必然失败）。
   reg(`${BASE}/portrait`, async (req, res) => {
     try {
-      if (!req.companionRemote && req.method === 'GET') {
-        const q = new URL(req.url, 'http://localhost').searchParams;
-        const form = q.get('form');
-        const { FORMS, animSourcePath } = await import('../lib/pet-anim.mjs');
-        const anim = ['xiaolan','muu'].includes(form) && FORMS[form].anims.find(a => a.name === q.get('name'));
-        const file = anim && animSourcePath(anim.name);
-        if (file) {
-          const { readFile } = await import('node:fs/promises');
-          const bytes = await readFile(file);
-          if (bytes.subarray(0,4).toString('hex') === '1a45dfa3') {
-            res.writeHead(200, {'content-type':'video/webm','content-length':bytes.length,'cache-control':'private, max-age=60'});
-            return res.end(bytes);
-          }
-        }
+      const q = new URL(req.url, 'http://localhost').searchParams;
+      const r = await serveAnimMedia(req, res, { form: q.get('form'), name: q.get('name') });
+      if (r.served) return;
+      if (!res.headersSent) {
+        const b = Buffer.from(JSON.stringify({ ok: false, reason: r.reason || 'missing-file', message: r.message || '预览素材不存在' }), 'utf8');
+        res.writeHead(r.status || 404, { 'content-type': 'application/json; charset=utf-8', 'content-length': b.length, 'cache-control': 'no-store' });
+        res.end(b);
       }
-    } catch {}
-    res.writeHead(404); res.end();
+    } catch {
+      try { if (!res.headersSent) { res.writeHead(404); res.end(); } } catch {}
+    }
   });
   reg(`${BASE}`, (req, res) => {
     try {

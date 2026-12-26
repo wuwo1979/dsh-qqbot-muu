@@ -94,8 +94,8 @@ const CFG = {
     sessionRotateMode: 'auto',
     sessionRotateWindow: 12,
     sessionRotateTaskScore: 3,
-    sessionRotateTaskTurns: 250,
-    sessionRotateChatTurns: 1000,
+    sessionRotateTaskTurns: 700,
+    sessionRotateChatTurns: 1100,
     sessionRotateTaskTokens: 60000,
     sessionRotateChatTokens: 100000,
     maxTurnsPerSession: 60,
@@ -159,28 +159,40 @@ async function runCase(name, { key = 'group:p1', agent, turns, idleMs, cfg = CFG
     const r249 = await runCase('任务型 249 轮（差 1 轮）', { agent: agentOf(TASK_MSGS, 6), turns: 249, idleMs: 10 * 60 * 1000 });
     ok(r249.rotated === false && r249.reason === 'below-threshold', '任务型 249 轮不换', 'reason=' + r249.reason);
 
-    const r250 = await runCase('任务型 250 轮 + 空闲 10 分钟', { key: 'group:t250', agent: agentOf(TASK_MSGS, 6), turns: 250, idleMs: 10 * 60 * 1000 });
-    ok(r250.rotated === true, '任务型 250 轮真换档', 'scenario=' + r250.scenario);
-    const st250 = JSON.parse(readFileSync(turnsPathOf(rootA, 'group:t250'), 'utf8'));
+    // v21：默认 pressure-first —— 低占用时轮数不单独触发换档（旧“到轮数就换”的反例保留如下）
+    const r250 = await runCase('任务型 250 轮 + 空闲 10 分钟（默认 pressure-first）', { key: 'group:t250', agent: agentOf(TASK_MSGS, 6), turns: 250, idleMs: 10 * 60 * 1000 });
+    ok(r250.rotated === false && r250.reason === 'below-threshold', 'v21 默认低占用 250 轮不换档（轮数只作提醒/样本门槛）', 'reason=' + r250.reason);
+
+    // 显式硬上限模式：sessionRotateStrictTurns=true 时才按 maxTurns 换档
+    const strictCfg = { ...CFG, sessionRotateStrictTurns: true };
+    const r250s = await runCase('任务型 700 轮 + 空闲（显式硬上限）', { key: 'group:t250s', agent: agentOf(TASK_MSGS, 6), turns: 700, idleMs: 10 * 60 * 1000, cfg: strictCfg });
+    ok(r250s.rotated === true && r250s.strictTurns === true, '显式硬上限：任务型 700 轮真换档', 'scenario=' + r250s.scenario);
+    const st250 = JSON.parse(readFileSync(turnsPathOf(rootA, 'group:t250s'), 'utf8'));
     ok(st250.turns === 0 && st250.sid === 'sess-B', '换档后计数归零、sid 指新档', 'turns=' + st250.turns + ' sid=' + st250.sid);
     ok(String(st250.pendingIntro ?? '').includes('上一段要点'), '新会话首条带「上一段要点」');
     ok(String(st250.pendingIntro ?? '').includes('session-rotate.js'), '任务型首条带文件路径锚点', clip(st250.pendingIntro, 100));
     ok(String(st250.pendingIntro ?? '').includes('在改换档阈值'), '任务型首条保留摘要主体', clip(st250.pendingIntro, 60));
 
-    const r250hot = await runCase('任务型 250 轮 + 刚说过话(不空闲)', { key: 'group:t250hot', agent: agentOf(TASK_MSGS, 6), turns: 250, idleMs: 30 * 1000 });
+    const r250hot = await runCase('任务型 700 轮 + 刚说过话(不空闲、显式硬上限)', { key: 'group:t250hot', agent: agentOf(TASK_MSGS, 6), turns: 700, idleMs: 30 * 1000, cfg: strictCfg });
     ok(r250hot.rotated === false && r250hot.reason === 'not-idle', '刚说完话不打断', 'reason=' + r250hot.reason);
 
-    const c999 = await runCase('闲聊型 999 轮', { agent: agentOf(CHAT_MSGS, 0), turns: 999, idleMs: 10 * 60 * 1000 });
+    const c999 = await runCase('闲聊型 999 轮（默认）', { agent: agentOf(CHAT_MSGS, 0), turns: 999, idleMs: 10 * 60 * 1000 });
     ok(c999.rotated === false && c999.reason === 'below-threshold', '闲聊型 999 轮还不换', 'maxTurns=' + c999.maxTurns);
 
-    const c1000 = await runCase('闲聊型 1000 轮 + 空闲', { key: 'group:c1000', agent: agentOf(CHAT_MSGS, 0), turns: 1000, idleMs: 10 * 60 * 1000 });
-    ok(c1000.rotated === true, '闲聊型 1000 轮才换', 'scenario=' + c1000.scenario);
+    const c1000 = await runCase('闲聊型 1000 轮 + 空闲（默认 pressure-first）', { key: 'group:c1000', agent: agentOf(CHAT_MSGS, 0), turns: 1000, idleMs: 10 * 60 * 1000 });
+    ok(c1000.rotated === false && c1000.reason === 'below-threshold', 'v21 默认低占用 1000 轮不换档', 'reason=' + c1000.reason);
+
+    const c1000s = await runCase('闲聊型 1100 轮 + 空闲（显式硬上限）', { key: 'group:c1000s', agent: agentOf(CHAT_MSGS, 0), turns: 1100, idleMs: 10 * 60 * 1000, cfg: strictCfg });
+    ok(c1000s.rotated === true && c1000s.strictTurns === true, '显式硬上限：闲聊型 1100 轮才换', 'scenario=' + c1000s.scenario);
 
     const forcedChat = await runCase('强制 chat：任务会话 300 轮', { agent: agentOf(TASK_MSGS, 6), turns: 300, idleMs: 10 * 60 * 1000, cfg: { ...CFG, sessionRotateMode: 'chat' } });
     ok(forcedChat.rotated === false, '强制 chat 时任务会话 300 轮不换', 'maxTurns=' + forcedChat.maxTurns);
 
-    const forcedTask = await runCase('强制 task：闲聊会话 250 轮', { agent: agentOf(CHAT_MSGS, 0), turns: 250, idleMs: 10 * 60 * 1000, cfg: { ...CFG, sessionRotateMode: 'task' } });
-    ok(forcedTask.rotated === true, '强制 task 时闲聊会话 250 轮就换', 'maxTurns=' + forcedTask.maxTurns);
+    const forcedTask = await runCase('强制 task：闲聊会话 250 轮（默认）', { agent: agentOf(CHAT_MSGS, 0), turns: 250, idleMs: 10 * 60 * 1000, cfg: { ...CFG, sessionRotateMode: 'task' } });
+    ok(forcedTask.rotated === false, 'v21 默认：强制 task 但低占用 250 轮也不换', 'reason=' + forcedTask.reason);
+
+    const forcedTaskStrict = await runCase('强制 task：闲聊会话 700 轮（显式硬上限）', { key: 'group:ft250s', agent: agentOf(CHAT_MSGS, 0), turns: 700, idleMs: 10 * 60 * 1000, cfg: { ...CFG, sessionRotateMode: 'task', sessionRotateStrictTurns: true } });
+    ok(forcedTaskStrict.rotated === true, '显式硬上限：强制 task 时闲聊会话 700 轮就换', 'maxTurns=' + forcedTaskStrict.maxTurns);
 
 
     // bumpTurns 是轮数唯一写入点

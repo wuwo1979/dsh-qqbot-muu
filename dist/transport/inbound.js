@@ -11,7 +11,7 @@ import { formatSenderName, formatHistorySenderName } from '../shared/sender-labe
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { MK, QUOTE_BEGIN_ALL, QUOTE_END_ALL, findFirstMarker, findLastMarker, escapeBlockMarkers, stripBlockMarkers } from './markers.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
-import { takePendingIntro } from '../features/session-rotate.js';
+import { claimPendingIntro, consumePendingIntro } from '../features/session-rotate.js';
 import { registerMsgIndex } from './msg-index.js';
 import { createValueScorer, appendScoreLog, OTHER_MENTION_PENALTY } from '../features/value-score.js';
 import { getStickerStore, computeDHash } from '../features/sticker-store.js';
@@ -185,11 +185,11 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         const _imgUrls = [];
         for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
             const _u = String(_a?.url ?? '').trim();
-            const _ct = String(_a?.content_type ?? '').toLowerCase();
+            const _ct = String(_a?.content_type || _a?.contentType || _a?.type || '').toLowerCase();
             if (_u && /image/.test(_ct) && !_imgUrls.includes(_u))
                 _imgUrls.push(_u);
         }
-        const _first = _imgUrls[0];
+        const _first = config.localModel?.attachmentPassthrough?.image === false ? undefined : _imgUrls[0];
         if (_first && !lookupImagePath(_first, logger)) {
             const _store = getStickerStore(stickerDirOf(config));
             let _buf = await fetchImageBuffer(_first);
@@ -376,21 +376,40 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     // ── 提交 B：会话轮换后的「上一段要点」前置（默认关，sessionRotate=true 才会有内容）──
     //   轮换是在 getOrCreate 里发生的，这里拿到的 record 已经是新档 → 首条消息带上前缀，
     //   让新会话开局就知道上一段聊了什么、有哪些相关记忆。取走即清，绝不会重复注入。
+    let _introClaim = null;
+    let _introSessionKey = '';
     if (config.sessionRotate === true) {
         try {
-            const _intro = takePendingIntro({
+            _introSessionKey = manager.sessionKey(scope, peerId);
+            _introClaim = claimPendingIntro({
                 dataRoot: dataRootOf(config),
-                sessionKey: manager.sessionKey(scope, peerId),
+                sessionKey: _introSessionKey,
+                sid: record.sessionId,
             });
-            if (_intro) {
-                agentBody = _intro + '\n\n' + agentBody;
-                traceContextless('[rotate] 已给新会话首条消息加前缀: ' + _intro.length + ' 字');
+            if (_introClaim?.intro) {
+                agentBody = _introClaim.intro + '\n\n' + agentBody;
+                traceContextless('[rotate] 已给新会话首条消息加前缀(待接收确认): ' + _introClaim.intro.length + ' 字');
             }
         }
         catch (err) {
             logger.debug(`[rotate] intro 注入失败(忽略): ${err instanceof Error ? err.message : String(err)}`);
         }
     }
+    // v22：只在消息被宿主确认接收（followup / append / 入队）后消费；失败保留待下次安全入站恢复
+    const consumeIntro = () => {
+        if (!_introClaim || !_introSessionKey)
+            return false;
+        try {
+            const done = consumePendingIntro({
+                dataRoot: dataRootOf(config), sessionKey: _introSessionKey,
+                sid: record.sessionId, claim: _introClaim.claim,
+            });
+            if (done)
+                _introClaim = null;
+            return done;
+        }
+        catch { return false; }
+    };
     let content = [{ type: 'text', text: agentBody }];
     let message = createUserMessage({
         content,
@@ -491,18 +510,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 //   B) 注入提示: 已收藏过/新图 —— ⚠️ 实测 QQ 的 fileid **也会变**(2026-09-13 主人重发同图暴露,
                 //      两次 fileid 只有前 40 字符相同) → 唯一恒定的是**图片字节哈希**(库 id = sha1 前 12 位),
                 //      所以预检 = 下载到临时文件 → sha1 → 查库 → 用完删。
-                // 图片 URL 收集(2026-09-13 主人三次实测后定稿): 不再按格式逐种匹配 —— 附件/正文/历史/合并转发
-                // 各有各的写法, 直接**认 QQ 多媒体 URL 特征**(multimedia.nt.qq.com.cn/download?...fileid=)最稳。
                 const imgUrls = [];
-                const collectImg = (text) => {
-                    const re = /https:\/\/multimedia\.nt\.qq\.com\.cn\/download\?[^\s\]）)]+/g;
-                    let m;
-                    while ((m = re.exec(text)) !== null) {
-                        const u = m[0];
-                        if (!imgUrls.includes(u))
-                            imgUrls.push(u);
-                    }
-                };
                 /**
                  * 附件按**类型**归类（2026-09-15 主人："视频和文件不算是图片，为什么也默认唤醒了？"）。
                  *
@@ -515,27 +523,20 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 for (const a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
                     const at = a;
                     const u = String(at?.url ?? '').trim();
-                    const ct = String(at?.content_type ?? '').toLowerCase();
+                    const ct = String(at?.content_type || at?.contentType || at?.type || '').toLowerCase();
                     if (/image/.test(ct))
                         attKinds.image = true;
                     else if (/video/.test(ct))
                         attKinds.video = true;
                     else if (/voice|audio|record|amr|silk/.test(ct))
                         attKinds.voice = true;
-                    else if (/file/.test(ct))
+                    else if (ct || at?.filename || at?.fileName)
                         attKinds.file = true;
                     if (u && /image/.test(ct) && !imgUrls.includes(u))
                         imgUrls.push(u);
                 }
-                // ② 当前消息正文(合并转发/引用会把图写在文本里) —— 文本里认不出类型，按"图片"处理（历史行为）
-                collectImg(String(msg.content || ''));
-                // ③ 历史里(聚合把图算进 history 时)
-                for (const h of (Array.isArray(mwState.history) ? mwState.history : [])) {
-                    collectImg(String(h?.content ?? ''));
-                }
-                if (imgUrls.length > 0)
-                    attKinds.image = true;
-                const firstImg = imgUrls[0] || '';
+                // 不从历史/引用/转发中的通用 CDN 链接推断图片类型或启动新下载。
+                const firstImg = config.localModel?.attachmentPassthrough?.image === false ? '' : (imgUrls[0] || '');
                 let libItem;
                 if (firstImg) {
                     // 内容哈希预检(2026-09-13 改): 直接 https 拿 Buffer → sha1(精确) → 不中再 dHash(容错) → 查库。
@@ -913,6 +914,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                             try {
                                 sess.append('user/message', message, { surfaceOp: 'append' });
                                 appended = true;
+                                consumeIntro();
                             }
                             catch (err) {
                                 logger.warn(`[价值评分] 低分 append 失败(仍然不唤醒): ${err instanceof Error ? err.message : String(err)}`);
@@ -991,6 +993,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 }
                 record.lastInboundAt = Date.now();
                 sess.append('user/message', message, { surfaceOp: 'append' });
+                consumeIntro();
                 logger.debug(`[nothink] 已 append(不唤醒): key=${scope}:${peerId}`);
                 // append 后同样清群历史缓存: 避免下次真人触发时把这段再打包一遍(上下文不重复)
                 if (scope === 'group') {
@@ -1017,6 +1020,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         record.lastInboundAt = Date.now();
         record.turnActive = true;
         record.agent.followup(message);
+        consumeIntro();
         logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
         return;
     }
@@ -1069,6 +1073,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             logger,
         });
         if (_qres === 'queued' || _qres === 'dup') {
+            consumeIntro();
             if (scope === 'group') {
                 clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
             }
@@ -1082,6 +1087,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
     record.turnActive = true;
     record.agent.followup(message);
+    consumeIntro();
     logger.debug(`→ followup sent: key=${scope}:${peerId}`);
     // 群消息回复后清空历史缓存（避免下次 @ 时重复组包，对齐 openclaw-qqbot dispatch）
     if (scope === 'group') {
@@ -1553,7 +1559,8 @@ function buildDynamicCtx(msg, downloaded) {
     //   好处: ① AI 能分清哪个 URL 是图/视频/语音(旧的纯 URL 汇总行做不到, 主人已指出);
     //        ② dock 认类型前缀 → 图片直显、视频可播、语音可放;
     //        ③ 语音的 ASR 转录在 Layer 1 的 `[Voice message] 文本` 里, 此处只给 URL(不重复)。
-    for (const att of msg.attachments) {
+    for (let _i = 0; _i < msg.attachments.length; _i++) {
+        const att = msg.attachments[_i];
         const kind = inferMediaKind(att);
         // 元信息(文件名 + 图片尺寸 / 文件大小)并入同一行 —— Layer 1 因此不必再重复描述一遍附件。
         const dim = kind === 'image' && att.width && att.height ? `(${att.width}×${att.height})` : '';
@@ -1561,11 +1568,25 @@ function buildDynamicCtx(msg, downloaded) {
         const meta = [att.filename, dim, size].filter(Boolean).join(' ');
         const head = meta ? `${meta} ` : '';
         if (kind === 'file') {
-            // 文件: 有本地落盘路径就给路径(便于 AI 直接读盘), 否则回退原始 URL。
-            const d = downloaded.find(x => x.filename === att.filename);
-            const target = d?.displayPath ?? att.url;
-            if (target)
-                lines.push(`- File: ${head}→ ${target}`);
+            // v23：只按「本次下载结果」的附件序号（同序回退索引）归属；禁止凭文件名找旧文件，
+            //   也禁止在未下载/超限/失败时回退原始临时 URL 让模型绕过限制。
+            let d = downloaded.find((x) => x && x.index === _i);
+            if (!d && downloaded.length === msg.attachments.length)
+                d = downloaded[_i];
+            if (!d || d.status === 'skipped') {
+                lines.push(`- File: ${head}→ 未读取（未下载或已跳过，不能当作已读文件）`);
+                continue;
+            }
+            if (d.status === 'too_large' || d.status === 'failed') {
+                lines.push(`- File: ${head}→ ${d.reason || (d.status === 'too_large' ? '文件超过大小限制，尚未读取' : '附件下载失败，尚未读取')}`);
+                continue;
+            }
+            if (d.displayPath && d.status !== 'too_large' && d.status !== 'failed') {
+                lines.push(`- File: ${head}→ ${d.displayPath}`);
+            }
+            else {
+                lines.push(`- File: ${head}→ 未读取（未下载或已跳过，不能当作已读文件）`);
+            }
             continue;
         }
         if (!att.url)

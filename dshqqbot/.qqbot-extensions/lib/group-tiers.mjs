@@ -204,7 +204,7 @@ export function setPersonTier(dataRoot, ids = [], tier = 'priority') {
   const list = normList(ids).map((x) => String(x).replace(/^c2c:/, ''));
   const pri = normList(t.priorityPeople);
   const next = tier === 'clear'
-    ? pri.filter((x) => !list.includes(x))
+    ? pri.filter((x) => !list.includes(x.replace(/^c2c:/, '')))
     : normList([...pri, ...list]);
   return saveGroupTiers(dataRoot, { ...t, priorityPeople: next });
 }

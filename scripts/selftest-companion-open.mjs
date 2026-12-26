@@ -192,7 +192,11 @@ try {
     r = await fetch(base + '/api/qqbot-settings/companion/link', { method: 'POST', headers: { cookie }, body: '{"kind":"companion"}' });
     ok('远程不能调用发链接接口', r.status === 403);
     r = await fetch(base + '/api/qqbot-settings/interview/queary', { headers: { cookie } });
-    ok('不在白名单的 interview 子路径无 handler → 404', r.status === 404);
+    ok('未登记的 interview 子路径默认拒绝 → 403', r.status === 403, r.status);
+    r = await fetch(base + '/api/qqbot-settings/interview/model', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' });
+    ok('手机持链者不能切模型（/interview/model）', r.status === 403, r.status);
+    r = await fetch(base + '/api/qqbot-settings/interview/review/dm', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' });
+    ok('手机持链者不能复盘私发（/interview/review/dm）', r.status === 403, r.status);
     r = await fetch(base + '/api/qqbot-settings/interview/face?x=1', { headers: { cookie } });
     ok('转发面聊页面并保留查询串', r.status === 200 && /face-page/.test(await r.text()));
     r = await fetch(base + '/api/qqbot-settings/interview/face/chat', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{"text":"hi"}' });

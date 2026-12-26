@@ -137,8 +137,8 @@ export function treeVersion(entryAbs) {
                     if (!hit) continue;
                     target = hit;
                 }
-                if (!target.toLowerCase().startsWith(rootDir.toLowerCase())) continue;  // 出树的不管
-                if (target.includes('node_modules')) continue;
+                if (!target.startsWith(join(rootDir, '/'))) continue;  // 出树的不管
+                if (target.slice(rootDir.length).split(/[\\/]/).includes('node_modules')) continue;
                 const h = sha1Of(target);
                 if (!h) continue;
                 // 统一成 loader 侧的比较格式: 正斜杠 + 去盘符前导斜杠。
@@ -158,62 +158,49 @@ export function treeVersion(entryAbs) {
         return fileVersion(entryAbs);
     }
 }
-/**
- * 依赖 URL 版本注入钩子(ESM loader)。
- *
- * 只在**确有登记过的依赖**上加 `?v=<内容哈希>`, 其余(包括 node_modules、宿主自己的
- * 大量模块)原样返回, 所以对启动开销的影响是"查一次 Map"。
- * 用 `module.register` 注册; 拿不到(旧 Node / 已被占用)就**静默降级**为
- * "只按入口指纹失效" —— 那仍然覆盖同时间戳替换入口, 只是改 lib 后要等入口也变。
- */
+// 只处理扩展内相对 ESM。按子树指纹复用共享依赖，避免不同工具各建一份单例。
 const DEP_LOADER_SRC = [
-    'import { readFileSync } from "node:fs";',
-    'import { createHash } from "node:crypto";',
-    'let watched = new Set();',
-    'export function initialize(data) { if (data && data.watched) watched = new Set(data.watched); }',
+    'let fingerprint;',
+    'export async function initialize(data) { fingerprint = (await import(data.source)).treeVersion; }',
     'function norm(u) {',
     '  let p = decodeURIComponent(u.pathname);',
     '  if (/^\\/[A-Za-z]:/.test(p)) p = p.slice(1);',
     '  p = p.replace(/\\\\/g, "/");',
     '  return process.platform === "win32" ? p.toLowerCase() : p;',
     '}',
-    'function hashOf(p) { try { return createHash("sha1").update(readFileSync(p)).digest("hex").slice(0, 16); } catch { return null; } }',
     'export async function resolve(spec, ctx, next) {',
     '  const r = await next(spec, ctx);',
     '  try {',
     '    if (!r || !r.url || !r.url.startsWith("file:") || r.url.includes("?v=")) return r;',
     '    const p = norm(new URL(r.url));',
-    '    if (!watched.has(p)) return r;',
-    '    const h = hashOf(p);',
+    '    const parent = new URL(ctx.parentURL);',
+    '    const v = parent.searchParams.get("v");',
+    '    const marker = "/.qqbot-extensions/";',
+    '    const from = norm(parent), at = from.lastIndexOf(marker);',
+    '    if (!v || at < 0 || !spec.startsWith(".") || !p.startsWith(from.slice(0,at+marker.length)) || p.slice(at).includes("/node_modules/") || !/\\.m?js$/.test(p)) return r;',
+    '    const h = fingerprint(p);',
     '    if (!h) return r;',
-    '    return { ...r, shortCircuit: true, url: r.url + "?v=" + h };',
+    '    const u = new URL(r.url); u.searchParams.set("v",h); return { ...r, shortCircuit: true, url:u.href };',
     '  } catch { return r; }',
     '}',
 ].join('\n');
 let _depLoaderReady = null;
-let _depLoaderOk = false;
-/**
- * 启动依赖版本注入钩子(幂等, 只注册一次)。
- * 传过去的是"要盯哪些文件"的路径集合, 哈希由 loader 线程自己算 ——
- * 跨线程只有这一次初始化, 之后每次解析都是纯本地计算, 不用同步 Map。
- */
-async function ensureDepLoader(watchedPaths) {
-    if (_depLoaderReady !== null) return _depLoaderOk;
+async function ensureDepLoader() {
+    if (_depLoaderReady !== null) return _depLoaderReady;
     _depLoaderReady = (async () => {
         try {
             const Module = await import('node:module');
             const register = Module.register || Module.default?.register;
             if (typeof register !== 'function') return false;
             const href = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(DEP_LOADER_SRC);
-            await register(href, import.meta.url, { data: { watched: [...watchedPaths] } });
+            await register(href, import.meta.url, { data: { source: import.meta.url } });
             return true;
         }
         catch {
             return false;   // 降级: 只按入口指纹失效
         }
     })();
-    _depLoaderOk = await _depLoaderReady;
-    return _depLoaderOk;
+    return _depLoaderReady;
 }
 /** 归一化为 SDK SlashCommand: 支持 default 导出 或 具名 name/handler */
 function normalizeModule(mod, file, logger) {
@@ -259,6 +246,7 @@ function normalizeModule(mod, file, logger) {
 export async function loadExtensionCommands(cwd, logger) {
     // ★ 2026-10-24：内置 commands 目录 + 所有扩展包的 commands/
     const base = cwd || process.cwd();
+    await ensureDepLoader();
     const hits = scanExtFiles(base, 'commands', ALLOWED_EXT);
     const out = [];
     for (const hit of hits) {
@@ -316,37 +304,32 @@ function normalizeToolModule(mod, file, logger) {
     }
 }
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
+const lastGoodTools = new Map();
 export async function loadExtensionTools(cwd, logger) {
     // ★ 2026-10-24：内置 tools 目录 + 所有扩展包的 tools/（cwd 实参 = 插件数据根 dataRoot）
     const base = cwd || process.cwd();
     const hits = scanExtFiles(base, 'tools', ALLOWED_EXT);
     const out = [];
-    // 先为每个入口算一次树指纹(顺带登记依赖路径), 再把依赖清单交给 loader 钩子。
-    // 必须在 import 之前完成: 钩子一旦注册就不能再改盯哪些文件。
-    const watched = new Set();
-    for (const hit of hits) {
-        treeVersion(hit.abs);
-    }
-    for (const k of _depHashByPath.keys()) watched.add(k);
-    if (watched.size) await ensureDepLoader(watched);
-    for (const hit of hits) {
-        const f = hit.name;
-        const abs = hit.abs;
+    await ensureDepLoader();
+    const current = new Map();
+    const previous = lastGoodTools.get(base);
+    for (const {name:f,abs} of hits) {
         try {
-            const url = pathToFileURL(abs).href + `?v=${treeVersion(abs)}`;
-            const mod = await import(url);
+            const version = treeVersion(abs);
+            const mod = await import(pathToFileURL(abs).href + '?v=' + version);
             const def = normalizeToolModule(mod, f, logger);
-            if (def) {
-                // 记录 mtime，供全局工具注册表判断是否需要热替换（同名工具不能永远命中旧缓存）。
-                def.mtime = Number(fileVersion(abs)) || 0;
-                out.push(def);
-                logger.info(`[ext-tool] 已加载扩展工具: ${f} → ${def.name}`);
-            }
-        }
-        catch (err) {
-            logger.warn(`[ext-tool] ${f} 加载失败(已跳过): ${err instanceof Error ? err.message : String(err)}`);
+            if (!def) throw Error('工具定义无效');
+            // 注册表用数值比较。取 52 位，避免 JS 整数精度丢失。
+            def.mtime = Number.parseInt(version.slice(0,13),16) || 0;
+            current.set(abs,def);
+            out.push(def);
+        } catch (err) {
+            const old = previous?.get(abs);
+            if (old) { current.set(abs,old); out.push(old); }
+            logger.warn(`[ext-tool] ${f} 加载失败(${old?'保留上一可用版本':'跳过'}): ${err instanceof Error?err.message:String(err)}`);
         }
     }
+    lastGoodTools.set(base,current);
     return out;
 }
 // ── botplay 自定义事件模块(2026-10-05) ─────────────────────────────────

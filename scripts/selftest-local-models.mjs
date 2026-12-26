@@ -420,10 +420,21 @@ console.log('\n[15] Strata 分支：必须自动关思考，空 content 报错')
     const bodies = [];
     let mode = 'ok';
     const strataSrv = http.createServer((req, res) => {
+        // 就绪探针：先确认随机端口已真正能应答，避免把绑定竞态/机器卡顿误记成被测代码超时
+        if (req.method === 'GET' && req.url === '/__ready') {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('ok');
+            return;
+        }
         let raw = '';
         req.on('data', (c) => { raw += c; });
         req.on('end', () => {
-            bodies.push({ url: req.url, body: raw ? JSON.parse(raw) : null });
+            // v20：假后端与用例共用一个事件循环；机器负载高时定时器阶段会先于 poll 阶段触发，
+            // 3s 的 abort 会把已经到达 socket 的响应掐掉（v19 全量里 12 项级联失败即此）。
+            // 这里把功能断言用的超时放宽到 15s（断言一条不降），并打印请求耗时便于定位。
+            let body = null;
+            try { body = raw ? JSON.parse(raw) : null; } catch (e) { body = { __parseError: String(e), raw: raw.slice(0, 120) }; }
+            bodies.push({ url: req.url, body });
             res.writeHead(200, { 'content-type': 'application/json' });
             if (mode === 'empty') {
                 res.end(JSON.stringify({ model: 'qwen3.6-35b-a3b-ud-q4_k_xl', choices: [{ message: { content: '', reasoning_content: '我在想……' } }] }));
@@ -434,7 +445,8 @@ console.log('\n[15] Strata 分支：必须自动关思考，空 content 报错')
     });
     await new Promise((r2) => strataSrv.listen(0, '127.0.0.1', r2));
     const sPort = strataSrv.address().port;
-    configureLocalModels({ enabled: true, llm: true, strataUrl: `http://127.0.0.1:${sPort}/v1`, strataModel: 'qwen3.6-35b-a3b-ud-q4_k_xl', llmTimeoutMs: 3000 });
+    await fetch(`http://127.0.0.1:${sPort}/__ready`).then((x) => x.text());
+    configureLocalModels({ enabled: true, llm: true, strataUrl: `http://127.0.0.1:${sPort}/v1`, strataModel: 'qwen3.6-35b-a3b-ud-q4_k_xl', llmTimeoutMs: 15000 });
     const r = await localLlm('说一句', { backend: 'strata', maxTokens: 32 });
     ok('strata ok', r.ok === true, JSON.stringify(r));
     eq('strata backend', r.backend, 'strata');
@@ -462,10 +474,17 @@ console.log('\n[16] Gateway 分支：Bearer key + local-auto + content 解析');
     const got = [];
     let mode = 'ok';
     const gwSrv = http.createServer((req, res) => {
+        if (req.method === 'GET' && req.url === '/__ready') {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('ok');
+            return;
+        }
         let raw = '';
         req.on('data', (c) => { raw += c; });
         req.on('end', () => {
-            got.push({ url: req.url, auth: req.headers.authorization || '', body: raw ? JSON.parse(raw) : null });
+            let body = null;
+            try { body = raw ? JSON.parse(raw) : null; } catch (e) { body = { __parseError: String(e), raw: raw.slice(0, 120) }; }
+            got.push({ url: req.url, auth: req.headers.authorization || '', body });
             res.writeHead(200, { 'content-type': 'application/json' });
             if (mode === 'empty') {
                 res.end(JSON.stringify({ model: 'local-auto', choices: [{ message: { content: '' } }] }));
@@ -476,7 +495,8 @@ console.log('\n[16] Gateway 分支：Bearer key + local-auto + content 解析');
     });
     await new Promise((r2) => gwSrv.listen(0, '127.0.0.1', r2));
     const gPort = gwSrv.address().port;
-    configureLocalModels({ enabled: true, llm: true, gatewayUrl: `http://127.0.0.1:${gPort}`, gatewayKey: 'sk-test-123', gatewayModel: '', llmTimeoutMs: 3000 });
+    await fetch(`http://127.0.0.1:${gPort}/__ready`).then((x) => x.text());
+    configureLocalModels({ enabled: true, llm: true, gatewayUrl: `http://127.0.0.1:${gPort}`, gatewayKey: 'sk-test-123', gatewayModel: '', llmTimeoutMs: 15000 });
     const r = await localLlm('说一句', { backend: 'gateway' });
     ok('gateway ok', r.ok === true, JSON.stringify(r));
     eq('gateway text', r.text, '网关回了一句');

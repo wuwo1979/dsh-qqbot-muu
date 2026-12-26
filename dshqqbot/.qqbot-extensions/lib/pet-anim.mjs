@@ -879,23 +879,21 @@ export function webEndpoint(force = false) {
 const DSH_HOME = () => (process.env.DSH_HOME && process.env.DSH_HOME.trim())
   || join(homedir(), 'AppData', 'Roaming', 'dsh-desktop', 'harness');
 
-const XIAOLAN_DIR = () => join(DSH_HOME(), 'dsh-pet', 'pet', 'xiaolan-animation');
+// 每个形态各自的素材目录（xiaolan / classic / de 三套同名「小蓝-*」，不能混目录）。
+const FORM_ANIM_DIRS = {
+  xiaolan: () => join(DSH_HOME(), 'dsh-pet', 'pet', 'xiaolan-animation'),
+  classic: () => join(DSH_HOME(), 'dsh-pet', 'pet', 'classic-animation'),
+  de: () => join(DSH_HOME(), 'dsh-pet', 'pet', 'de-animation'),
+};
 
 let _muuDir = null;
-/** 动画 webm 的本地源文件路径（小蓝在 harness 下、大肥鱼在插件包 assets/webm/；找不到回 null） */
-export function animSourcePath(name) {
+/** 大肥鱼（muu）的素材来自 dsh-pet 插件包 assets/webm/（版本目录会随升级换，每次重探 live） */
+function muuAnimPath(name) {
   try {
-    name = String(name || '');
-    if (!name) return null;
-    if (name.startsWith('小蓝-')) {
-      const p = join(XIAOLAN_DIR(), `${name}.webm`);
-      return existsSync(p) ? p : null;
-    }
     if (_muuDir) {
       const p = join(_muuDir, `${name}.webm`);
       if (existsSync(p)) return p;
     }
-    // 插件版本目录会随升级换 → 重新探一遍 live 目录
     const live = join(DSH_HOME(), 'profiles', '.generations', 'live');
     for (const e of readdirSync(live)) {
       if (!e.startsWith('dsh-pet+')) continue;
@@ -903,7 +901,31 @@ export function animSourcePath(name) {
       const p = join(dir, `${name}.webm`);
       if (existsSync(p)) { _muuDir = dir; return p; }
     }
-    return null;
+  } catch { /* 探不到 */ }
+  return null;
+}
+
+/** 按动作名推断形态（仅供旧调用方；同名「小蓝-*」默认 xiaolan，classic 必须显式传 form） */
+function inferForm(name) {
+  if (name.startsWith('小蓝-')) return 'xiaolan';
+  if (name.startsWith('de娘-')) return 'de';
+  return 'muu';
+}
+
+/**
+ * 动画 webm 的本地源文件路径。form 决定目录（xiaolan/classic/de 同名不同目录）；
+ * 不传 form 时按旧规则推断。找不到回 null，绝不接受请求里的任意路径。
+ */
+export function animSourcePath(name, form) {
+  try {
+    name = String(name || '');
+    if (!name || /[\\/]/.test(name) || name.includes('..')) return null;
+    const fid = form || inferForm(name);
+    if (fid === 'muu' || fid === 'main') return muuAnimPath(name);
+    const dirFn = FORM_ANIM_DIRS[fid];
+    if (!dirFn) return null;
+    const p = join(dirFn(), `${name}.webm`);
+    return existsSync(p) ? p : null;
   } catch { return null; }
 }
 

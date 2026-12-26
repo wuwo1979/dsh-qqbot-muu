@@ -580,7 +580,7 @@ export async function trimHistoryWithSummary(agent, opts = {}) {
  * 由 session-manager 的 pre-step 钩子调用，且**只在该会话没开无上下文模式时**跑
  * （两条路都压会互相踩），外面还有 `ctxBudgetOn` 门控。
  */
-export async function maybeTrimByBudget({ agent, key, config, logger, ctx, turn, dataRoot, llmSummarize } = {}) {
+export async function maybeTrimByBudget({ agent, key, config, logger, ctx, turn, dataRoot, llmSummarize, stillCurrent } = {}) {
     const sess = agent?.session;
     const budget = intOf(config?.ctxBudgetTokens ?? 12000, 12000, 500, 10000000);
     const keepWanted = intOf(config?.ctxKeepRecent ?? 12, 12, 0, 500);
@@ -621,6 +621,7 @@ export async function maybeTrimByBudget({ agent, key, config, logger, ctx, turn,
         return { trimmed: false, reason: 'keep-too-large', tokens: total };
     const droppedMsgs = msgs.slice(0, msgs.length - keep);
     const summary = await summarizeDropped(droppedMsgs, { maxChars, llmSummarize });
+    if (stillCurrent && !stillCurrent()) return {trimmed:false, reason:'stale-turn'};
     const r = await trimHistoryWithSummary(agent, {
         keepRecent: keep,
         summaryText: summary.text,

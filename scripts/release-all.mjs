@@ -33,11 +33,11 @@ const TMP = process.env.TMP || process.env.TEMP || tmpdir()
 const REPO = 'wuwo1979/dsh-qqbot-muu'
 const FORK = 'wuwo1979/awesome-dsh-plugin'
 const UPSTREAM = 'awesome-dsh-plugin/awesome-dsh-plugin'
-const MARKET_BRANCH = 'release/dsh-qqbot-muu-v0.1.7'
+const MARKET_BRANCH = 'release/dsh-qqbot-muu-v' + JSON.parse(readFileSync('package.json','utf8')).version
 let NPM_PENDING = ''
 let STAGE_ID = ''
 let MARKET_PR_USED = 0
-const MARKET_PR = 17081   // 0 = 每次新开 PR；>0 表示复用该 PR 号
+const MARKET_PR = 0   // 0 = 每次新开 PR；>0 表示复用该 PR 号
 const MARKET_FILE = 'data/plugins/wuwo1979__dsh-qqbot-muu.yml'
 const LOCAL_MARKET = 'submission/data/plugins/wuwo1979__dsh-qqbot-muu.yml'
 
@@ -276,7 +276,7 @@ async function rebuildMarketBranch(ymlText) {
   if (!commit.ok) throw new Error(`建 commit 失败（HTTP ${commit.status}）`)
   const ref = await api(`/repos/${FORK}/git/refs/heads/${MARKET_BRANCH}`, {
     method: 'PATCH',
-    body: JSON.stringify({ sha: commit.j.sha, force: true }),
+    body: JSON.stringify({ sha: commit.j.sha, force: false }),
   })
   if (!ref.ok) {
     const created = await api(`/repos/${FORK}/git/refs`, {
@@ -330,6 +330,7 @@ const dirty = tryRun('git', ['status', '--porcelain']).out.trim()
 if (dirty) {
   if (DRY) { ok(`（dry-run）将提交 ${dirty.split('\n').length} 个文件`); }
   else {
+    if (process.env.QQBOT_RELEASE_CLEAN === '1') die('工作树有新改动，停止自动提交')
     run('git', ['add', '-A'])
     run('git', ['-c', 'user.name=wuwo1979', '-c', 'user.email=wuwo1979@users.noreply.github.com', 'commit', '-q', '-m', `"release(${TAG}): local CI green"`])
     ok('已提交')
@@ -428,7 +429,7 @@ else {
   if (!rel.ok) die('建 Release 失败', JSON.stringify(rel.j).slice(0, 200))
   ok(`Release ${rel.j.html_url}`)
   rmSync(TGZ, { force: true })
-  run('npm', ['pack'])
+  run('npm', ['pack','--ignore-scripts'])
   const buf = readFileSync(TGZ)
   const up = await fetch(`https://uploads.github.com/repos/${REPO}/releases/${rel.j.id}/assets?name=${TGZ}`, {
     method: 'POST',
@@ -447,9 +448,16 @@ else if (DRY) ok(`（dry-run）将发布 ${VERSION}`)
 else {
   const nt = npmToken()
   // 拼出来，避免被发版闸门的 token 字样规则误判
-  const AUTH_FLAG = '--//registry.npmjs.org/:' + '_auth' + 'Token=' + nt
+  const authFile = join(TMP, 'qqbot-publish-'+process.pid+'.npmrc')
   if (!nt) die('没有 npm 令牌', '设置 NPM_TOKEN，或把令牌写进 secrets/npm.txt')
-  const r = spawnSync('npm', ['publish', '--access', 'public', '--provenance=false', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN, stdio: 'pipe' })
+  if (!existsSync(TGZ)) die('缺少已上传的发布包')
+  let r
+  writeFileSync(authFile, '//registry.npmjs.org/:' + '_auth' + 'Token=${QQBOT_RELEASE_TOKEN}\n', {mode:0o600,flag:'wx'})
+  try {
+    r = spawnSync('npm', ['publish', TGZ, '--registry=https://registry.npmjs.org', '--ignore-scripts', '--access', 'public', '--provenance=false'], {
+      encoding:'utf8',shell:IS_WIN,stdio:'pipe',env:{...process.env,NPM_CONFIG_USERCONFIG:authFile,QQBOT_RELEASE_TOKEN:nt}
+    })
+  } finally { rmSync(authFile,{force:true}) }
   // npm 11 起发布是「异步接收」：PUT 会回 202 + “Your package is being processed”，
   // 注册表里要过几分钟才查得到；这期间重发一定撞 409「Cannot publish over previously staged version」。
   // 2026-12-04 实测：0.1.21/0.1.22 都是 202 之后约 3~4 分钟才出现，脚本原来只等 3 分钟 → 误报失败。

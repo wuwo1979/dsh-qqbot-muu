@@ -19,9 +19,9 @@ const MAX_TURNS_KEPT = 12;
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 
 const STYLES = {
-  listen: '先复述对方说的事、表达你在听，再简短回应；不要急着给建议。',
-  advice: '先回应情绪，再给 1 条可执行的小建议，不展开成说教。',
-  question: '回应一句后，最多追问 1 个开放式问题，帮对方把话说完。',
+  listen: '先接住对方说的一两个具体细节，自然表达你在听；不要机械复述整句、不急着列方案；对方只想倾诉时安静陪着。',
+  advice: '先回应情绪，再给 1 条可执行的小建议；不长篇说教，不替对方做决定。',
+  question: '回应一句后，最多问 1 个开放式问题；对方想收尾就自然结束，不过度追问。',
 };
 
 export function normalizeStyle(style) {
@@ -35,12 +35,14 @@ export function cleanUserText(raw) {
   return s;
 }
 
-export function systemPrompt(style) {
+export function systemPrompt(style, opts = {}) {
   const tip = STYLES[normalizeStyle(style)];
+  const callName = String(opts?.callName ?? opts?.name ?? '').trim().slice(0, 24);
   return [
-    '你是小蓝，正在和对方「面对面闲聊」。',
-    '这不是面试，不评分、不出题、不打分、不做复盘；也这不是直播间，不要念弹幕。',
-    '用自然、简短、口语化的中文回应，一般 1–3 句，不要说教，不要一口气列清单。',
+    '你正在和对方「面对面闲聊」。' + (callName ? `本场约定称呼对方为「${callName}」，不要自行改称呼或推断关系。` : '称呼沿用已有配置；没有明确约定时不要自报固定名字。'),
+    '这不是面试，不评分、不出题、不打分、不做复盘；也不是直播间，不要念弹幕。',
+    '用自然、简短、口语化的中文回应，一般 1–3 句；不机械复述、不说教、不一口气列清单；提问一次最多一个，允许自然结束。',
+    '只依据对方明确说出或当前确实可见的信息回应；没有语音或画面证据时，不要声称自己听到、看到或读取过什么。',
     tip,
     '如果对方提到需要紧急帮助或危险，先关心安全；不编造自己做不到的事。',
   ].join('\n');
@@ -106,7 +108,7 @@ export class FaceStore {
  * 生成一条面对面回复。失败时返回 ok:false（不伪造模板回复冒充实模型）。
  * @param {{dataRoot:string, principal:string, sid:string, text:string, style?:string, store:FaceStore}} opts
  */
-export async function faceReply({ dataRoot, principal, sid, text, style, store }) {
+export async function faceReply({ dataRoot, principal, sid, text, style, store, callName, name }) {
   const clean = cleanUserText(text);
   if (!clean) return { ok: false, reason: 'empty', message: '先说点什么吧。' };
   if (!store) store = new FaceStore();
@@ -114,7 +116,7 @@ export async function faceReply({ dataRoot, principal, sid, text, style, store }
   const st = normalizeStyle(style);
   const prev = store.snapshot(principal, id).slice(-10);
   const messages = [
-    { role: 'system', content: systemPrompt(st) },
+    { role: 'system', content: systemPrompt(st, { callName, name }) },
     ...prev.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
     { role: 'user', content: clean },
   ];
@@ -136,7 +138,7 @@ export async function faceReply({ dataRoot, principal, sid, text, style, store }
     err = String((e && e.message) || e);
   }
   if (!reply) {
-    return { ok: false, sid: id, reason: 'model-unavailable', message: '模型暂时没响应，稍后再试；刚才的话没有发送到任何外部渠道。' };
+    return { ok: false, sid: id, reason: 'model-unavailable', message: '暂未收到有效回复，请稍后再试。' };
   }
   store.append(principal, id, 'user', clean);
   store.append(principal, id, 'assistant', reply);

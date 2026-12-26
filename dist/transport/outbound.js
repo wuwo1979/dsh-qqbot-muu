@@ -1,3 +1,4 @@
+import { maybeTrimByBudget, estimateAgentTokens } from '../features/contextless-trim.js';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { resolveMsgIndex } from './msg-index.js';
 import { dataRootOf } from '../gateway/data-root.js';
@@ -37,8 +38,13 @@ export function isGateSilence(rawArgs) {
 import { parseEvent, extractTurnError, } from './events.js';
 import { feedReasoning, endReasoningTurn } from '../features/reasoning-bus.js';
 import { rewriteLocalMarkdownImages } from '../features/md-media-rewrite.js';
-import { loadTurns, saveTurns, bumpTurns, resolveContextWindow, DEFAULT_ROTATE_USED_RATIO_TASK, DEFAULT_ROTATE_USED_RATIO_CHAT, DEFAULT_ROTATE_TOKENS_TASK, DEFAULT_ROTATE_TOKENS_CHAT, ROTATE_OUTPUT_RESERVE_RATIO } from '../features/session-rotate.js';
-import { estimateAgentTokens } from '../features/contextless-trim.js';
+import { loadTurns, saveTurns, bumpTurns } from '../features/session-rotate.js';
+import { classifyTurnFailure } from '../features/turn-error-kind.js';
+
+// v21：真正上下文溢出的自动恢复预算（同一 dataRoot+会话 10 分钟内只自动换一次，避免单条超大输入循环建 SID）。
+const OVERFLOW_ROTATE_BUDGET = new Map();
+const OVERFLOW_ROTATE_BUDGET_MS = 10 * 60 * 1000;
+
 /** 不展示给用户的轮次错误码（底层传输/网络错误，对用户无意义，且常被重试兜住） */
 const SILENT_TURN_ERROR_CODES = new Set(['STREAM_CLOSED']);
 /** 适配主动: 同一入站消息(msg_id)最多被动回复条数(QQ 回复同一消息上限 ~4-5 条), 超出自动转主动 */
@@ -440,8 +446,7 @@ class OutboundRouter {
                 this.onToolResult(record, event);
                 break;
             case 'turn/end':
-                this.onTurnEnd(session.header.id, record, event);
-                break;
+                return this.onTurnEnd(session.header.id, record, event);
         }
     }
     /** 流式文本增量：累积到会话 buffer */
@@ -568,7 +573,7 @@ class OutboundRouter {
         void this.send(record, text, 'sendToolResult');
     }
     /** 轮次结束：清理 buffer，异常结束时告知用户 */
-    onTurnEnd(sessionId, _record, event) {
+    async onTurnEnd(sessionId, _record, event) {
         const retryCatchup = _record.retryCatchup;
         _record.retryCatchup = undefined;
         const sawOutput = this.streamSawText.has(sessionId) || !!this.buffers.get(sessionId)?.text?.trim();
@@ -659,49 +664,63 @@ class OutboundRouter {
             this.logger.debug?.(`im-qqbot: 轮数记账失败(忽略): ${turnErr instanceof Error ? turnErr.message : String(turnErr)}`);
         }
         _record.turns = 0; // 旧通道停用：只留迁移用途，永不再自增（读轮数请用 loadTurns）
-        const _errText = failure === undefined ? '' : (String(failure.code ?? '') + ' ' + String(failure.message ?? '')).toLowerCase();
-        const _overflow = _errText !== '' && /context|too long|maximum|token limit|413|超长|超出/.test(_errText);
-        const _maxTurns = Number(process.env.QQBOT_SESSION_MAX_TURNS || 60) || 60;
-        // 2026-11-25 提交 B：新的「带摘要会话轮换」(sessionRotate) 开着时，这里的兜底让位
-        //   （换档由 getOrCreate 的 maybeRotate 做，带摘要 + 空闲判断，避免同一回合连换两次档；
-        //    overflow 兜底仍然保留）。关着时这里兜底。
-        //
-        // 2026-12-24 R2：旧写法 `_turnsNow >= _maxTurns` **单凭轮数**就换档，与「轮数/空闲/占用比/
-        //   绝对值，无一项能单独换档」直接冲突 —— 轮数到了但上下文才用了一点点，换档只会白白丢上下文。
-        //   现在轮数降为**必要条件**，另需同时满足容量侧判据之一：
-        //     · 窗口占用比（estTokens / 可用窗口）达到与 maybeRotate 同一档的阈值；
-        //     · 或估算 token 超过绝对值上限。
-        //   引擎真报超长（_overflow）仍单独放行：那是"已经撞墙"，不换就回不了话。
-        let _turnLimit = false;
-        if (this.config.sessionRotate !== true
-            && this.config.sessionRotateByTurns !== false && _turnsNow >= _maxTurns) {
-            try {
-                const _live = this.manager?.sessions?.get?.(_record.sessionKey);
-                const _agent = _live?.agent;
-                const _est = _agent ? estimateAgentTokens(_agent) : 0;
-                // 场景：看这条会话上一轮记下的 scenario（maybeRotate 写进 session-turns），
-                //   避免在出站路径里再跑一次完整判定。
-                const _st = loadTurns(_turnsRoot, _record.sessionKey);
-                const _task = String(_st?.scenario || '') === 'task';
-                const _win = resolveContextWindow(this.config, _agent);
-                const _usable = Math.max(4096, Math.round(_win.tokens * (1 - ROTATE_OUTPUT_RESERVE_RATIO)));
-                const _ratio = _task ? DEFAULT_ROTATE_USED_RATIO_TASK : DEFAULT_ROTATE_USED_RATIO_CHAT;
-                const _absLimit = _task ? DEFAULT_ROTATE_TOKENS_TASK : DEFAULT_ROTATE_TOKENS_CHAT;
-                const _used = _usable > 0 ? _est / _usable : 0;
-                _turnLimit = _used >= _ratio || _est > _absLimit;
-                if (!_turnLimit) {
-                    this.logger.debug?.(`im-qqbot: 轮数已到但不换档 key=${_record.sessionKey} turns=${_turnsNow}/${_maxTurns} est=${_est} used=${(_used * 100).toFixed(1)}%/${(_ratio * 100)}%`);
+        // ── v21（2026-12-26）：出站只做两件事 ──
+        //   ① 关闭自动轮换（sessionRotate !== true）时，关闭**所有**常规轮换：
+        //      不再走 QQBOT_SESSION_MAX_TURNS / sessionRotateByTurns / turn-limit 旧兜底；
+        //   ② 开启自动轮换时，出站不再按轮数换档（交给 maybeRotate 的占用比决策），
+        //      只提交「已证实的上下文长度溢出」这一明确错误证据，并限制一次性恢复预算。
+        // 错误归类必须结构化（v21）：取消/重试耗尽/限流/413 附件/鉴权/网络超时都不能算上下文溢出。
+        const _overflowInfo = failure === undefined ? { overflow: false, matched: 'none', code: '', status: 0, detail: '' } : classifyTurnFailure(event.reason);
+        const _overflow = _overflowInfo.overflow === true;
+        if (_overflow && this.config.sessionRotate === true && typeof this.manager?.forceRotate === 'function') {
+            const _budgetKey = String(_turnsRoot || '') + '|' + String(_record.sessionKey || '');
+            const _nowMs = Date.now();
+            const _last = OVERFLOW_ROTATE_BUDGET.get(_budgetKey);
+            const fresh = !_last || _nowMs - _last.at > OVERFLOW_ROTATE_BUDGET_MS;
+            const afterTrim = !fresh && _last.sid === sessionId && _last.phase === 'trimmed';
+            if (fresh || afterTrim) {
+                const ticket = {at: fresh ? _nowMs : _last.at, sid: sessionId, phase:'busy'};
+                OVERFLOW_ROTATE_BUDGET.set(_budgetKey,ticket);
+                const key = _record.sessionKey, agent = _record.agent;
+                const current = () => OVERFLOW_ROTATE_BUDGET.get(_budgetKey) === ticket &&
+                    !_record.turnActive && _record.sessionId === sessionId &&
+                    this.manager.findBySessionId(sessionId) === _record && _record.agent === agent &&
+                    loadTurns(_turnsRoot,key).turns === _turnsNow;
+                try {
+                    // 已结束的回合只追加宿主支持的独立压缩事件，原始消息留在会话日志。
+                    // 补答沿用现有 retryCatchup，绝不重发含工具调用的原始输入。
+                    let reduced = false;
+                    if (fresh && typeof agent?.session?.append === 'function' && current()) {
+                        const before = estimateAgentTokens(agent);
+                        const result = await maybeTrimByBudget({agent,key,dataRoot:_turnsRoot,logger:this.logger,
+                            config:{...this.config,ctxKeepRecent:12,ctxBudgetTokens:Math.max(500,Math.floor(before*0.65))},
+                            stillCurrent:current});
+                        if (!current()) return;
+                        const after = estimateAgentTokens(agent);
+                        reduced = result.trimmed && after > 0 && after < before;
+                    }
+                    if (!current()) return;
+                    ticket.phase = reduced ? 'trimmed' : 'rotating';
+                    if (reduced) this.logger.info?.('[rotate] 上下文已压缩，保留原会话等待补答');
+                    else {
+                        const result = await this.manager.forceRotate(_record.scope, _record.peerId ?? _record.targetId, 'context-overflow');
+                        ticket.phase = result?.rotated || result?.committed ? 'rotated' : 'failed';
+                        this.logger.warn?.('[rotate] context-overflow '+ticket.phase);
+                    }
+                } catch (err) {
+                    ticket.phase='failed';
+                    this.logger.warn?.('[rotate] 上下文恢复失败，保留会话等待复核');
                 }
             }
-            catch (_rotErr) {
-                // 判据算不出来时**不换**：轮数本身不足以支撑换档（R2）。宁可下轮 maybeRotate 再判。
-                this.logger.debug?.(`im-qqbot: 换档判据计算失败(本轮不换): ${_rotErr instanceof Error ? _rotErr.message : String(_rotErr)}`);
+            else {
+                this.logger.warn?.(`im-qqbot: 上下文溢出但 10 分钟内已自动恢复过一次，本次不重复换档 key=${_record.sessionKey}`);
             }
         }
-        if ((_overflow || _turnLimit) && typeof this.manager?.forceRotate === 'function') {
-            const _why = _overflow ? 'context-overflow' : 'turn-limit';
-            this.logger.warn?.(`im-qqbot: 换新档 key=${_record.sessionKey} turns=${_turnsNow} reason=${_why}`);
-            void Promise.resolve(this.manager.forceRotate(_record.scope, _record.peerId ?? _record.targetId, _why)).catch((e) => this.logger.warn?.(`im-qqbot: 换档失败: ${e instanceof Error ? e.message : String(e)}`));
+        else if (_overflow) {
+            this.logger.debug?.(`im-qqbot: 检测到上下文溢出但不自动换档（sessionRotate=${this.config.sessionRotate === true}）key=${_record.sessionKey} turns=${_turnsNow}`);
+        }
+        else if (_overflowInfo.matched !== 'none') {
+            this.logger.debug?.(`im-qqbot: 非上下文溢出，不换档 key=${_record.sessionKey} turns=${_turnsNow} matched=${_overflowInfo.matched} code=${_overflowInfo.nonOverflowCode || _overflowInfo.code || '-'} detail=${_overflowInfo.detail}`);
         }
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
         if (failure !== undefined && !retryCatchup && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {

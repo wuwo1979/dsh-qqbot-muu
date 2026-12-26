@@ -102,10 +102,10 @@ try {
       sessionRotate: true,
       sessionRotateMode: 'chat',
       sessionContextWindow: bigCtx,
-      sessionRotateChatTurns: 4,
+      sessionRotateChatTurns: 1000,
       sessionRotateChatTokens: 100000,
     },
-    turns: 4,
+    turns: 20,
     idleMs: 10 * 60 * 1000,
   });
   check(
@@ -140,10 +140,10 @@ try {
       sessionRotate: true,
       sessionRotateMode: 'task',
       sessionContextWindow: smallCtx,
-      sessionRotateTaskTurns: 4,
+      sessionRotateTaskTurns: 600,
       sessionRotateTaskTokens: 60000,
     },
-    turns: 4,
+    turns: 20,
     idleMs: 10 * 60 * 1000,
   });
   check(

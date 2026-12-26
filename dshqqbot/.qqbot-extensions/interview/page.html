@@ -560,7 +560,7 @@
 
     <div class="listenHint" id="listenHint" hidden>
       <span class="wave"><i></i><i></i><i></i><i></i></span>
-      <span>正在听你说…</span>
+      <span id="listenText">正在听你说…</span>
     </div>
 
     <div class="captionWrap">
@@ -669,6 +669,7 @@
           <label title="只改变界面氛围和状态灯，不影响评分">氛围灯<select id="previewMood" aria-label="氛围灯"><option value="">自动</option><option>专注</option><option>鼓励</option><option>平静</option><option>关闭</option></select></label>
         </div>
       </div>
+      <div class="studio-diag" id="mediaDiag" hidden style="margin-top:8px;padding:8px 10px;border:1px dashed rgba(148,163,184,.35);border-radius:10px;font-size:11px;line-height:1.6;color:#9fb3c8;white-space:pre-wrap;word-break:break-word" aria-live="off"></div>
     </section>
     <div class="startCard">
       <div class="tag" id="startTag">模拟面试 · 本机通话</div>
@@ -1082,6 +1083,37 @@
   }
   // Only commit a matching pair. Slow or missing clips never replace a newer choice.
   var formRevision = 0, activeActor = 'xiaolan';
+  var activeClips = { form: 'xiaolan', idle: VID_IDLE_URL, talk: VID_TALK_URL };
+  // 脱敏诊断：只有形态/动作名/状态码/耗时/错误码，不含路径、token 与账号
+  var MEDIA_DIAG = { notes: [], lastProbe: [], lastError: '' };
+  function clipName(u){
+    try { var q = new URL(u, location.href).searchParams; return (q.get('name') || '').slice(0, 24); } catch(e) { return ''; }
+  }
+  function diagSummary(){
+    function clip(v){
+      return v.id + ': rs=' + v.readyState + (v.error ? ' err=' + v.error.code : '')
+        + ' t=' + (isFinite(v.currentTime) ? v.currentTime.toFixed(2) : '-')
+        + ' w=' + (v.videoWidth || 0) + (v.classList.contains('on') ? ' on' : '');
+    }
+    return '形象=' + activeActor + ' 来源=' + activeClips.form
+      + (activeClips.idle ? ' 待机=' + clipName(activeClips.idle) : '')
+      + (activeClips.talk ? ' 说话=' + clipName(activeClips.talk) : '')
+      + '\n' + clip(vidIdle) + ' | ' + clip(vidTalk)
+      + (MEDIA_DIAG.lastError ? '\n原因=' + MEDIA_DIAG.lastError : '')
+      + (MEDIA_DIAG.lastProbe.length ? '\n探测=' + MEDIA_DIAG.lastProbe.join(' ; ') : '')
+      + (MEDIA_DIAG.notes.length ? '\n记录:\n' + MEDIA_DIAG.notes.join('\n') : '');
+  }
+  function renderMediaDiag(){
+    var d = el('mediaDiag'); if (!d) return;
+    d.textContent = diagSummary();
+  }
+  function noteMedia(tag, detail){
+    try {
+      MEDIA_DIAG.notes.push(new Date().toISOString().slice(11,19) + ' ' + tag + (detail ? ' ' + detail : ''));
+      if (MEDIA_DIAG.notes.length > 12) MEDIA_DIAG.notes.shift();
+      renderMediaDiag();
+    } catch(e) {}
+  }
   function paintActor(){
     var name = FORM_META[activeActor].label;
     el('actorName').textContent = el('lampActor').textContent = el('formNow').textContent = name;
@@ -1094,55 +1126,196 @@
       b.classList.toggle('on', b.getAttribute('data-form') === activeActor);
     });
   }
+  // 备用只读路径：本机与手机网桥都可用（v19 去掉了按 /hub 链接跳过的旧条件）
   function backupClip(v){
+    if (v._backupTried) return false;
     var src = v.getAttribute('src') || '';
-    if (!src.startsWith('/api/qqbot-settings/pet-media?') || document.querySelector('a[href="/hub"]')) return false;
+    if (!src.startsWith('/api/qqbot-settings/pet-media?')) return false;
+    v._backupTried = true;
+    noteMedia('备用路径', v.id);
     v.src = src.replace('/pet-media?', '/interview/portrait?');
     return true;
   }
+  async function explainClipFailure(url){
+    try {
+      var r = await fetch(url, { cache: 'no-store' });
+      var ct = r.headers.get('content-type') || '';
+      var reason = 'HTTP ' + r.status;
+      if (ct.indexOf('json') >= 0) {
+        try { var j = await r.json(); if (j && (j.message || j.reason)) reason = 'HTTP ' + r.status + ' · ' + (j.message || j.reason); } catch(e) {}
+      }
+      return reason;
+    } catch(e) { return '网络错误 · ' + ((e && e.message) || '请求失败'); }
+  }
   async function probeClip(form, kind, revision){
-    for (var name of FORM_CLIPS[form][kind]) {
-      if (revision !== formRevision) return null;
+    var lastErr = '';
+    var list = (FORM_CLIPS[form] && FORM_CLIPS[form][kind]) || [];
+    for (var name of list) {
+      if (revision !== formRevision) return { url: null, stale: true, error: lastErr };
       var url = clipUrl(form, name);
-      var loaded = await new Promise(function(done){
+      var t0 = Date.now();
+      var res = await new Promise(function(done){
         var v = document.createElement('video');
-        var finish = function(ok){
+        var finished = false;
+        var finish = function(ok, why, usedUrl){
+          if (finished) return; finished = true;
           clearTimeout(timer);
           v.onloadeddata = v.onerror = null;
-          v.removeAttribute('src'); v.load();
-          done(ok);
+          try { v.removeAttribute('src'); v.load(); } catch(e) {}
+          done({ ok: ok, why: why || '', url: usedUrl || url });
         };
-        var timer = setTimeout(function(){ finish(false); }, 5000);
+        var timer = setTimeout(function(){ finish(false, '超时'); }, 6000);
         v.muted = true; v.preload = 'auto';
         v.onloadeddata = function(){ finish(true); };
-        v.onerror = function(){ if (backupClip(v)) url = v.getAttribute('src'); else finish(false); };
+        v.onerror = function(){
+          if (backupClip(v)) {
+            var bu = v.getAttribute('src');
+            v.onloadeddata = function(){ finish(true, '备用路径', bu); };
+            v.onerror = function(){ finish(false, '备用路径失败'); };
+            return;
+          }
+          finish(false, v.error ? ('解码错误 ' + v.error.code) : '加载失败');
+        };
         v.src = url;
       });
-      if (loaded) return url;
+      if (revision !== formRevision) return { url: null, stale: true, error: lastErr };
+      MEDIA_DIAG.lastProbe.push(kind + '/' + name + ' ' + (res.ok ? 'ok' : 'fail') + ' ' + (Date.now() - t0) + 'ms' + (res.ok ? '' : ' ' + res.why));
+      if (res.ok) return { url: res.url, error: '' };
+      lastErr = res.why || '加载失败';
     }
-    return null;
+    return { url: null, error: lastErr };
   }
   async function applyForm(form){
     if (!Object.hasOwn(FORM_META, form)) return;
     var revision = ++formRevision;
     var label = FORM_META[form].label;
+    stopIdleLife(true);
     el('previewState').textContent = '正在加载 · ' + label;
-    var pair = await Promise.all(['idle','talk'].map(function(k){ return probeClip(form, k, revision); }));
-    if (revision !== formRevision) return;
-    if (!pair[0] || !pair[1]) {
+    MEDIA_DIAG.lastProbe = []; MEDIA_DIAG.lastError = '';
+    renderMediaDiag();
+    var rs = await Promise.all(['idle','talk'].map(function(k){ return probeClip(form, k, revision); }));
+    if (revision !== formRevision || (rs[0] && rs[0].stale)) return;
+    if (!rs[0].url || !rs[1].url) {
+      var missKind = !rs[0].url ? 'idle' : 'talk';
+      var missLabel = missKind === 'idle' ? '待机' : '说话';
+      var why = await explainClipFailure(clipUrl(form, (FORM_CLIPS[form][missKind] || [''])[0]));
+      if (revision !== formRevision) return;
       paintActor();
-      el('previewState').textContent = label + ' · 素材不可用';
-      toast(label + ' 的动作未加载完整，保留原画面', 'warn');
+      MEDIA_DIAG.lastError = label + ' ' + missLabel + '素材不可用：' + why + '（保留原画面）';
+      el('previewState').textContent = label + ' · 素材不可用（保留原画面）';
+      el('previewState').title = MEDIA_DIAG.lastError + '；点开后重选形象或刷新可重试';
+      noteMedia('素材不可用', missLabel + ' ' + why);
+      toast(label + ' 的' + missLabel + '素材未连接（' + why + '），保留原画面', 'warn');
       return;
     }
     activeActor = S.pref.form = form;
     savePrefs();
-    vidIdle.src = pair[0]; vidTalk.src = pair[1];
-    var active = vidTalk.classList.contains('on') ? vidTalk : vidIdle;
-    active.play().catch(function(){});
+    activeClips = { form: form, idle: rs[0].url, talk: rs[1].url };
+    vidIdle._backupTried = false; vidTalk._backupTried = false;
+    if ((vidIdle.getAttribute('src') || '') !== rs[0].url) vidIdle.src = rs[0].url;
+    if ((vidTalk.getAttribute('src') || '') !== rs[1].url) vidTalk.src = rs[1].url;
+    vidIdle.loop = true; vidTalk.loop = true;
+    try { vidTalk.pause(); } catch(e) {}
+    vidTalk.classList.remove('on'); vidIdle.classList.add('on');
+    vidIdle.play().catch(function(){});
     el('previewState').textContent = '预览  /  ' + label;
+    el('previewState').title = '点一下看素材诊断';
     paintActor();
+    updatePortrait();
+    scheduleIdleLife(2600);
   }
+  // ── v19 预览待机活跃：真实动作片段（挥手/开心/指）轮播，不是图片缩放摇晃 ──
+  // 只在开场预览且未通话/未倾听/未播报时播放；片段失败自动跳过，失败 3 个就不再用动作。
+  var LIFE_KINDS = ['wave', 'happy', 'point'];
+  var lifeTimer = null, lifeIdx = 0, lifeBusy = false, lifeMisses = 0;
+  var actionCache = {}; // form|kind -> url|null
+  function lifeAllowed(){
+    return !!(el('startOverlay') && !el('startOverlay').hidden) && S.stage === 'idle' && !S.listening && !S.speaking && !document.hidden;
+  }
+  function stopIdleLife(hard){
+    if (lifeTimer) { clearTimeout(lifeTimer); lifeTimer = null; }
+    if (lifeBusy) {
+      lifeBusy = false;
+      try { vidTalk.pause(); } catch(e) {}
+      vidTalk.loop = true;
+      vidTalk.classList.remove('on');
+      vidIdle.classList.add('on');
+      if (activeClips && activeClips.talk) vidTalk.src = activeClips.talk;
+      try { vidIdle.play().catch(function(){}); } catch(e) {}
+    }
+    if (hard) lifeIdx = 0;
+  }
+  function scheduleIdleLife(delay){
+    if (lifeTimer) { clearTimeout(lifeTimer); lifeTimer = null; }
+    if (!lifeAllowed() || lifeMisses >= 3) return;
+    lifeTimer = setTimeout(function(){ lifeTimer = null; playIdleLife(); }, delay || 7000);
+  }
+  async function getActionClip(form, kind){
+    var key = form + '|' + kind;
+    if (Object.prototype.hasOwnProperty.call(actionCache, key)) return actionCache[key];
+    var rev = formRevision;
+    var r = await probeClip(form, kind, rev);
+    if (rev !== formRevision) return null;
+    actionCache[key] = r && r.url ? r.url : null;
+    return actionCache[key];
+  }
+  async function playIdleLife(){
+    if (!lifeAllowed() || lifeBusy) return;
+    var form = activeActor;
+    for (var tries = 0; tries < LIFE_KINDS.length; tries++) {
+      var kind = LIFE_KINDS[lifeIdx % LIFE_KINDS.length];
+      lifeIdx++;
+      if (kind === 'wave' || kind === 'happy' || kind === 'point') {
+        // 必须确认该形态真的登记了这类动作，避免对大肥鱼/ de娘 乱试不存在的名字
+        var list = (FORM_CLIPS[form] && FORM_CLIPS[form][kind]) || [];
+        if (!list.length) continue;
+      }
+      var url = await getActionClip(form, kind);
+      if (!lifeAllowed() || form !== activeActor) return;
+      if (!url) { lifeMisses++; continue; }
+      lifeBusy = true;
+      MEDIA_DIAG.lastProbe = ['动作/' + kind + ' ' + clipName(url)];
+      renderMediaDiag();
+      vidTalk.loop = false;
+      try { vidTalk.pause(); } catch(e) {}
+      vidTalk.src = url;
+      vidIdle.classList.remove('on');
+      vidTalk.classList.add('on');
+      try { vidTalk.currentTime = 0; } catch(e) {}
+      try { await vidTalk.play(); } catch(e) { lifeBusy = false; vidTalk.classList.remove('on'); vidIdle.classList.add('on'); vidTalk.loop = true; vidTalk.src = activeClips.talk; lifeMisses++; }
+      if (lifeBusy) {
+        // ended 监听器负责收尾；再加一个超时兜底（视频解码卡住时不能把说话层焊死）
+        var busyAt = formRevision;
+        setTimeout(function(){
+          if (lifeBusy && lifeTimer === null && formRevision === busyAt && !vidTalk.ended && vidTalk.paused) {
+            lifeBusy = false; vidTalk.loop = true; vidTalk.classList.remove('on'); vidIdle.classList.add('on'); vidTalk.src = activeClips.talk; scheduleIdleLife(6000);
+          }
+        }, 9000);
+      }
+      return;
+    }
+    scheduleIdleLife(9000);
+  }
+  function finishIdleAction(){
+    if (!lifeBusy) return;
+    lifeBusy = false;
+    vidTalk.loop = true;
+    vidTalk.classList.remove('on');
+    vidIdle.classList.add('on');
+    if (activeClips && activeClips.talk && (vidTalk.getAttribute('src') || '') !== activeClips.talk) vidTalk.src = activeClips.talk;
+    try { vidIdle.play().catch(function(){}); } catch(e) {}
+    scheduleIdleLife(7000);
+  }
+  vidTalk.addEventListener('ended', function(){ if (lifeBusy) finishIdleAction(); });
+  document.addEventListener('visibilitychange', function(){
+    if (document.hidden) stopIdleLife(false);
+    else if (lifeAllowed()) scheduleIdleLife(3500);
+  });
+  if (el('previewState')) el('previewState').addEventListener('click', function(){
+    var d = el('mediaDiag'); if (!d) return;
+    renderMediaDiag();
+    d.hidden = !d.hidden;
+  });
   // 语音 / 朗读 / 摄像头 / 实时解析 四个开关
   function syncToggles(){
     var map = { tgVoice: 'voice', tgSpeak: 'speak', tgCam: 'cam', tgLive: 'live' };
@@ -1158,8 +1331,17 @@
   function togglePref(key){
     S.pref[key] = !S.pref[key];
     savePrefs();
-    if (key === 'speak') S.ttsEnabled = !!S.pref.speak;
-    if (key === 'voice' && !S.pref.voice && S.listening) stopListening();
+    if (key === 'speak') {
+      S.ttsEnabled = !!S.pref.speak;
+      if (!S.ttsEnabled) {
+        // 关闭朗读：取消在途合成并立刻停掉正在播的声音，迟到的结果也不能再响
+        S.audioSeq++;
+        if (S.ttsAbort) { try { S.ttsAbort.abort(); } catch(e) {} }
+        try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch(e) {}
+        setSpeaking(false);
+      }
+    }
+    if (key === 'voice' && !S.pref.voice && S.listening) stopListening(true);
     if (key === 'cam') {
       if (!startOverlay.hidden) {
         if (S.pref.cam) el('vinCam').checked = true;
@@ -1337,14 +1519,25 @@
   function updatePortrait(){
     var current = vidTalk.classList.contains('on') ? vidTalk : vidIdle;
     stage.classList.toggle('no-portrait', current.readyState < 2 || !!current.error);
-    if (current.error) el('previewState').textContent = '素材未连接 · 可继续';
-    else if (current.readyState >= 2 && el('previewState').textContent === '素材未连接 · 可继续') {
+    renderMediaDiag();
+    if (current.error) {
+      var why = current.error ? ('解码错误 ' + current.error.code) : '素材未连接';
+      MEDIA_DIAG.lastError = FORM_META[activeActor].label + ' 当前片段加载失败（' + why + '）';
+      el('previewState').textContent = '素材未连接 · 可继续';
+      el('previewState').title = MEDIA_DIAG.lastError + '；可点开诊断查看探测记录，重选形象或刷新重试';
+      noteMedia('视频错误', why);
+    } else if (current.readyState >= 2 && el('previewState').textContent === '素材未连接 · 可继续') {
+      MEDIA_DIAG.lastError = '';
       el('previewState').textContent = '预览  /  ' + FORM_META[activeActor].label;
+      renderMediaDiag();
     }
   }
   [vidIdle, vidTalk].forEach(function(v){
-    v.addEventListener('error',function(){ backupClip(v); });
-    ['loadeddata','error','emptied'].forEach(function(event){
+    v.addEventListener('error',function(){
+      if (lifeBusy && v === vidTalk) { lifeMisses++; finishIdleAction(); return; }
+      backupClip(v);
+    });
+    ['loadeddata','error','emptied','playing'].forEach(function(event){
       v.addEventListener(event, updatePortrait);
     });
   });
@@ -1352,6 +1545,7 @@
   vidIdle.src = VID_IDLE_URL;
   vidTalk.src = VID_TALK_URL;
   vidIdle.play().catch(function(){});
+  scheduleIdleLife(3200);
 
   function esc(s){
     return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
@@ -1864,10 +2058,16 @@
   }
 
   function setSpeaking(on){
+    S.speaking = !!on;
     S.lamps.speaking = !!on;
     paintLamps();
     if (on) {
+      stopIdleLife(false);
       stage.classList.add('speaking');
+      vidTalk.loop = true;
+      if (activeClips && activeClips.talk && (vidTalk.getAttribute('src') || '') !== activeClips.talk) {
+        try { vidTalk.src = activeClips.talk; } catch(e) {}
+      }
       vidTalk.classList.add('on');
       vidIdle.classList.remove('on');
       try { vidTalk.currentTime = 0; } catch(e) {}
@@ -1878,10 +2078,16 @@
       vidIdle.classList.add('on');
       try { vidTalk.pause(); } catch(e) {}
       vidIdle.play().catch(function(){});
+      if (S.voiceState === 'speaking') setVoiceState('idle');
+      scheduleIdleLife(6000);
     }
+    if (on) setVoiceState('speaking');
     updatePortrait();
   }
-  audio.addEventListener('playing', function(){ setSpeaking(true); });
+  audio.addEventListener('playing', function(){
+    if (S.stage === 'ended' || S.ttsEnabled === false || S.listening) { try { audio.pause(); } catch(e) {} setSpeaking(false); return; }
+    setSpeaking(true);
+  });
   audio.addEventListener('ended', function(){ setSpeaking(false); });
   audio.addEventListener('error', function(){ setSpeaking(false); });
   audio.addEventListener('pause', function(){ if (!audio.ended) setSpeaking(false); });
@@ -1900,10 +2106,12 @@
     S.ttsAbort = ac;
     api('tts', { sid: S.sid, text: say }, ac ? { signal: ac.signal } : null).then(function(j){
       if (seq !== S.audioSeq) return;
+      // 挂断/关闭朗读后迟到的合成结果一律丢弃，不允许结束后再出声或亮说话层
+      if (S.ttsEnabled === false || S.stage === 'ended') return;
       if (!j || !j.ok || !j.url) return;
       audio.src = j.url;
       var p = audio.play();
-      if (p && p.catch) p.catch(function(){ setSpeaking(false); });
+      if (p && p.catch) p.catch(function(){ if (seq === S.audioSeq) setSpeaking(false); });
     }).catch(function(){});
   }
 
@@ -1923,6 +2131,14 @@
           return;
         }
         S.camStream = stream;
+        try {
+          var vt = stream.getVideoTracks && stream.getVideoTracks()[0];
+          if (vt) vt.addEventListener('ended', function(){
+            if (S.camStream !== stream) return;
+            stopCam();
+            toast('摄像头已断开（设备被拔出或被系统收回），可重新打开', 'warn');
+          });
+        } catch(e) {}
         vidSelf.srcObject = stream;
         selfView.hidden = false;
         S.camOn = true;
@@ -2002,7 +2218,9 @@
       btnMic.disabled = S.busy;
       autosizeInput();
     } else {
-      setListening(false);
+      if (S.listening || S.serverListening || S.listenRec) stopListening(true);
+      else setListening(false);
+      if (S.voiceState === 'listening') setVoiceState('idle');
       autosizeInput();
     }
     if (st === 'opening') setCallState('通话中 · 规则说明');
@@ -2054,7 +2272,12 @@
   function releaseMedia(){
     mediaRevision++;
     if (S.autoTimer) { clearTimeout(S.autoTimer); S.autoTimer = null; }
-    stopListening();
+    // 挂断/离开页面：在途 TTS 与剩余语音都不能在释放后再响
+    S.audioSeq++;
+    if (S.ttsAbort) { try { S.ttsAbort.abort(); } catch(e) {} }
+    try { audio.pause(); audio.removeAttribute('src'); } catch(e) {}
+    stopIdleLife(false);
+    stopListening(true);
     stopCam();
     stopClipRec(true);
   }
@@ -2370,6 +2593,21 @@
     uploadAndTranscribe(f, f.name || 'upload');
   }
 
+  // v19 语音状态：idle / listening / transcribing / thinking / speaking / interrupted / ended
+  function setVoiceState(st){
+    S.voiceState = st;
+    var hint = el('listenHint'), tx = el('listenText');
+    if (!hint) return;
+    if (st === 'listening') {
+      hint.hidden = false;
+      if (tx) tx.textContent = S.serverListening ? '录音中（服务器转写）· 再点一次结束' : '正在听你说…';
+    } else if (st === 'transcribing' || st === 'recovering') {
+      hint.hidden = false;
+      if (tx) tx.textContent = st === 'transcribing' ? '正在转写…' : '上传中断，正在重试…';
+    } else if (st === 'idle' || st === 'thinking' || st === 'speaking' || st === 'interrupted' || st === 'ended') {
+      hint.hidden = true;
+    }
+  }
   function initSR(){
     var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) return null;
@@ -2417,53 +2655,257 @@
           answerInput.value = typed + finalText.trim();
         }
         autosizeInput();
-        stopListening();
+        stopListening(false);
+        setVoiceState('thinking');
         scheduleAutoSend();
       }
     };
     r.onerror = function(ev){
-      if (ev && (ev.error === 'not-allowed' || ev.error === 'service-not-allowed')) {
+      var err = (ev && ev.error) || '';
+      if (err === 'not-allowed') {
         toast('麦克风没有权限，直接用输入框回答也可以', 'warn');
+        setVoiceState('idle');
+        return;
       }
-      setListening(false);
+      // 浏览器识别引擎不可用（Electron/内嵌页常见）：改走已配置的服务端转写。
+      if (err === 'network' || err === 'service-not-allowed' || err === 'language-not-supported' || err === 'bad-grammar') {
+        S.srBroken = true;
+        S.pendingServerListen = true;
+        toast('浏览器语音识别不可用，改用服务器转写（录音后上传），再点一次麦克风结束', 'warn');
+        return;
+      }
+      if (err === 'no-speech') { toast('没有听到声音，再点一次麦克风试试', 'warn'); return; }
+      if (err === 'aborted') return;
+      toast('语音识别出错（' + (err || '未知') + '），可直接打字', 'warn');
     };
-    r.onend = function(){ setListening(false); stopRec(); };
+    r.onend = function(){
+      setListening(false);
+      stopRec();
+      if (S.pendingServerListen) {
+        S.pendingServerListen = false;
+        if (S.stage === 'asking' || S.stage === 'followup') startServerListen();
+        else setVoiceState('idle');
+      }
+    };
     return r;
   }
   function setListening(on){
     S.listening = !!on;
     btnMic.classList.toggle('listening', !!on);
-    listenHint.hidden = !on;
+    if (on) listenHint.hidden = false;
+    else if (S.voiceState !== 'transcribing' && S.voiceState !== 'recovering') {
+      if (listenHint) listenHint.hidden = true;
+    }
     S.lamps.listening = !!on;
     if (on) S.lamps.me = '说话中'; else if (S.lamps.me === '说话中') S.lamps.me = '待机';
     paintLamps();
   }
+  // 打断：在播报时按麦克风，先停掉在途/正在播的 TTS，避免把自己的声音录进去
+  function stopTtsForListen(){
+    var speakingNow = !!(S.speaking || (audio && !audio.paused));
+    if (!speakingNow) return false;
+    S.audioSeq++;
+    if (S.ttsAbort) { try { S.ttsAbort.abort(); } catch(e) {} }
+    try { audio.pause(); audio.removeAttribute('src'); } catch(e) {}
+    setSpeaking(false);
+    setVoiceState('interrupted');
+    toast('已打断朗读，继续听你说', 'ok');
+    return true;
+  }
   function startListening(){
     if (S.busy) return;
     if (S.stage !== 'asking' && S.stage !== 'followup') return;
-    if (!S.sr) {
-      toast('这个浏览器/内嵌页不支持语音识别，直接用输入框回答', 'warn');
-      answerInput.focus();
-      return;
-    }
     if (S.listening) return;
     // 不清掉用户已经敲的字：语音结果是"接在后面"，不是"替换"
     S.listenStartAt = Date.now();
     S.firstWordAt = 0;
     var lt = el('latency');
     if (lt) { lt.hidden = true; lt.className = 'latency'; }
+    stopTtsForListen();
+    if (!S.sr || S.srBroken) { startServerListen(); return; }
     try {
       S.sr.start();
       setListening(true);
+      setVoiceState('listening');
       startRec();
     } catch(e) {
-      toast('麦克风启动失败，重试一次或直接打字', 'warn');
-      setListening(false);
+      if (e && /already started/i.test(String(e.message || ''))) return;
+      S.srBroken = true;
+      startServerListen();
     }
   }
-  function stopListening(){
+  // ── 服务端转写兜底：浏览器识别不可用时，录音→上传 →/media/finish 转写 ──
+  var serverListenSeq = 0, listenLevelTimer = null, listenAC = null, listenAnalyser = null;
+  function stopListenLevel(){
+    if (listenLevelTimer) { clearInterval(listenLevelTimer); listenLevelTimer = null; }
+    try { if (listenAC && listenAC.close) listenAC.close(); } catch(e) {}
+    listenAC = null; listenAnalyser = null;
+  }
+  function stopListenTracks(){
+    try { if (S.listenStream) S.listenStream.getTracks().forEach(function(t){ try { t.stop(); } catch(e) {} }); } catch(e) {}
+    S.listenStream = null;
+  }
+  function startServerListen(){
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      toast('这个环境不能录音也不能识别语音，直接用输入框回答', 'warn');
+      answerInput.focus();
+      return;
+    }
+    if (S.listening && S.serverListening) return;
+    var seq = ++serverListenSeq;
+    S.serverListening = true;
+    S.listenDiscard = false;
+    setListening(true);
+    setVoiceState('listening');
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream){
+      if (seq !== serverListenSeq || !S.listening) { stream.getTracks().forEach(function(t){ t.stop(); }); return; }
+      S.listenStream = stream;
+      S.listenChunks = [];
+      var mime = pickRecMime();
+      var rec;
+      try { rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+      catch(e) { stopListenTracks(); S.serverListening = false; setListening(false); setVoiceState('idle'); toast('当前浏览器不能录音，直接打字也可以', 'warn'); return; }
+      S.listenRec = rec;
+      rec.ondataavailable = function(ev){ if (ev.data && ev.data.size) S.listenChunks.push(ev.data); };
+      rec.onstop = function(){
+        var type = rec.mimeType || mime || 'audio/webm';
+        var blob = new Blob(S.listenChunks || [], { type: type });
+        S.listenChunks = [];
+        S.listenRec = null;
+        S.serverListening = false;
+        if (S.listenTimer) { clearTimeout(S.listenTimer); S.listenTimer = null; }
+        stopListenLevel();
+        stopListenTracks();
+        if (S.listenDiscard || seq !== serverListenSeq || !blob.size) {
+          S.listenDiscard = false;
+          setListening(false); setVoiceState('idle');
+          return;
+        }
+        uploadSpokenAudio(blob, S.sid);
+      };
+      rec.start();
+      startListenLevel(stream, seq, rec);
+      S.listenTimer = setTimeout(function(){ try { if (S.listenRec && S.listenRec.state !== 'inactive') stopServerListen(); } catch(e) {} }, 60000);
+    }).catch(function(err){
+      if (seq !== serverListenSeq) return;
+      S.serverListening = false;
+      setListening(false); setVoiceState('idle');
+      var n = (err && err.name) || '';
+      toast(n === 'NotAllowedError' ? '麦克风没有授权；允许后再点一次，或直接打字'
+        : (n === 'NotFoundError' ? '没有找到麦克风，直接打字也可以' : '麦克风打不开，直接打字也可以'), 'warn');
+      answerInput.focus();
+    });
+  }
+  function startListenLevel(stream, seq, rec){
+    // 静音断句：说过话后连续约 1.6 秒安静就自动结束本轮并转写；不支持音频分析时保持手动结束
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      listenAC = new AC();
+      var src = listenAC.createMediaStreamSource(stream);
+      listenAnalyser = listenAC.createAnalyser();
+      listenAnalyser.fftSize = 512;
+      src.connect(listenAnalyser);
+      var data = new Uint8Array(listenAnalyser.fftSize);
+      var quietSince = 0, spoke = false;
+      listenLevelTimer = setInterval(function(){
+        if (seq !== serverListenSeq || !S.listenRec || S.listenRec !== rec) return;
+        try {
+          listenAnalyser.getByteTimeDomainData(data);
+          var sum = 0;
+          for (var i = 0; i < data.length; i++) { var d = (data[i] - 128) / 128; sum += d * d; }
+          var rms = Math.sqrt(sum / data.length);
+          var now = Date.now();
+          if (rms > 0.035) { spoke = true; quietSince = 0; }
+          else if (spoke && rms < 0.012) {
+            if (!quietSince) quietSince = now;
+            else if (now - quietSince > 1600) { quietSince = 0; spoke = false; stopServerListen(); }
+          } else if (!spoke) quietSince = 0;
+        } catch(e) {}
+      }, 150);
+    } catch(e) {}
+  }
+  function stopServerListen(){
+    if (S.listenTimer) { clearTimeout(S.listenTimer); S.listenTimer = null; }
+    stopListenLevel();
+    try { if (S.listenRec && S.listenRec.state !== 'inactive') { S.listenRec.stop(); return; } } catch(e) {}
+    stopListenTracks();
+    if (!S.listenRec) { S.serverListening = false; setListening(false); if (!S.busy) setVoiceState('idle'); }
+  }
+  function uploadSpokenAudio(blob, sid){
+    if (!blob || !blob.size || !sid || sid !== S.sid || S.stage === 'ended') {
+      setListening(false); setVoiceState('idle'); return;
+    }
+    setListening(false);
+    setVoiceState('transcribing');
+    var mime = String(blob.type || 'audio/webm').split(';')[0] || 'audio/webm';
+    var ext = mime.indexOf('mp4') >= 0 ? 'mp4' : (mime.indexOf('ogg') >= 0 ? 'ogg' : 'webm');
+    var maxBytes = Number(S.video && S.video.maxBytes) || 48 * 1024 * 1024;
+    if (blob.size > maxBytes) { toast('这段录音太长，分段说或直接打字', 'warn'); setVoiceState('idle'); return; }
+    var started = Date.now();
+    api('media/init', { sid: sid, bytes: blob.size, mime: mime, name: 'voice.' + ext, analyze: 'transcript' })
+      .then(function(j){
+        if (!j || !j.ok) throw new Error((j && j.message) || '上传初始化失败');
+        var uploadId = j.uploadId, chunkBytes = Number(j.chunkBytes) || 2 * 1024 * 1024, offset = Number(j.offset) || 0;
+        function postChunk(tries){
+          if (offset >= blob.size) return api('media/finish', { sid: sid, uploadId: uploadId });
+          var slice = blob.slice(offset, Math.min(offset + chunkBytes, blob.size));
+          return fetch(BASE + '/media/chunk?sid=' + encodeURIComponent(sid) + '&uploadId=' + uploadId + '&offset=' + offset, {
+            method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: slice
+          }).then(function(r){
+            return r.json().then(function(v){ return { status: r.status, body: v }; });
+          }).then(function(res){
+            if (res.body && res.body.ok) { offset = Number(res.body.offset) || (offset + slice.size); return postChunk(0); }
+            if (res.status === 409 && res.body && Number(res.body.offset) >= 0 && tries < 2) { offset = Number(res.body.offset) || 0; return postChunk(tries + 1); }
+            throw new Error((res.body && res.body.message) || ('上传失败 ' + res.status));
+          });
+        }
+        return postChunk(0);
+      })
+      .then(function(j){
+        if (sid !== S.sid || S.stage === 'ended') { setVoiceState('idle'); return; }
+        if (!j || !j.ok) throw new Error((j && j.message) || '转写失败');
+        var transcript = String(j.transcript || '').trim();
+        var ms = Date.now() - started;
+        if (transcript) {
+          var cur = String(answerInput.value || '').trim();
+          // 用户手敲过的内容保留在前面，语音只追加；不覆盖已定稿草稿
+          answerInput.value = cur ? (cur + '\n' + transcript) : transcript;
+          autosizeInput();
+          S.firstWordAt = Date.now();
+          var lt = el('latency');
+          if (lt) { lt.textContent = '转写 ' + ms + 'ms'; lt.className = 'latency' + (ms > 8000 ? ' slow' : ''); lt.hidden = false; }
+          setVoiceState('thinking');
+          scheduleAutoSend();
+        } else {
+          setVoiceState('idle');
+          toast('没有识别到文字' + (j.asrError ? ('（' + j.asrError + '）') : '') + '；再点麦克风说一次或直接打字', 'warn');
+        }
+      })
+      .catch(function(e){
+        if (sid !== S.sid) return;
+        setVoiceState('idle');
+        toast('语音转写失败：' + ((e && e.message) || '网络异常') + '；可再点一次麦克风重试，或直接打字', 'warn');
+      });
+  }
+  // discard=true：取消本轮（提交/挂断/换状态），不触发转写上传
+  function stopListening(discard){
+    if (discard) {
+      S.listenDiscard = true;
+      serverListenSeq++;
+      S.serverListening = false;
+      stopListenTracks();
+    }
+    if (S.serverListening || S.listenRec || S.listenDiscard) {
+      stopServerListen();
+      setListening(false);
+      if (S.listenDiscard) { S.listenDiscard = false; setVoiceState('idle'); }
+      stopRec();
+      return;
+    }
     try { if (S.sr) S.sr.stop(); } catch(e) {}
     setListening(false);
+    if (S.voiceState !== 'transcribing') setVoiceState('idle');
     stopRec();
   }
   function scheduleAutoSend(){
@@ -2479,7 +2921,8 @@
     var text = String(answerInput.value || '').trim();
     if (!text) { toast('还没有听到内容，再说一次或直接打字', 'warn'); return; }
     if (S.autoTimer) { clearTimeout(S.autoTimer); S.autoTimer = null; }
-    stopListening();
+    stopListening(true);
+    setVoiceState('thinking');
     captureFrame({ key: true });
     var mediaId = S.mediaId || '';
     // 草稿先留着：提交失败（宿主没开、网络抖一下）得把用户敲的字还给他。
@@ -2927,7 +3370,7 @@
   function hideOverlays(){ reviewOverlay.hidden = true; endOverlay.hidden = true; startOverlay.hidden = true; videoOverlay.hidden = true; }
 
   btnMic.addEventListener('click', function(){
-    if (S.listening) stopListening();
+    if (S.listening) stopListening(false);
     else startListening();
   });
   btnSend.addEventListener('click', sendAnswer);

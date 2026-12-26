@@ -42,6 +42,7 @@ import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getStickerStore } from 'dsh-qqbot-muu/sticker-store';
 import { getScheduleStore } from 'dsh-qqbot-muu/schedule-store';
+import { careSnapshot } from 'dsh-qqbot-muu/care-dock';
 import { listOperatorGrants } from 'dsh-qqbot-muu/operator-grants';
 import { reviewRelationships } from 'dsh-qqbot-muu/relationship-review';
 import { listPendingReview, resolvePendingReview } from 'dsh-qqbot-muu/catchup';
@@ -610,8 +611,8 @@ function route(ctx, method, path, handler) {
   let reg = routeByPath.get(path);
   if (!reg) {
     reg = { handlers: new Map() };
-    routeByPath.set(path, reg);
-    ctx.effect(() => ctx.webServer.register({
+    ctx.effect(() => {
+      const unregister = ctx.webServer.register({
       kind: 'exact',
       path,
       handler: async (req, res) => {
@@ -621,7 +622,15 @@ function route(ctx, method, path, handler) {
         if (!h) return writeJson(res, 405, { error: 'method not allowed' });
         try { await h(req, res); } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
       },
-    }), `qqbot-settings: ${path}`);
+      });
+      routeByPath.set(path,reg);
+      return () => {
+        if (routeByPath.get(path) !== reg) return;
+        routeByPath.delete(path);
+        reg.handlers.clear();
+        unregister?.();
+      };
+    }, `qqbot-settings: ${path}`);
   }
   for (const m of methods) reg.handlers.set(m, handler);
 }
@@ -696,6 +705,41 @@ export function apply(ctx) {
       needRestart: !same,
       summary: !running ? 'unknown' : (same ? 'running-current' : 'restart-needed'),
     });
+  });
+  // v22：只读「为什么保留/换会话」诊断（匿名 keyHash/sidHash + 数值；无原文/账号/密钥）
+  route(ctx, 'GET', '/api/qqbot-settings/rotate-diagnostics', async (req, res) => {
+    try {
+      const u = new URL(req.url ?? '/', 'http://x');
+      const limit = Math.min(80, Math.max(1, Number(u.searchParams.get('limit')) || 20));
+      const root = resolveContextlessDataRoot();
+      if (!root) {
+        writeJson(res, 200, { ok: true, available: false, reason: 'unknown-data-root', items: [] });
+        return;
+      }
+      const p = join(root, '.qqbot', 'session-rotate', 'diagnostics.json');
+      let items = [];
+      let updatedAt = 0;
+      try {
+        const j = JSON.parse(readFileSync(p, 'utf8'));
+        items = Array.isArray(j) ? j : (Array.isArray(j?.items) ? j.items : []);
+        updatedAt = Number(j?.updatedAt) || 0;
+      } catch { /* 无诊断文件 → 未知，不拿估算冒充 */ }
+      let effective = null;
+      try {
+        const rc = await import('./dist/features/rotate-config.js');
+        const base = (viewOf(ctx.settings, NS) || {}).value || {};
+        const val = Object.assign({}, base, readOwnSettings(NS));
+        const t = rc.normalizeTurnLimit('task', val.sessionRotateTaskTurns, { allowLegacy: true });
+        const c = rc.normalizeTurnLimit('chat', val.sessionRotateChatTurns, { allowLegacy: true });
+        effective = {
+          sessionRotate: val.sessionRotate !== false,
+          strictTurns: rc.normalizeStrictTurns(val.sessionRotateStrictTurns).value,
+          task: { value: t.value, source: t.source, warning: t.warning },
+          chat: { value: c.value, source: c.source, warning: c.warning },
+        };
+      } catch { /* 配置解析失败保持 null（未知） */ }
+      writeJson(res, 200, { ok: true, available: items.length > 0, updatedAt, total: items.length, effective, items: items.slice(-limit) });
+    } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
   route(ctx, 'GET', '/api/qqbot-settings/_debug', async (_req, res) => {
     try {
@@ -3870,6 +3914,21 @@ function editPrompt(id){
     };
   }
 
+  route(ctx, ['GET','POST'], '/api/qqbot-settings/care-list', async (req,res) => {
+    const change = req.method === 'POST' ? await readJsonBody(req) : null;
+    const ns = change ? change.ns : new URL(req.url,'http://local').searchParams.get('ns');
+    const bot = typeof ns === 'string' && ns && nsBot(ns);
+    if (!bot?.cwd || bot.id !== ns || !existsSync(bot.cwd)) return writeJson(res,400,{ok:false,error:'未定位当前机器人数据根'});
+    res.setHeader?.('Cache-Control','no-store');
+    try {
+      const shared = parsePatch().bots.some(b => {
+        const other = b.id !== ns && nsBot(b.id);
+        return other?.cwd && resolve(other.cwd).toLowerCase() === resolve(bot.cwd).toLowerCase();
+      });
+      const data = careSnapshot(bot,change,shared);
+      writeJson(res,data.ok?200:409,data);
+    } catch { writeJson(res,500,{ok:false,error:'权限名单不可读，请检查文件后刷新'}); }
+  });
   function nsBot(ns) {
     const { bots } = parsePatch();
     const id = ns && ns !== 'im-qqbot' ? String(ns) : 'im-qqbot';
@@ -6996,7 +7055,18 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
 
   // 订阅宿主会话事件：assistant/message = 这一轮 AI 真的说话了（判据见上）
   //   ⚠️ 只绑一次（全局单例），否则两个 bot 实例会各推一帧、前端重复处理
+  // v0.1.36 卸载后全局标志可能还在，以宿主已移除路由为准。
+  if (ctx.webServer?.exact instanceof Map && !ctx.webServer.exact.has('/api/qqbot-settings/workspace/watch')) {
+    WS_HUB.bound = WS_HUB.registered = false;
+  }
   if (!WS_HUB.bound) {
+    const owner = WS_HUB.owner = {};
+    ctx.effect(() => () => {
+      if (WS_HUB.owner !== owner) return;
+      WS_HUB.bound = WS_HUB.registered = false;
+      for (const watcher of WS_HUB.watchers) { try { watcher.end(); } catch {} }
+      WS_HUB.watchers.clear();
+    });
     WS_HUB.bound = true;
     ctx.on('session/event', (session, event) => {
       try {
