@@ -63,6 +63,40 @@ export const ROTATE_RECENT_RAW = 6;
 /** 摘要拆成事实进记忆库的上限 */
 export const ROTATE_MAX_FACTS = 3;
 
+/** ── 2026-12-24 R2：轮换阈值必须以「压缩后实际占用 / 模型实际上下文」为准 ──
+ *
+ *  旧实现只比**写死的绝对值**（30000 / 60000 / 100000），完全不看窗口大小。
+ *  2026-12-24 本机实测到同一个模型声明 131072、实际只给了 32768
+ *  （GET 127.0.0.1:8180/v1/models → context_length=32768），于是：
+ *    · 131072 窗口：占用 80k 已 61%，但没到 100k → 不换，继续堆到截断；
+ *    · 32768  窗口：占用 33k 早已超窗，但没到 60k → 不换，请求被引擎直接拒。
+ *  所以新增「窗口占用比」这一等判据：占用比 >= 阈值就必须换档，
+ *  绝对值阈值退化为**上限保护**（窗口很大时别无限拖）。
+ *
+ *  注意：窗口值只能来自①显式配置 ②向引擎实际询问；**不许**用 models.json
+ *  或 profile 文案里的声明值顶替（见 selftest-rotate-threshold.mjs 的复现说明）。
+ */
+export const DEFAULT_ROTATE_USED_RATIO_TASK = 0.6;
+export const DEFAULT_ROTATE_USED_RATIO_CHAT = 0.75;
+/** 拿不到窗口时用的保守回退（宁可早换，也不要撞引擎上限） */
+export const FALLBACK_CONTEXT_WINDOW = 32768;
+/** 输出预算：估算占用时要给回复留出空间，否则「刚好塞满」也会被拒 */
+export const ROTATE_OUTPUT_RESERVE_RATIO = 0.08;
+
+/** 解析上下文窗口：显式配置 → 会话可观测值 → 保守回退。
+ *  @returns {{tokens:number, source:string}} */
+export function resolveContextWindow(config, agent) {
+    const fromCfg = Number(config?.sessionContextWindow ?? config?.maxContextTokens ?? 0);
+    if (Number.isFinite(fromCfg) && fromCfg >= 4096)
+        return { tokens: Math.round(fromCfg), source: 'config' };
+    for (const v of [agent?.contextWindow, agent?.model?.contextWindow, agent?.modelInfo?.contextLength]) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 4096)
+            return { tokens: Math.round(n), source: 'agent' };
+    }
+    return { tokens: FALLBACK_CONTEXT_WINDOW, source: 'fallback' };
+}
+
 const TURNS_VERSION = 1;
 
 function intOf(v, dflt, min, max) {
@@ -390,19 +424,43 @@ export async function maybeRotate({ manager, key, scope, peerId, config, logger,
             ? intOf(config?.sessionRotateChatTokens ?? config?.sessionRotateTokensChat ?? DEFAULT_ROTATE_TOKENS_CHAT, DEFAULT_ROTATE_TOKENS_CHAT, 1000, 10000000)
             : intOf(config?.sessionRotateTokens ?? DEFAULT_ROTATE_TOKEN_LIMIT, DEFAULT_ROTATE_TOKEN_LIMIT, 1000, 10000000);
     const estTokens = estimateAgentTokens(live.agent);
-    logger?.debug?.('[rotate] ' + why + ' key=' + key + ' turns=' + turns + '/' + maxTurns + ' est=' + estTokens + '/' + tokenLimit);
+    // ── 2026-12-24 R2：窗口占用比是一等判据 ──
+    const ctxWin = resolveContextWindow(config, live.agent);
+    const usable = Math.max(4096, Math.round(ctxWin.tokens * (1 - ROTATE_OUTPUT_RESERVE_RATIO)));
+    const ratioLimit = taskMode
+        ? Number(config?.sessionRotateTaskUsedRatio ?? config?.sessionRotateUsedRatioTask ?? DEFAULT_ROTATE_USED_RATIO_TASK)
+        : chatMode
+            ? Number(config?.sessionRotateChatUsedRatio ?? config?.sessionRotateUsedRatioChat ?? DEFAULT_ROTATE_USED_RATIO_CHAT)
+            : Number(config?.sessionRotateUsedRatio ?? DEFAULT_ROTATE_USED_RATIO_CHAT);
+    const ratio = Number.isFinite(ratioLimit) && ratioLimit > 0.1 && ratioLimit <= 1
+        ? ratioLimit
+        : DEFAULT_ROTATE_USED_RATIO_CHAT;
+    const usedRatio = usable > 0 ? estTokens / usable : 0;
+    logger?.debug?.('[rotate] ' + why + ' key=' + key + ' turns=' + turns + '/' + maxTurns
+        + ' est=' + estTokens + '/' + tokenLimit
+        + ' win=' + ctxWin.tokens + '(' + ctxWin.source + ') used=' + (usedRatio * 100).toFixed(1) + '%/' + (ratio * 100) + '%');
     const overTurns = turns >= maxTurns;
     const overTokens = estTokens > tokenLimit;
-    if (!overTurns && !overTokens) {
+    // 占用比超线 = 容量侧信号；但少量轮次时**不能单独换档**（2026-12-25 修）：
+    //   实测仅 4 轮、est=23088 时会因为系统提示/信条等注入块占满 32768 窗口的 76%
+    //   就立刻换新会话；而新会话首条又会重新注入同一批块，换完照样满 —— 只是把
+    //   历史切碎、让用户看到"动不动就开新会话"。
+    //   规则：
+    //     · 轮数达线（maxTurns）→ 可换（长会话上限，避免无限堆积）；
+    //     · 仅凭占用比/绝对值 → 还必须轮数达到安全下限（min(maxTurns, 20)），
+    //       越过这个下限仍满，才真换；轮数个位数时由上下文压缩兜底。
+    const overRatio = usedRatio >= ratio;
+    const capacityHit = (overRatio || overTokens) && turns >= Math.min(maxTurns, 20);
+    if (!overTurns && !capacityHit) {
         if (dirty)
             saveTurns(root, key, state);
-        return { rotated: false, reason: 'below-threshold', turns, estTokens, scenario, maxTurns, tokenLimit, score: verdict?.score ?? 0 };
+        return { rotated: false, reason: 'below-threshold', turns, maxTurns, estTokens, scenario, tokenLimit, score: verdict?.score ?? 0, contextWindow: ctxWin.tokens, contextWindowSource: ctxWin.source, usedRatio };
     }
     const idleMs = prevAt > 0 ? now - prevAt : 0;
     if (idleMs < ROTATE_IDLE_MIN_MS) {
         if (dirty)
             saveTurns(root, key, state);
-        return { rotated: false, reason: 'not-idle', turns, estTokens, idleMs };
+        return { rotated: false, reason: 'not-idle', turns, estTokens, idleMs, contextWindow: ctxWin.tokens, usedRatio };
     }
     // ── 到这里才真动 ──
     state.rotating = true;

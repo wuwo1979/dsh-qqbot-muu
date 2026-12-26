@@ -33,26 +33,8 @@ if not defined QQBOT_PY if exist "%QQBOT_ROOT%\.venv-draw\Scripts\python.exe" se
 if not defined QQBOT_PY set "QQBOT_PY=python"
 if not defined QQBOT_PYW if exist "%QQBOT_ROOT%\.venv-draw\Scripts\pythonw.exe" set "QQBOT_PYW=%QQBOT_ROOT%\.venv-draw\Scripts\pythonw.exe"
 if not defined QQBOT_PYW set "QQBOT_PYW=pythonw"
-rem 2026-12-20: fan-mode moved below the root walk (it needs QQBOT_ROOT)
-set "PYEXE=%QQBOT_PY%"
-start "" /min "%PYEXE%" "%QQBOT_ROOT%\scripts\fan-mode.py" --task --minutes 30
-set "PORT=8180"
-rem 2026-12-19: strata upgrades delete old version dirs -> pick newest dynamically
-if not defined STRATA for /f "delims=" %%D in ('dir /b /ad /o-n "%LOCALAPPDATA%\Strata\components\control" 2^>nul') do if not defined STRATA if exist "%LOCALAPPDATA%\Strata\components\control\%%D\bin\strata.cmd" set "STRATA=%LOCALAPPDATA%\Strata\components\control\%%D\bin\strata.cmd"
-rem (was: a hardcoded set "STRATA=<this user>\.local Strata control version>\bin\strata.cmd")
-set "CFG_SRC=%QQBOT_ROOT%\services\compute\strata-qwen4-ud-341k.json"
-set "RUNTIME_DIR=%LOCALAPPDATA%\qqbot\strata-runtime"
-set "CFG=%RUNTIME_DIR%\strata-qwen4-ud-341k.json"
-if not exist "%RUNTIME_DIR%" mkdir "%RUNTIME_DIR%" >nul 2>&1
-copy /Y "%CFG_SRC%" "%CFG%" >nul 2>&1
-if not exist "%CFG%" set "CFG=%CFG_SRC%"
-rem P1-d: the packaged profile carries <STRATA:control>/<REPO> placeholders (it must stay
-rem portable for other machines). strata reads cwd straight out of it and passes cwd to
-rem subprocess -- a placeholder or a missing dir there is WinError 267 with no useful text.
-rem Resolve placeholders on a runtime copy; never write the packaged profile. Failure is non-fatal on purpose.
-if exist "%QQBOT_ROOT%\services\portable-profile.py" "%QQBOT_PY%" "%QQBOT_ROOT%\services\portable-profile.py" "%CFG%"
-set "LOG=%QQBOT_ROOT%\logs\strata-qwen4-ud-console.log"
-
-echo [compute] %DATE% %TIME% serve qwen4-ud-q4_k_xl (341k ctx) on %PORT% >> "%LOG%"
-"%STRATA%" serve --profile "%CFG%" --host 127.0.0.1 --port %PORT% >> "%LOG%" 2>&1
-echo [compute] %DATE% %TIME% qwen4-ud exited rc=%ERRORLEVEL% >> "%LOG%"
+call "%~dp0prepare-strata-profile.cmd" "strata-qwen4-ud-341k.json"
+if errorlevel 1 exit /b 6
+start "" /min "%QQBOT_PY%" "%QQBOT_ROOT%\scripts\fan-mode.py" --task --minutes 30
+call "%STRATA_CLI%" serve --profile "%STRATA_PROFILE%" --host 127.0.0.1 --port 8180 >> "%QQBOT_ROOT%\logs\strata-qwen4-ud-341k-console.log" 2>&1
+exit /b %errorlevel%

@@ -11,7 +11,48 @@
     --line:rgba(125,211,252,.22); --text:#e8f2ff; --muted:#9fb3c8;
     --accent:#67e8f9; --accent2:#34d399; --warn:#fbbf24; --danger:#f87171;
     --shadow:0 18px 60px rgba(0,0,0,.45);
+    /* 流浪地球皮肤（2026-12-24）：默认关闭时这些变量等于旧配色，开皮肤只换这几个值 */
+    --hud:#ff8a3d; --hud2:#ffd08a; --hudLine:rgba(255,138,61,.34); --hudGlow:rgba(255,138,61,.28);
   }
+  /* ── 数字生命皮肤 ───────────────────────────────────────────────
+     参照《流浪地球》的"行星发动机 HUD"：橙金主色 + 冷蓝底 + 扫描线 + 边角刻度。
+     只改视觉层，不动任何交互与布局尺寸 —— 通话中切换皮肤不会让按钮位移。 */
+  body.skin-earth{
+    --bg:#04070d; --panel:rgba(9,13,22,.78); --panel2:rgba(10,15,26,.92);
+    --line:rgba(255,138,61,.30); --text:#f6efe6; --muted:#9aa6b8;
+    --accent:#ff9a4d; --accent2:#ffc46b;
+    --shadow:0 18px 60px rgba(0,0,0,.55);
+  }
+  body.skin-earth .stage{background:radial-gradient(circle at 50% 18%,#1a1206 0%,#0a0d15 46%,#03050a 100%)}
+  body.skin-earth .layer{filter:saturate(1.06) contrast(1.1) brightness(1.04) sepia(.16) hue-rotate(-8deg)}
+  body.skin-earth .vignette{background:radial-gradient(ellipse at 50% 32%,transparent 38%,rgba(2,4,8,.78) 100%)}
+  /* 扫描线：低透明度横向条纹，模拟老式 CRT/发动机监控屏 */
+  body.skin-earth .grain{
+    opacity:.16;
+    background-image:repeating-linear-gradient(180deg,rgba(255,160,90,.10) 0 1px,transparent 1px 3px);
+    mix-blend-mode:screen;animation:scanShift 8s linear infinite}
+  @keyframes scanShift{from{background-position-y:0}to{background-position-y:24px}}
+  body.skin-earth .avatar{background:linear-gradient(135deg,#ffb066,#ff7a2f);color:#1a0d03;box-shadow:0 0 0 2px rgba(255,138,61,.34),0 8px 24px rgba(255,120,40,.22)}
+  body.skin-earth .role{border-color:var(--hudLine);background:rgba(255,138,61,.10);color:#ffc99a}
+  body.skin-earth .qchip{color:#ffd9b8;background:rgba(60,28,8,.72);border-color:rgba(255,138,61,.4)}
+  body.skin-earth .dot{background:#ffb066;box-shadow:0 0 10px rgba(255,138,61,.8)}
+  body.skin-earth .send{background:linear-gradient(135deg,#ffb066,#ff7a2f);color:#1a0d03}
+  body.skin-earth .title{color:#ffb066}
+  /* 边角刻度装饰：纯 CSS 伪元素，不占布局、不吃点击 */
+  body.skin-earth #app::before,body.skin-earth #app::after{
+    content:'';position:absolute;inset:10px;z-index:15;pointer-events:none;
+    border:1px solid rgba(255,138,61,.16);border-radius:6px}
+  body.skin-earth #app::after{
+    inset:16px;border:0;
+    background:
+      linear-gradient(90deg,var(--hudLine) 0 26px,transparent 26px) top left/100% 1px no-repeat,
+      linear-gradient(90deg,transparent calc(100% - 26px),var(--hudLine) calc(100% - 26px)) bottom left/100% 1px no-repeat,
+      linear-gradient(180deg,var(--hudLine) 0 26px,transparent 26px) top left/1px 100% no-repeat,
+      linear-gradient(180deg,transparent calc(100% - 26px),var(--hudLine) calc(100% - 26px)) top right/1px 100% no-repeat}
+  /* 面板统一加一角切角，像仪表盘 */
+  body.skin-earth .caption,body.skin-earth .console,body.skin-earth .startCard{
+    border-color:var(--hudLine);
+    box-shadow:var(--shadow),inset 0 0 0 1px rgba(255,138,61,.06),0 0 32px rgba(255,120,40,.06)}
   *{box-sizing:border-box}
   html,body{height:100%;overflow:hidden}
   body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,"Microsoft YaHei","PingFang SC",sans-serif;overflow:hidden;overscroll-behavior:none;-webkit-font-smoothing:antialiased}
@@ -38,6 +79,24 @@
   .captionWrap{position:absolute;left:50%;transform:translateX(-50%);bottom:132px;z-index:18;width:min(92vw,820px);display:flex;flex-direction:column;gap:8px;pointer-events:none}
   @media (max-height:560px){.captionWrap{bottom:112px}}
   .qchip{align-self:flex-start;font-size:11px;color:#a5f3fc;background:rgba(8,47,73,.72);border:1px solid rgba(103,232,249,.28);border-radius:99px;padding:4px 10px}
+  /* 每题倒计时条：跟 qchip 同一行靠右，颜色随剩余时间走（正常/紧张/超时） */
+  .qhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;pointer-events:none}
+  .qhead .qclock{pointer-events:auto}
+  .qclock{display:none;align-items:center;gap:6px;margin-left:auto;font-size:12px;font-variant-numeric:tabular-nums;
+    color:#cbd5e1;background:rgba(15,23,42,.7);border:1px solid rgba(148,163,184,.22);border-radius:99px;
+    padding:4px 6px 4px 10px;backdrop-filter:blur(8px);transition:background .3s,color .3s,border-color .3s}
+  .qclock.on{display:inline-flex}
+  .qclock.warn{color:#fde68a;border-color:rgba(250,204,21,.5);background:rgba(66,52,6,.72)}
+  .qclock.over{color:#fecaca;border-color:rgba(248,113,113,.55);background:rgba(69,10,10,.75)}
+  .qclock.paused{opacity:.62}
+  .qclock.paused .qclockNum{text-decoration:line-through;text-decoration-thickness:1px}
+  .qclockNum{font-weight:700;min-width:38px;text-align:center}
+  .qclockHint{font-size:10.5px;opacity:.75;max-width:96px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .qclockBtn{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;
+    border:1px solid rgba(148,163,184,.24);background:rgba(255,255,255,.06);color:inherit;cursor:pointer;padding:0}
+  .qclockBtn:hover:not(:disabled){background:rgba(255,255,255,.16)}
+  .qclockBtn:disabled{opacity:.35;cursor:not-allowed}
+  @media (max-width:720px){.qclockHint{display:none}}
   /* 题目/对话区必须能滚：外层 pointer-events:none 只用来不挡立绘，字幕卡片自己恢复指针与滚动 */
   .caption{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:13px 16px;box-shadow:var(--shadow);backdrop-filter:blur(14px);max-height:min(40vh,320px);overflow-y:auto;overflow-x:hidden;pointer-events:auto;touch-action:pan-y;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:thin}
   .caption::-webkit-scrollbar{width:6px}
@@ -67,6 +126,120 @@
   .send{border:0;border-radius:99px;background:linear-gradient(135deg,#22d3ee,#34d399);color:#04131c;font-weight:700;font-size:13px;padding:8px 16px;cursor:pointer;white-space:nowrap}
   .send[disabled]{opacity:.45;cursor:not-allowed}
   .navRow{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;width:min(94vw,820px);margin:0 auto}
+
+  /* ── 通话控制台（2026-12-24）：形象 / 模型 / 语音 / 摄像头 集中一处 ──────
+     原来这些开关散在 navRow 里，通话中想换形象得先挂断重进；
+     现在右上角一个入口，随手改、立即生效，且都能在通话中改。 */
+  .consoleBtn{position:absolute;right:18px;top:74px;z-index:24;width:38px;height:38px;border-radius:12px;
+    border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.74);color:#dbeafe;cursor:pointer;
+    display:grid;place-items:center;backdrop-filter:blur(10px);transition:border-color .18s,background .18s}
+  .consoleBtn:hover{border-color:rgba(103,232,249,.5)}
+  .consoleBtn[hidden]{display:none}
+  .console{position:absolute;right:18px;top:120px;z-index:25;width:min(92vw,332px);max-height:calc(100dvh - 200px);
+    overflow-y:auto;background:var(--panel2);border:1px solid var(--line);border-radius:16px;padding:14px;
+    box-shadow:var(--shadow);backdrop-filter:blur(16px);display:flex;flex-direction:column;gap:13px}
+  .console[hidden]{display:none}
+  .console h3{margin:0;font-size:12px;letter-spacing:.14em;color:var(--muted);font-weight:600;text-transform:uppercase}
+  .cgroup{display:flex;flex-direction:column;gap:7px}
+  /* 分组可折叠（2026-12-25）：控制台五组全摊开在手机上一屏放不下，
+     点标题收起。标题右侧那格既能显示「当前值」也能显示折叠箭头。 */
+  .cgroup>.clabel{font-size:11px;color:#8aa4bd;display:flex;justify-content:space-between;align-items:center;gap:8px;
+    cursor:pointer;user-select:none;border-radius:8px;padding:3px 4px;margin:-3px -4px;transition:background .16s}
+  .cgroup>.clabel:hover{background:rgba(148,163,184,.09)}
+  .cgroup>.clabel:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  .cgroup>.clabel b{color:var(--accent);font-weight:600;display:flex;align-items:center;gap:5px}
+  .cgroup>.clabel .caret{width:0;height:0;border-left:4.5px solid currentColor;border-top:4px solid transparent;
+    border-bottom:4px solid transparent;transition:transform .18s;color:#8aa4bd;flex:none}
+  .cgroup[data-fold="1"]>.clabel .caret{transform:rotate(90deg)}
+  .cgroup[data-fold="1"]>.cbody{display:none}
+  .cbody{display:flex;flex-direction:column;gap:7px}
+  .chips{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+  .chip{border:1px solid rgba(148,163,184,.24);background:rgba(8,20,38,.55);border-radius:10px;color:#cfe2f3;
+    font-size:12.5px;padding:8px 6px;cursor:pointer;text-align:center;transition:border-color .16s,background .16s;line-height:1.3}
+  .chip:hover{border-color:rgba(103,232,249,.42)}
+  .chip.on{border-color:rgba(103,232,249,.68);background:rgba(8,47,73,.62);color:#eafcff;box-shadow:0 0 0 2px rgba(34,211,238,.1)}
+  .chip small{display:block;font-size:10px;color:#84a0b8;margin-top:2px;font-weight:400}
+  .chip.on small{color:#9fd8e8}
+  .cselect{width:100%;background:rgba(8,20,38,.7);border:1px solid rgba(148,163,184,.24);border-radius:10px;
+    color:#e8f2ff;font-size:12.5px;padding:9px 10px;cursor:pointer;outline:none}
+  .cselect:focus{border-color:rgba(103,232,249,.5)}
+  .cselect option{background:#0b1626;color:#e8f2ff}
+  .ctoggle{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 2px;
+    border-bottom:1px solid rgba(148,163,184,.1);cursor:pointer;font-size:12.5px;color:#cfe2f3}
+  .ctoggle:last-child{border-bottom:0}
+  .ctoggle .tl{display:flex;flex-direction:column;gap:1px;min-width:0}
+  .ctoggle .tl small{font-size:10.5px;color:#7f97ae}
+  .sw{width:38px;height:21px;border-radius:99px;background:rgba(100,116,139,.42);position:relative;flex:none;transition:background .18s}
+  .sw::after{content:'';position:absolute;left:2px;top:2px;width:17px;height:17px;border-radius:50%;background:#cbd5e1;transition:transform .18s,background .18s}
+  .ctoggle.on .sw{background:linear-gradient(135deg,#22d3ee,#34d399)}
+  .ctoggle.on .sw::after{transform:translateX(17px);background:#04131c}
+  body.skin-earth .ctoggle.on .sw{background:linear-gradient(135deg,#ffb066,#ff7a2f)}
+  body.skin-earth .chip.on{border-color:rgba(255,138,61,.68);background:rgba(60,28,8,.62);color:#ffe6cf;box-shadow:0 0 0 2px rgba(255,138,61,.12)}
+  body.skin-earth .consoleBtn:hover{border-color:rgba(255,138,61,.5)}
+  .cnote{font-size:10.5px;color:#7f97ae;line-height:1.6;border-top:1px solid rgba(148,163,184,.12);padding-top:9px}
+  .cnote b{color:#9fd8e8}
+  /* 字幕：实时解析输出，等宽数字更好认 */
+  .caption .live{display:inline-block;width:.5em;height:1em;background:var(--accent);vertical-align:-2px;
+    margin-left:2px;animation:caret 1s steps(1) infinite;border-radius:1px}
+  @keyframes caret{50%{opacity:0}}
+  .caption .partial{color:#93b4cc}
+  .latency{font-size:10.5px;color:#7f97ae;font-variant-numeric:tabular-nums;align-self:flex-end;margin-top:-2px}
+  .latency.slow{color:#fbbf24}
+
+  /* ── 直播预演：弹幕先在本地滚，节奏看顺了再接真的（2026-12-25）── */
+  .rehearsal{background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);
+    backdrop-filter:blur(14px);padding:11px 13px;display:flex;flex-direction:column;gap:9px;pointer-events:auto}
+  .rehearsal[hidden]{display:none}
+  .rhHead{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+  .rhHead b{color:var(--text);font-weight:700}
+  .rhDot{width:7px;height:7px;border-radius:99px;background:#5a708a;flex:none}
+  .rhDot.on{background:var(--accent2);box-shadow:0 0 0 3px rgba(52,211,153,.16)}
+  .rhDot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(251,191,36,.16)}
+  .rhDot.err{background:var(--danger);box-shadow:0 0 0 3px rgba(248,113,113,.16)}
+  .rhTag{font-size:10.5px;border:1px solid var(--line);border-radius:99px;padding:2px 8px;color:#a5f3fc}
+  .rhTag.dry{border-color:rgba(251,191,36,.42);color:#fde68a;background:rgba(66,32,6,.42)}
+  .rhTag.live{border-color:rgba(248,113,113,.42);color:#fecaca;background:rgba(69,10,10,.42)}
+  .rhSpacer{flex:1}
+  .rhStage{position:relative;height:118px;overflow:hidden;border-radius:10px;background:rgba(4,9,17,.55);
+    border:1px solid rgba(125,211,252,.12)}
+  .rhRow{position:absolute;left:0;right:0;display:flex;align-items:center;gap:7px;font-size:12.5px;line-height:1.5;
+    padding:0 10px;will-change:transform;animation:rhIn .28s ease both}
+  @keyframes rhIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+  .rhWho{color:#7dd3fc;font-weight:700;flex:none;max-width:6.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rhSay{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+  .rhReply{color:#fde68a;font-size:11.5px;border-left:2px solid rgba(251,191,36,.45);padding-left:6px;
+    max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+  .rhRow.gift .rhSay{color:#fbcfe8}
+  .rhRow.skipped{opacity:.55}
+  .rhEmpty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    font-size:12px;color:#7f97ae;text-align:center;padding:0 18px;line-height:1.6}
+  .rhBar{display:flex;gap:6px;flex-wrap:wrap}
+  .rhBtn{border:1px solid rgba(148,163,184,.26);border-radius:99px;background:rgba(15,23,42,.7);color:#dbeafe;
+    font-size:11.5px;padding:5px 11px;cursor:pointer;transition:background .16s,opacity .16s}
+  .rhBtn:hover{background:rgba(30,41,59,.86)}
+  .rhBtn[disabled]{opacity:.4;cursor:not-allowed}
+  .rhBtn.on{background:rgba(34,211,238,.18);border-color:rgba(103,232,249,.5);color:#a5f3fc}
+  .rhMeter{display:flex;gap:10px;font-size:10.5px;color:#7f97ae;font-variant-numeric:tabular-nums;flex-wrap:wrap}
+  .rhMeter i{font-style:normal;color:#a5f3fc}
+  .rhNote{font-size:11px;color:#7f97ae;line-height:1.55}
+  .rhNote b{color:#fde68a;font-weight:600}
+
+  /* ── 状态灯：谁在说、什么心情（2026-12-25）── */
+  .lamps{display:flex;align-items:center;gap:6px;pointer-events:auto}
+  .lamp{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);
+    background:rgba(10,18,34,.72);border:1px solid var(--line);border-radius:99px;padding:3px 9px 3px 6px;
+    transition:border-color .25s,color .25s,background .25s}
+  .lamp .lb{width:7px;height:7px;border-radius:99px;background:#3d5064;flex:none;transition:background .25s,box-shadow .25s}
+  .lamp.me .lb{background:#38bdf8}
+  .lamp.her .lb{background:#a78bfa}
+  .lamp.me.active{border-color:rgba(56,189,248,.5);color:#bae6fd;background:rgba(8,47,73,.6)}
+  .lamp.me.active .lb{box-shadow:0 0 0 0 rgba(56,189,248,.5);animation:lbPulse 1.1s ease-out infinite}
+  .lamp.her.active{border-color:rgba(167,139,250,.5);color:#ddd6fe;background:rgba(46,16,101,.42)}
+  .lamp.her.active .lb{box-shadow:0 0 0 0 rgba(167,139,250,.5);animation:lbPulse 1.1s ease-out infinite}
+  @keyframes lbPulse{0%{box-shadow:0 0 0 0 currentColor}70%{box-shadow:0 0 0 5px transparent}100%{box-shadow:0 0 0 0 transparent}}
+  .lamp.mood{border-style:dashed}
+  .lamp .lv{color:var(--text);font-weight:600}
+  .lamp[hidden]{display:none}
   .btn{border:1px solid rgba(148,163,184,.26);border-radius:99px;background:rgba(15,23,42,.7);color:#dbeafe;font-size:13px;padding:9px 15px;cursor:pointer;transition:background .18s,transform .15s,opacity .18s;backdrop-filter:blur(10px)}
   .btn:hover{background:rgba(30,41,59,.86)}
   .btn:active{transform:scale(.97)}
@@ -87,14 +260,45 @@
   .startCard li{display:flex;gap:9px;align-items:flex-start;color:#cfe2f3;font-size:13px;line-height:1.6}
   .startCard li b{color:#a5f3fc;font-weight:600;flex:none;min-width:26px}
   .fine{font-size:11.5px;color:#8aa4bd;line-height:1.7;margin-top:14px;border-top:1px solid rgba(148,163,184,.16);padding-top:12px}
-  .modeGrid{display:grid;gap:8px;margin:14px 0 2px}
-  .modeCard{text-align:left;width:100%;border:1px solid rgba(148,163,184,.24);background:rgba(8,20,38,.6);border-radius:14px;padding:12px 13px;color:var(--text);cursor:pointer;display:flex;gap:11px;align-items:flex-start;transition:border-color .18s,background .18s,box-shadow .18s}
+  /* 单列时七张卡竖着摞了 900 多像素，把"开始通话"顶到屏幕外（手机 844 高要滚到 1411）。
+     改自适应两列：宽屏两列、窄屏一列，卡片内边距和行高一起收。2026-12-24 修。 */
+  .modeGrid{display:grid;gap:8px;margin:14px 0 2px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr))}
+  /* 手机竖屏硬塞两列会把字挤成 131~149px 一卡，比单列还高。窄屏回到单列，
+     但卡片里的说明只留一行 —— 一屏放得下，按钮也就摸得到了。2026-12-24 修。 */
+  @media (max-width:560px){
+    .modeGrid{grid-template-columns:1fr;gap:6px}
+    .modeCard{padding:9px 10px;border-radius:12px}
+    .modeCard .md{-webkit-line-clamp:1;font-size:11px}
+    .modeCard .mi{width:28px;height:28px;border-radius:8px;font-size:12px}
+    #startOverlay .startCard{padding:18px 16px;border-radius:18px}
+    #startDesc{display:none}
+  }
+  /* 开始页整块可滚，但按钮始终在最后，给足呼吸；卡片紧凑后正常视口一屏能摸到 */
+  #startOverlay{overflow-y:auto;align-items:flex-start;padding:18px 0}
+  #startOverlay .startCard{margin:auto}
+  /* 真正兜底：卡片列表自己滚，开始按钮永远钉在卡片底部可见。
+     视口再矮、题库再多，"开始通话"都不会被顶到屏幕外 —— 这是可以按下的东西，
+     藏起来等于这个页面打不开。2026-12-24 修。 */
+  #startOverlay .startCard{display:flex;flex-direction:column;max-height:calc(100vh - 36px);overflow-y:auto}
+  /* 卡片区给下限 120px：矮屏上不能为了塞下按钮把选择题压成 0 高（那按钮点了也没模式可选）。
+     宁可让视频/留存两块往下排、整卡可滚，也要保住这块。2026-12-24 修。 */
+  #modeGrid{flex:1 1 auto;min-height:120px;overflow-y:auto;max-height:min(44vh,400px);padding-right:2px;
+    scrollbar-width:thin;overscroll-behavior:contain}
+  #startOverlay .startActions{flex:none;position:sticky;bottom:0;
+    background:linear-gradient(180deg,rgba(10,20,36,0),rgba(10,20,36,.92) 38%);padding-top:8px}
+  #startOverlay .videoBox,#startOverlay .privacyBox{flex:none}
+  #startOverlay .fine{flex:none;font-size:10.5px}
+  .modeCard{text-align:left;width:100%;border:1px solid rgba(148,163,184,.24);background:rgba(8,20,38,.6);border-radius:14px;padding:10px 11px;color:var(--text);cursor:pointer;display:flex;gap:9px;align-items:flex-start;transition:border-color .18s,background .18s,box-shadow .18s}
   .modeCard:hover{border-color:rgba(103,232,249,.42)}
   .modeCard.on{border-color:rgba(103,232,249,.62);background:rgba(8,47,73,.5);box-shadow:0 0 0 2px rgba(34,211,238,.1)}
   .modeCard .mi{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:rgba(34,211,238,.14);color:#a5f3fc;font-weight:800;flex:none;font-size:13px}
   .modeCard .mt{font-size:13.5px;font-weight:700;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-  .modeCard .md{font-size:11.5px;color:#9fb3c8;line-height:1.6;margin-top:4px}
+  .modeCard .md{font-size:11.5px;color:#9fb3c8;line-height:1.55;margin-top:3px;
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
   .modeCard .mcount{font-size:10.5px;font-weight:500;color:#8aa4bd;border:1px solid rgba(148,163,184,.22);padding:1px 7px;border-radius:99px}
+  .modeCard.off,.modeCard:disabled{opacity:.42;cursor:not-allowed;border-style:dashed}
+  .modeCard.off:hover,.modeCard:disabled:hover{border-color:rgba(148,163,184,.24)}
+  .modeCard .moff{color:#7b8ea3;border-color:rgba(148,163,184,.28)}
   .materialBox{margin-top:10px;border-top:1px solid rgba(148,163,184,.16);padding-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .materialBox[hidden]{display:none}
   .materialBox label{font-size:12px;color:#9fb3c8}
@@ -182,6 +386,22 @@
   .qa,.qc{color:#a9c0d4;margin-top:4px;white-space:pre-wrap}
   .usage{font-size:11.5px;color:#7f99b1;line-height:1.7;margin-top:12px;text-align:right}
   .reviewActions{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
+  .dmHint{margin-top:10px;font-size:12px;color:#a5f3fc;background:rgba(8,47,73,.55);border:1px solid rgba(103,232,249,.22);border-radius:10px;padding:8px 11px;line-height:1.6}
+  .dmHint.err{color:#fecaca;background:rgba(69,10,10,.55);border-color:rgba(248,113,113,.35)}
+  /* 回放：一条一条往上翻，像听录音 */
+  .replayPane{margin-top:14px;background:rgba(6,16,30,.72);border:1px solid rgba(148,163,184,.18);border-radius:14px;padding:13px 15px}
+  .replayHead{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:12px;color:#94a3b8}
+  .replayHead b{color:#a5f3fc;font-size:13px}
+  .replayHead .btn{margin-left:auto}
+  .replayList{display:grid;gap:11px;max-height:min(46vh,420px);overflow-y:auto;padding-right:4px;scrollbar-width:thin}
+  .replayRow{border-left:2px solid rgba(103,232,249,.35);padding:2px 0 2px 11px}
+  .replayRow.revealed{border-left-color:#6ee7b7}
+  .replayQ{font-size:12.5px;color:#a5f3fc;font-weight:700;display:flex;gap:8px;align-items:baseline}
+  .replayQ i{font-style:normal;font-size:11px;opacity:.6;font-weight:400}
+  .replayA{font-size:12.5px;color:#e2f5ff;line-height:1.75;margin-top:5px;white-space:pre-wrap;word-break:break-word}
+  .replayA.masked{color:#64748b;font-style:italic}
+  .replayC{font-size:12px;color:#94a3b8;line-height:1.7;margin-top:4px}
+  .replayMeta{font-size:11px;color:#64748b;margin-top:3px}
 
   .endCard{width:min(90vw,420px);background:rgba(10,18,34,.95);border:1px solid rgba(148,163,184,.2);border-radius:20px;padding:24px;text-align:center;box-shadow:var(--shadow)}
   .endCard h2{margin:0 0 8px;font-size:20px}
@@ -206,8 +426,18 @@
     .send{padding:8px 12px}
     .navRow{gap:6px}
     .btn{padding:8px 12px;font-size:12.5px}
+    /* 按钮区收纳（2026-12-25）：窄屏最多同时 6 个按钮，原来靠 flex-wrap 随机折行，
+       最后一颗常被挤到第二行只占一小格。改成等宽网格，主操作（下一题）单独占满一行。 */
+    .navRow{display:grid;grid-template-columns:repeat(3,1fr);width:100%}
+    .navRow>.btn{width:100%;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .navRow>#btnNext{grid-column:1 / -1}
+    .navRow>#btnHangup{margin-left:0}
     .scoreRow{padding:12px}
     .dim{grid-template-columns:64px 1fr 34px;font-size:12px}
+  }
+  /* 更窄（手机竖屏小屏）：两列，主操作仍独占一行 */
+  @media (max-width:390px){
+    .navRow{grid-template-columns:repeat(2,1fr)}
   }
 
   /* ★ 2026-11-08 本地打开（file://）兜底横幅：服务没起时给出提示，不白屏、不报错 */
@@ -226,7 +456,11 @@
     border-radius:10px;padding:8px 16px;font-size:13px}
   #localBar button:hover{background:#1e4266}
   #localBar .hint{font-size:12px;color:#7f9ab5;margin-top:10px}
+  .studio-preview{display:none}
+  #app:has(#startOverlay:not([hidden])) #btnConsole{z-index:45;top:14px}
+  #app:has(#startOverlay:not([hidden])) #consolePanel{z-index:46;top:62px;max-height:calc(100dvh - 80px)}
 </style>
+<!--studio-style-->
 </head>
 <body>
 <div id="localBar" hidden>
@@ -243,6 +477,7 @@
 </div>
 <div id="app">
   <div class="stage" id="stage">
+    <!--studio-orbit-->
     <video id="vidIdle" class="layer on" autoplay muted playsinline loop></video>
     <video id="vidTalk" class="layer" autoplay muted playsinline loop></video>
     <div class="vignette"></div>
@@ -250,15 +485,78 @@
 
     <header class="topbar">
       <div class="identity">
-        <div class="avatar">蓝</div>
+        <div class="avatar" id="actorMark">蓝</div>
         <div class="who">
-          <div class="name">小蓝 <span class="role">模拟面试官</span></div>
+          <div class="name"><span id="actorName">小蓝</span> <span class="role">模拟面试官</span></div>
           <div class="sub"><i class="dot" id="dot"></i><span id="callState">等待开始</span></div>
         </div>
       </div>
       <div class="timer" id="timer">00:00</div>
-      <div class="privacy" id="privacyChip">记录仅存本机 secrets/</div>
+      <div class="privacy" id="privacyChip">服务端留存设置</div>
     </header>
+
+    <button class="consoleBtn" id="btnConsole" aria-controls="consolePanel" aria-expanded="false" title="通话设置：形象 / 模型 / 语音 / 摄像头" aria-label="通话设置">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.7"/>
+        <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"
+              stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      </svg>
+    </button>
+
+    <div class="console" id="consolePanel" hidden>
+      <h3>通话控制台</h3>
+
+      <div class="cgroup" data-cg="form">
+        <div class="clabel" role="button" tabindex="0"><span>形象</span><b id="formNow">小蓝<i class="caret"></i></b></div>
+        <div class="cbody">
+          <div class="chips" id="formChips">
+            <button class="chip on" data-form="xiaolan">小蓝<small>默认</small></button>
+            <button class="chip" data-form="muu">大肥鱼<small>MuU</small></button>
+            <button class="chip" data-form="classic">小蓝原版<small>经典</small></button>
+            <button class="chip" data-form="de">de娘<small>另类</small></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="cgroup" data-cg="model">
+        <div class="clabel" role="button" tabindex="0"><span>模型</span><b id="modelHint">读取中…<i class="caret"></i></b></div>
+        <div class="cbody">
+          <select class="cselect" id="modelSel"><option value="">读取中…</option></select>
+        </div>
+      </div>
+
+      <div class="cgroup" data-cg="skin">
+        <div class="clabel" role="button" tabindex="0"><span>皮肤</span><b><i class="caret"></i></b></div>
+        <div class="cbody">
+          <div class="chips">
+            <button class="chip" data-skin="night">深海夜航<small>原版</small></button>
+            <button class="chip on" data-skin="earth">数字生命<small>流浪地球</small></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="cgroup" data-cg="io">
+        <div class="clabel" role="button" tabindex="0"><span>输入与语音</span><b><i class="caret"></i></b></div>
+        <div class="cbody">
+          <div class="ctoggle on" id="tgVoice">
+            <span class="tl">语音输入<small>说话即转写，免打字</small></span><i class="sw"></i>
+          </div>
+          <div class="ctoggle on" id="tgSpeak">
+            <span class="tl">面试官朗读<small>每题念出来（走本地 TTS）</small></span><i class="sw"></i>
+          </div>
+          <div class="ctoggle" id="tgCam">
+            <span class="tl">摄像头<small>本机预览，画面不出这台电脑</small></span><i class="sw"></i>
+          </div>
+          <div class="ctoggle on" id="tgLive">
+            <span class="tl">实时解析文字<small>边说边出字，延迟优先</small></span><i class="sw"></i>
+          </div>
+        </div>
+      </div>
+
+      <div class="cnote">
+        偏好保存在当前浏览器。<b>模型</b>用于新通话，继续旧场沿用原配置。<b>形象和皮肤</b>立即切换。
+      </div>
+    </div>
 
     <div class="listenHint" id="listenHint" hidden>
       <span class="wave"><i></i><i></i><i></i><i></i></span>
@@ -266,8 +564,32 @@
     </div>
 
     <div class="captionWrap">
+      <div class="qhead">
       <div class="qchip" id="qchip" hidden></div>
+      <!-- 每题倒计时：按题型给的时间走，到点变红但不强停；能暂停、能看回放。2026-12-24 加 -->
+      <div class="qclock" id="qclock" hidden>
+        <svg class="qclockIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="13" r="8" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M12 9v4l2.6 1.6M9 2h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+        <span class="qclockNum" id="qclockNum">--:--</span>
+        <span class="qclockHint" id="qclockHint"></span>
+        <button class="qclockBtn" id="btnClockPause" title="暂停倒计时" aria-label="暂停倒计时">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="7" y="5" width="3.4" height="14" rx="1.1" fill="currentColor"/>
+            <rect x="13.6" y="5" width="3.4" height="14" rx="1.1" fill="currentColor"/>
+          </svg>
+        </button>
+        <button class="qclockBtn" id="btnClockReset" title="重新计时" aria-label="重新计时">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5M4.2 4v4.2h4.2" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+      </div>
       <div class="caption" id="caption"><p id="captionText"></p><div class="quizFeed" id="quizFeed" hidden></div></div>
+      <div class="latency" id="latency" hidden></div>
     </div>
 
     <div class="selfView" id="selfView" hidden>
@@ -278,7 +600,37 @@
       </div>
     </div>
 
+    <!-- 直播预演：弹幕先在这条跑道里滚，节奏顺了再去开真的。默认收起。 -->
+    <div class="rehearsal" id="rehearsal" hidden>
+      <div class="rhHead">
+        <span class="rhDot" id="rhDot"></span>
+        <b>直播预演</b>
+        <span class="rhTag" id="rhMode">预演</span>
+        <span class="rhSpacer"></span>
+        <button class="rhBtn" id="rhSpeed" title="切换快慢">1x</button>
+        <button class="rhBtn" id="rhToggle" title="暂停/继续">暂停</button>
+        <button class="rhBtn" id="rhClose" title="收起预演">收起</button>
+      </div>
+      <div class="rhStage" id="rhStage">
+        <div class="rhEmpty" id="rhEmpty">点「重播」先把历史弹幕过一遍——<br>看看该接哪句、隔多久接，顺手了再开直播。</div>
+      </div>
+      <div class="rhBar">
+        <button class="rhBtn" id="rhReplay">重播</button>
+        <button class="rhBtn" id="rhStep" title="单步过一条">过一条</button>
+        <button class="rhBtn" id="rhClear">清空</button>
+        <button class="rhBtn on" id="rhShowReply" title="显示/隐藏草稿回法">回法</button>
+      </div>
+      <div class="rhMeter" id="rhMeter"></div>
+      <div class="rhNote" id="rhNote"></div>
+    </div>
+
     <div class="controls">
+      <div class="lamps" id="lamps">
+        <span class="lamp me" id="lampMe"><i class="lb"></i><span>你</span><span class="lv" id="lampMeState">待机</span></span>
+        <span class="lamp her" id="lampHer"><i class="lb"></i><span id="lampActor">小蓝</span><span class="lv" id="lampHerState">待机</span></span>
+        <span class="lamp mood" id="lampMood" hidden><i class="lb"></i><span class="lv" id="lampMoodText"></span></span>
+      </div>
+
       <div class="answerRow" id="answerRow">
         <button class="round mic" id="btnMic" title="点击开始说话，再点一次结束" aria-label="语音输入">
           <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -298,6 +650,7 @@
         <button class="btn" id="btnUndo">上一步</button>
         <button class="btn" id="btnReview" hidden>查看复盘</button>
         <button class="btn" id="btnPrivacy">留存设置</button>
+        <button class="btn" id="btnRehearsal" title="直播预演：弹幕先在这滚一遍">预演</button>
         <button class="btn" id="btnCamToggle">开摄像头</button>
         <button class="btn primary" id="btnNext" hidden>我准备好了</button>
         <button class="btn danger" id="btnHangup">结束通话</button>
@@ -306,6 +659,17 @@
   </div>
 
   <div class="overlay" id="startOverlay">
+    <section class="studio-preview" aria-label="面试官预览">
+      <div class="studio-brand"><svg width="38" height="30" viewBox="0 0 38 30" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M1 11Q10 0 19 11T37 11M1 18Q10 7 19 18T37 18M1 25Q10 14 19 25T37 25"/></svg>潮汐 <small>TIDE / STUDIO</small></div>
+      <div class="studio-dock">
+        <div class="studio-state" id="previewState" role="status">面试官预览</div>
+        <div class="studio-picks">
+          <label>形象<select id="previewForm" aria-label="预览形象"></select></label>
+          <label>界面<select id="previewSkin" aria-label="界面主题"><option value="night">深海夜航</option><option value="earth">数字生命</option></select></label>
+          <label title="只改变界面氛围和状态灯，不影响评分">氛围灯<select id="previewMood" aria-label="氛围灯"><option value="">自动</option><option>专注</option><option>鼓励</option><option>平静</option><option>关闭</option></select></label>
+        </div>
+      </div>
+    </section>
     <div class="startCard">
       <div class="tag" id="startTag">模拟面试 · 本机通话</div>
       <h1 id="startTitle">和小蓝练一场面试</h1>
@@ -367,7 +731,7 @@
         <span class="mh" id="materialHint">题目只从这份资料里出</span>
       </div>
       <div class="videoBox">
-        <div class="videoTitle">视频输入 <span>可选 · 用任意客户端，不绑定服务器摄像头</span></div>
+        <div class="videoTitle">视频输入 <span>仅在你选择后启用</span></div>
         <div class="videoRow">
           <label class="vRadio"><input type="radio" name="vin" id="vinNone" checked><span>不用视频</span></label>
           <label class="vRadio"><input type="radio" name="vin" id="vinCam"><span>用当前设备摄像头</span></label>
@@ -377,10 +741,10 @@
           <label class="vRadio"><input type="radio" name="vanalyze" id="vAnalyzeTranscript" checked><span>只转文字（丢帧）</span></label>
           <label class="vRadio"><input type="radio" name="vanalyze" id="vAnalyzeFrames"><span>转文字 + 关键帧</span></label>
         </div>
-        <div class="videoHint">服务端只收媒体与转写；转写和抽帧都在服务端做，原始大视频不进模型。没有摄像头也没有片段时，自动用语音或打字。</div>
+        <div class="videoHint">上传的视频由服务端转写。若开启摄像头并允许留存视频，通话期间还会上传画面快照。</div>
       </div>
       <div class="privacyBox">
-        <div class="privacyTitle">本机留存 <span>关掉即删，不关只留在 secrets/</span></div>
+        <div class="privacyTitle">服务端留存 <span>选择本场允许保留的记录</span></div>
         <div class="pGrid">
           <label class="ptog"><input type="checkbox" id="keepSession" checked><span>会话日志</span></label>
           <label class="ptog"><input type="checkbox" id="keepAudio" checked><span>录音</span></label>
@@ -392,7 +756,7 @@
         <button class="btn primary" id="btnStart">开始通话</button>
         <button class="btn" id="btnResume" hidden>继续上次通话</button>
       </div>
-      <div class="fine">语音用浏览器本地识别；视频可用任意客户端的摄像头或上传片段，服务端只收媒体与转写，原始视频不进模型。远端使用也能跑，所有记录只写入服务器本机 <b>secrets/interview/</b>。</div>
+      <div class="fine">语音识别取决于浏览器和服务配置。远端练习时，勾选保留的记录位于服务端 <b>secrets/interview/</b>。</div>
     </div>
   </div>
 
@@ -433,12 +797,23 @@
           <summary>逐题记录（含回答与点评）</summary>
           <div id="revQuestions"></div>
         </details>
+        <div class="replayPane" id="replayPane" hidden>
+          <div class="replayHead">
+            <b>回放</b><span id="replayPos">第 1 / 1 段</span>
+            <button class="btn" id="btnReplayPrev">上一段</button>
+            <button class="btn" id="btnReplayNext">下一段</button>
+          </div>
+          <div class="replayList" id="replayList"></div>
+        </div>
       </div>
       <div class="usage" id="revUsage"></div>
       <div class="reviewActions">
+        <button class="btn" id="btnReplay" title="按顺序重看自己这段怎么答的">回放这一段</button>
+        <button class="btn" id="btnSendDm" title="把复盘发到 QQ 私聊，随时翻">发到私聊</button>
         <button class="btn primary" id="btnRestart">再练一轮</button>
         <button class="btn" id="btnCloseReview2">关闭复盘</button>
       </div>
+      <div class="dmHint" id="dmHint" hidden></div>
     </div>
   </div>
 
@@ -510,6 +885,37 @@
   'use strict';
 
   var BASE = '/api/qqbot-settings/interview';
+  // 形象 → 立绘素材。form 必须落在后端 PET_MEDIA_PETIDS 白名单里（xiaolan|classic|de|muu）。
+  // 素材名按「先形态专属、再通用」排队试：桌面端有烘焙好的专属片段就用专属的，
+  // 没有就退回小蓝那套 —— 换形象永远不会黑屏，也永远不假装成功（失败会 toast 说明）。
+  var FORM_META = {
+    xiaolan: { label: '小蓝' },
+    muu: { label: '大肥鱼' },
+    classic: { label: '小蓝原版' },
+    de: { label: 'de娘' }
+  };
+  // 每个形象在 pet-gate/media/<form>/ 下真实存在的片段名（2026-12-24 对过盘）。
+  //   大肥鱼（muu）目录里从来没有「大肥鱼-待机」这种命名 —— 它是按动作起名的
+  //   （待机呼吸休闲 / 悠闲哼歌 / 撸猫…）。以前照「<名>-待机」去拼，每次都 404，
+  //   然后静默退回小蓝，用户看到的永远是同一只鲸。现在直接写它真有的片子。
+  //   前面几个是首选，最后一个兜底。
+  var FORM_CLIPS = {
+    xiaolan: { idle: ['小蓝-待机'], talk: ['小蓝-说话'], happy: ['小蓝-开心'], wave: ['小蓝-挥手'], point: ['小蓝-指'] },
+    muu: {
+      idle: ['待机呼吸休闲', '超大伸懒腰'],
+      talk: ['悠闲哼歌', '轻快摇摆舞'],
+      happy: ['点击回应-开心跃动', '可爱宅舞'],
+      wave: ['点击回应-元气挥手', '轻快摇摆舞'],
+      point: ['写代码', '三球抛接']
+    },
+    classic: { idle: ['小蓝-待机'], talk: ['小蓝-说话'], happy: ['小蓝-开心'], wave: ['小蓝-挥手'], point: ['小蓝-指'] },
+    de: { idle: ['de娘-待机'], talk: ['de娘-待机'], happy: ['de娘-开心'], wave: ['de娘-开心'], point: ['de娘-开心'] }
+  };
+  function clipUrl(form, name){
+    return '/api/qqbot-settings/pet-media?form=' + encodeURIComponent(form) +
+      '&name=' + encodeURIComponent(name);
+  }
+  var PREF_KEY = 'qqbot.interview.prefs';
   var VID_IDLE_URL = '/api/qqbot-settings/pet-media?form=xiaolan&name=' + encodeURIComponent('小蓝-待机');
   var VID_TALK_URL = '/api/qqbot-settings/pet-media?form=xiaolan&name=' + encodeURIComponent('小蓝-说话');
   var SID_KEY = 'qqbot.interview.sid';
@@ -529,21 +935,37 @@
   var timerEl = el('timer'), callState = el('callState'), dotEl = el('dot');
   var selfView = el('selfView'), vidSelf = el('vidSelf');
   var quizFeed = el('quizFeed');
+  // 复盘里的两个动作：回放 / 发私聊（2026-12-24）
+  var btnReplay = el('btnReplay'), btnSendDm = el('btnSendDm'), dmHint = el('dmHint');
 
   var S = {
     sid: null, stage: 'idle', busy: false, question: null,
     listening: false, audioSeq: 0, ttsAbort: null, ttsEnabled: true, recordAnswers: true,
     startedAt: 0, timerId: null, review: null,
-    sr: null, stream: null, rec: null, recChunks: [], recTurnId: '',
+    replayAt: 0,
+    sr: null, stream: null, rec: null,
     autoTimer: null, resumeSid: null,
     mode: 'teacher', modeInfo: null, modes: [], materials: [], materialId: '',
     policy: { keepSession: true, keepAudio: true, keepVideo: true, keepTranscript: true },
     camStream: null, camOn: false,
+    // 每题倒计时（2026-12-24）：按题给时间，可暂停/重来；到点提示但不强停
+    clock: { total: 0, left: 0, id: null, paused: false, qid: '', running: false },
     // 视频输入：mediaId 只对「下一条回答」生效；片段与转写都由服务端处理
     mediaId: '', mediaInfo: null,
     video: { enabled: true, maxBytes: 48 * 1024 * 1024, chunkBytes: 2 * 1024 * 1024, maxSeconds: 120, analyze: 'transcript' },
     videoPref: 'none', videoAnalyze: 'transcript',
-    clipStream: null, clipRec: null, clipChunks: [], clipBlob: null
+    clipStream: null, clipRec: null, clipChunks: [], clipBlob: null,
+    // 控制台偏好（2026-12-24）：全部落 localStorage，下次进来还是这套
+    pref: { form: 'xiaolan', model: '', skin: 'earth', voice: true, speak: true, cam: false, live: true, fold: {} },
+    models: [], modelsUp: false,
+    // 实时解析：partial 是这句还没定稿的尾巴，定稿后并入 base
+    baseText: '', partialText: '', rafPending: false, lastDiffAt: 0,
+    // 直播预演（2026-12-25）：feed 是一次拉回来的快照，play 是播放头，不碰真直播
+    rh: { open: false, feed: null, drafts: [], play: 0, timer: null, speed: 1, paused: true,
+          showReply: true, rows: [], status: null, lastMood: '' },
+    // 状态灯（2026-12-25）：谁在说 + 什么心情
+    lamps: { me: '待机', her: '待机', mood: '' },
+    listenStartAt: 0, firstWordAt: 0
   };
 
   // 模式选择：开始页三选一，题库与评分口径由服务端按 mode 加载
@@ -563,10 +985,9 @@
     Array.prototype.forEach.call(document.querySelectorAll('.modeCard'), function(b){
       b.classList.toggle('on', b.getAttribute('data-mode') === id);
     });
-    el('startTitle').textContent = meta.title;
+    paintActor();
     el('startTag').textContent = meta.tag;
     el('startDesc').textContent = meta.desc;
-    document.title = meta.doc;
     var roleEl = document.querySelector('.role');
     if (roleEl) roleEl.textContent = meta.role;
     var box = el('materialBox');
@@ -619,10 +1040,315 @@
     if (p.keepAudio === false) off.push('录音');
     if (p.keepVideo === false) off.push('录像');
     if (p.keepTranscript === false) off.push('转写');
-    el('privacyChip').textContent = off.length ? ('不留存：' + off.join('/')) : '记录仅存本机 secrets/';
+    el('privacyChip').textContent = off.length ? ('不留存：' + off.join('/')) : '服务端留存设置';
     el('privacyChip').style.color = off.length ? '#fca5a5' : '#8aa4bd';
   }
 
+  // ── 通话控制台（2026-12-24）─────────────────────────────────────────
+  function loadPrefs(){
+    try {
+      var raw = localStorage.getItem(PREF_KEY);
+      if (!raw) return;
+      var j = JSON.parse(raw);
+      if (!j || typeof j !== 'object') return;
+      if (j.form && FORM_META[j.form]) S.pref.form = j.form;
+      if (typeof j.model === 'string') S.pref.model = j.model;
+      if (j.skin === 'night' || j.skin === 'earth' || j.skin === 'deepsea') S.pref.skin = j.skin;
+      // cam 故意不恢复：摄像头每次进来都是关的，要在控制台当场勾选才开。
+      //   以前把上次的 cam:true 读回来，用户一进页面就自动开摄像头 —— 太吓人了。
+      //   麦克风同理，开场一律不申请。2026-12-24 修。
+      ['voice', 'speak', 'live'].forEach(function(k){
+        if (typeof j[k] === 'boolean') S.pref[k] = j[k];
+      });
+      // 控制台分组折叠状态跟着记住：多数人调完形象就不动了，不想每次都收一遍。2026-12-25
+      if (j.fold && typeof j.fold === 'object') {
+        Object.keys(j.fold).forEach(function(k){
+          if (j.fold[k] === true || j.fold[k] === false) S.pref.fold[k] = j.fold[k];
+        });
+      }
+    } catch(e) {}
+  }
+  function savePrefs(){
+    try { localStorage.setItem(PREF_KEY, JSON.stringify(S.pref)); } catch(e) {}
+  }
+  function applySkin(){
+    var earth = S.pref.skin === 'earth';
+    el('previewSkin').value = earth ? 'earth' : 'night';
+    document.body.classList.toggle('skin-earth', earth);
+    var bs = document.querySelectorAll('[data-skin]');
+    for (var i = 0; i < bs.length; i++) {
+      bs[i].classList.toggle('on', bs[i].getAttribute('data-skin') === S.pref.skin);
+    }
+  }
+  // Only commit a matching pair. Slow or missing clips never replace a newer choice.
+  var formRevision = 0, activeActor = 'xiaolan';
+  function paintActor(){
+    var name = FORM_META[activeActor].label;
+    el('actorName').textContent = el('lampActor').textContent = el('formNow').textContent = name;
+    el('actorMark').textContent = activeActor === 'muu' ? '鱼' : name.slice(-1);
+    var meta = MODE_META[S.mode] || MODE_META.teacher;
+    el('startTitle').textContent = meta.title.replace('小蓝', name);
+    document.title = meta.doc.replace('小蓝', name);
+    el('previewForm').value = activeActor;
+    document.querySelectorAll('[data-form]').forEach(function(b){
+      b.classList.toggle('on', b.getAttribute('data-form') === activeActor);
+    });
+  }
+  function backupClip(v){
+    var src = v.getAttribute('src') || '';
+    if (!src.startsWith('/api/qqbot-settings/pet-media?') || document.querySelector('a[href="/hub"]')) return false;
+    v.src = src.replace('/pet-media?', '/interview/portrait?');
+    return true;
+  }
+  async function probeClip(form, kind, revision){
+    for (var name of FORM_CLIPS[form][kind]) {
+      if (revision !== formRevision) return null;
+      var url = clipUrl(form, name);
+      var loaded = await new Promise(function(done){
+        var v = document.createElement('video');
+        var finish = function(ok){
+          clearTimeout(timer);
+          v.onloadeddata = v.onerror = null;
+          v.removeAttribute('src'); v.load();
+          done(ok);
+        };
+        var timer = setTimeout(function(){ finish(false); }, 5000);
+        v.muted = true; v.preload = 'auto';
+        v.onloadeddata = function(){ finish(true); };
+        v.onerror = function(){ if (backupClip(v)) url = v.getAttribute('src'); else finish(false); };
+        v.src = url;
+      });
+      if (loaded) return url;
+    }
+    return null;
+  }
+  async function applyForm(form){
+    if (!Object.hasOwn(FORM_META, form)) return;
+    var revision = ++formRevision;
+    var label = FORM_META[form].label;
+    el('previewState').textContent = '正在加载 · ' + label;
+    var pair = await Promise.all(['idle','talk'].map(function(k){ return probeClip(form, k, revision); }));
+    if (revision !== formRevision) return;
+    if (!pair[0] || !pair[1]) {
+      paintActor();
+      el('previewState').textContent = label + ' · 素材不可用';
+      toast(label + ' 的动作未加载完整，保留原画面', 'warn');
+      return;
+    }
+    activeActor = S.pref.form = form;
+    savePrefs();
+    vidIdle.src = pair[0]; vidTalk.src = pair[1];
+    var active = vidTalk.classList.contains('on') ? vidTalk : vidIdle;
+    active.play().catch(function(){});
+    el('previewState').textContent = '预览  /  ' + label;
+    paintActor();
+  }
+  // 语音 / 朗读 / 摄像头 / 实时解析 四个开关
+  function syncToggles(){
+    var map = { tgVoice: 'voice', tgSpeak: 'speak', tgCam: 'cam', tgLive: 'live' };
+    for (var id in map) {
+      if (!Object.prototype.hasOwnProperty.call(map, id)) continue;
+      var n = el(id);
+      if (n) n.classList.toggle('on', !!S.pref[map[id]]);
+    }
+    btnMic.hidden = !S.pref.voice;
+    btnCamToggle.hidden = !S.pref.cam;
+    if (!S.pref.cam) stopCam();
+  }
+  function togglePref(key){
+    S.pref[key] = !S.pref[key];
+    savePrefs();
+    if (key === 'speak') S.ttsEnabled = !!S.pref.speak;
+    if (key === 'voice' && !S.pref.voice && S.listening) stopListening();
+    if (key === 'cam') {
+      if (!startOverlay.hidden) {
+        if (S.pref.cam) el('vinCam').checked = true;
+        else if (el('vinCam').checked) el('vinNone').checked = true;
+      } else if (S.pref.cam) { if (S.stage !== 'idle') startCam(); }
+      else stopCam();
+    }
+    syncToggles();
+    var txt = { voice: '语音输入', speak: '面试官朗读', cam: '摄像头', live: '实时解析' }[key] || key;
+    if (key !== 'cam') toast(txt + (S.pref[key] ? '已开' : '已关'), 'ok');
+  }
+  // 模型清单来自服务端（只列 Ollama 真有的），页面不自己猜模型名
+  function fillModelSelect(){
+    var sel = el('modelSel');
+    if (!sel) return;
+    sel.innerHTML = '';
+    var auto = document.createElement('option');
+    auto.value = '';
+    auto.textContent = '跟随全局配置';
+    sel.appendChild(auto);
+    S.models.forEach(function(m){
+      var o = document.createElement('option');
+      o.value = m.name;
+      o.textContent = m.name + (m.sizeB ? '  (' + m.sizeB + 'b)' : '');
+      sel.appendChild(o);
+    });
+    var hit = S.models.some(function(m){ return m.name === S.pref.model; });
+    if (S.pref.model && !hit) {
+      // 上次选的模型已经不在本地了：如实提示，不静默改成别的
+      var o2 = document.createElement('option');
+      o2.value = S.pref.model;
+      o2.textContent = S.pref.model + '  (本地已无)';
+      sel.appendChild(o2);
+    }
+    sel.value = S.pref.model || '';
+    var hint = el('modelHint');
+    if (hint) hint.textContent = S.modelsUp ? (S.models.length + ' 个可用') : '本地服务未连';
+  }
+  function loadModels(){
+    return api('/models').then(function(r){
+      S.models = (r && Array.isArray(r.models)) ? r.models : [];
+      S.modelsUp = !!(r && r.serverUp);
+      fillModelSelect();
+      return r;
+    }).catch(function(){
+      S.models = []; S.modelsUp = false; fillModelSelect();
+    });
+  }
+  function openConsole(open){
+    var p = el('consolePanel');
+    if (!p) return;
+    p.hidden = open === false ? true : !p.hidden ? true : false;
+    el('btnConsole').setAttribute('aria-expanded', String(!p.hidden));
+    if (p.hidden && el('toast').classList.contains('ok')) el('toast').className = 'toast';
+  }
+  function initConsole(){
+    loadPrefs();
+    if (window.ResizeObserver) {
+      var controls = document.querySelector('.controls');
+      new ResizeObserver(function(){
+        stage.style.setProperty('--controls-height', controls.offsetHeight + 'px');
+      }).observe(controls);
+    }
+    var restoredForm = S.pref.form !== 'xiaolan' && Object.hasOwn(FORM_META, S.pref.form);
+    Object.keys(FORM_META).forEach(function(id){
+      el('previewForm').add(new Option(FORM_META[id].label, id));
+    });
+    el('previewForm').onchange = function(){ applyForm(this.value); };
+    el('previewSkin').onchange = function(){
+      S.pref.skin = this.value; savePrefs(); applySkin();
+    };
+    el('previewMood').onchange = function(){
+      document.body.dataset.ambience = this.value;
+      paintLamps();
+    };
+    document.querySelectorAll('input[name="vin"]').forEach(function(input){
+      input.addEventListener('change', function(){
+        S.pref.cam = readVideoPref() === 'cam';
+        syncToggles();
+      });
+    });
+    document.addEventListener('keydown', function(e){
+      if (e.key === 'Escape' && !el('consolePanel').hidden) {
+        openConsole(false); el('btnConsole').focus();
+      }
+    });
+    applySkin();
+    S.ttsEnabled = !!S.pref.speak;
+    // 分组折叠：点标题（或回车/空格）收起展开，状态记在 prefs 里。
+    function paintFold(){
+      document.querySelectorAll('#consolePanel .cgroup[data-cg]').forEach(function(g){
+        var k = g.getAttribute('data-cg');
+        var folded = S.pref.fold[k] === true;
+        g.setAttribute('data-fold', folded ? '1' : '0');
+        var lb = g.querySelector('.clabel');
+        if (lb) lb.setAttribute('aria-expanded', String(!folded));
+      });
+    }
+    function toggleFold(g){
+      var k = g.getAttribute('data-cg');
+      if (!k) return;
+      S.pref.fold[k] = S.pref.fold[k] !== true;
+      savePrefs();
+      paintFold();
+    }
+    document.querySelectorAll('#consolePanel .cgroup[data-cg] > .clabel').forEach(function(lb){
+      lb.addEventListener('click', function(){ toggleFold(lb.parentNode); });
+      lb.addEventListener('keydown', function(ev){
+        if (ev.key !== 'Enter' && ev.key !== ' ') return;
+        ev.preventDefault();          // 空格别顺手把页面滚一下
+        ev.stopPropagation();         // 也别被「空格暂停计时」抢走
+        toggleFold(lb.parentNode);
+      });
+    });
+    paintFold();
+    var bc = el('btnConsole');
+    // 设置按钮开场前就要能点：模型、语音、摄像头这些都是开场之前调好的，
+    //   以前它 hidden，非得先开始通话才摸得到设置，等于把配置藏在门后。2026-12-24 修。
+    if (bc) {
+      bc.hidden = false;
+      bc.addEventListener('click', function(e){ e.stopPropagation(); openConsole(); });
+    }
+    var p = el('consolePanel');
+    if (p) {
+      p.addEventListener('click', function(e){ e.stopPropagation(); });
+      p.querySelectorAll('[data-form]').forEach(function(b){
+        b.addEventListener('click', function(){ applyForm(b.getAttribute('data-form')); });
+      });
+      p.querySelectorAll('[data-skin]').forEach(function(b){
+        b.addEventListener('click', function(){
+          S.pref.skin = b.getAttribute('data-skin');
+          savePrefs(); applySkin();
+        });
+      });
+      ['tgVoice', 'tgSpeak', 'tgCam', 'tgLive'].forEach(function(id){
+        var n = el(id);
+        if (!n) return;
+        var key = { tgVoice: 'voice', tgSpeak: 'speak', tgCam: 'cam', tgLive: 'live' }[id];
+        n.addEventListener('click', function(){ togglePref(key); });
+      });
+    }
+    var ms = el('modelSel');
+    if (ms) ms.addEventListener('change', function(){
+      var picked = ms.value || '';
+      S.pref.model = picked;
+      savePrefs();
+      // 通话已经在跑：必须真的切，不是只改界面。
+      //   以前这里只 toast 一句"新通话将使用"，对进行中的场次完全没作用。2026-12-25
+      if (S.sid && (S.stage === 'running' || S.stage === 'opening')) {
+        api('/model', { sid: S.sid, model: picked }).then(function(j){
+          if (j && j.ok) {
+            if (j.changed) toast('本场已切到：' + (j.model || '全局配置'), 'ok');
+            else toast('本场本来就是：' + (j.model || '全局配置'), 'ok');
+            S.modelReal = j.model || '';
+            var h = el('modelHint');
+            if (h) h.textContent = (h.textContent || '').split(' · ')[0] + ' · 本场 ' + (j.model || '全局');
+          } else {
+            toast('没切成功：' + ((j && j.message) || '服务端没回话'), 'warn');
+            ms.value = S.modelReal || S.pref.model || '';
+          }
+        }).catch(function(){
+          toast('没切成功，网络卡了一下', 'warn');
+          ms.value = S.modelReal || '';
+        });
+        return;
+      }
+      toast('新通话将使用：' + (picked || '全局配置'), 'ok');
+    });
+    syncToggles();
+    // 只有用户存过形象偏好才走候选链；没存就保留旧的 VID_* 默认，别多打一次探针
+    if (restoredForm) applyForm(S.pref.form);
+    loadModels();
+  }
+
+  function updatePortrait(){
+    var current = vidTalk.classList.contains('on') ? vidTalk : vidIdle;
+    stage.classList.toggle('no-portrait', current.readyState < 2 || !!current.error);
+    if (current.error) el('previewState').textContent = '素材未连接 · 可继续';
+    else if (current.readyState >= 2 && el('previewState').textContent === '素材未连接 · 可继续') {
+      el('previewState').textContent = '预览  /  ' + FORM_META[activeActor].label;
+    }
+  }
+  [vidIdle, vidTalk].forEach(function(v){
+    v.addEventListener('error',function(){ backupClip(v); });
+    ['loadeddata','error','emptied'].forEach(function(event){
+      v.addEventListener(event, updatePortrait);
+    });
+  });
+  updatePortrait();
   vidIdle.src = VID_IDLE_URL;
   vidTalk.src = VID_TALK_URL;
   vidIdle.play().catch(function(){});
@@ -641,11 +1367,66 @@
     clearTimeout(t._timer);
     t._timer = setTimeout(function(){ t.className = 'toast'; }, 5200);
   }
+  // 本机凭据（2026-12-25 · 归属授权 P0-A）
+  //   页面第一次打开时换一张"本人凭据"，之后每次请求都带着走。
+  //   服务端拿它判断"这场是不是你开的"，别人拿到 sid 也进不来。
+  var TOKEN_KEY = 'qqbot.interview.principal';
+  var TOKEN = '';
+  function readToken(){ try { return localStorage.getItem(TOKEN_KEY) || ''; } catch(e) { return ''; } }
+  function saveToken(t){
+    TOKEN = String(t || '');
+    try { if (TOKEN) localStorage.setItem(TOKEN_KEY, TOKEN); } catch(e) {}
+  }
+  TOKEN = readToken();
+
   function api(path, body, opts){
     var init = { method: body ? 'POST' : 'GET' };
-    if (body) { init.headers = { 'content-type': 'application/json' }; init.body = JSON.stringify(body); }
+    // 调用方有时写 '/models'、有时写 'models'，直接拼会拼出 interview//models ——
+    //   /models 那条路径服务端认不出来，模型列表永远是空。2026-12-24 修。
+    var rel = String(path || '').replace(/^\/+/, '');
+    // 兼容已有请求字段。当前服务端仅在 start 解析模型，发送偏好不代表本场已切换。
+    if (body && typeof body === 'object' && body.model === undefined
+        && S.pref.model && /^(start|proceed|answer|followup|end)$/.test(rel)) {
+      body.model = S.pref.model;
+    }
+    var headers = {};
+    if (body) headers['content-type'] = 'application/json';
+    // 凭据只走请求头，绝不进入 URL（日志 / 浏览器历史）。执行书 v12 B。
+    if (TOKEN) { headers['x-interview-token'] = TOKEN; }
+    var url = BASE + '/' + rel;
+    if (body && TOKEN && body.token === undefined) { try { body.token = TOKEN; } catch(e) {} }
+    init.headers = headers;
+    if (body) init.body = JSON.stringify(body);
     if (opts && opts.signal) init.signal = opts.signal;
-    return fetch(BASE + '/' + path, init).then(function(r){ return r.json(); });
+    var retried = false;
+    function once(){
+      return fetch(url, init).then(function(r){
+        // 凭据过期（服务端 30 天）或存的东西被清掉：自动续一张再重放**一次**。
+        //   不续的话用户只会看到"这场不是你开的"，而根本没换过人。
+        //   只续一次：真的不是主人时，重放还是 403，该报错就报错。
+        if ((r.status === 403 || r.status === 401) && !retried) {
+          retried = true;
+          return renewToken().then(function(got){
+            if (!got) return r.json();
+            var h = {}; for (var k in init.headers) h[k] = init.headers[k];
+            h['x-interview-token'] = TOKEN;
+            var u2 = BASE + '/' + rel;
+            var b2 = init.body;
+            if (b2) { try { var o = JSON.parse(b2); o.token = TOKEN; b2 = JSON.stringify(o); } catch(e) {} }
+            return fetch(u2, { method: init.method, headers: h, body: b2, signal: init.signal }).then(function(r2){ return r2.json(); });
+          });
+        }
+        return r.json();
+      });
+    }
+    return once();
+  }
+  // 换一张新凭据。失败就当没有，让上面按原样把 403 交给调用方。
+  function renewToken(){
+    return fetch(BASE + '/whoami').then(function(r){ return r.json(); }).then(function(j){
+      if (j && j.ok && j.token) { saveToken(j.token); S.who = j; return true; }
+      return false;
+    }).catch(function(){ return false; });
   }
   function setBusy(on){
     S.busy = !!on;
@@ -654,7 +1435,70 @@
     });
   }
   function setCaption(txt){
-    captionText.textContent = String(txt == null ? '' : txt);
+    // 整段替换：新题目/新点评进来时用，顺手把实时状态对齐，免得旧尾巴残留
+    resetCaption(txt);
+  }
+
+  // ── 实时解析（2026-12-24）──────────────────────────────────────────
+  // 说话时 SpeechRecognition 会连续吐 interim 结果，一句里字一直在变长。
+  // 老做法是每次都把整段 innerHTML 换掉 —— 字多了就闪、就卡，观感比慢还糟。
+  // 现在拆成 base（已定稿）+ partial（当前这句还没定稿），
+  // partial 用独立的 <span> 挂尾巴，渲染用 rAF 合并，一帧最多改一次。
+  function paintCaption(){
+    S.rafPending = false;
+    if (!captionText) return;
+    if (!S.pref.live) {
+      // 关掉实时解析：只显示定稿内容，不闪字
+      captionText.textContent = S.baseText + (S.partialText ? (S.baseText ? '\n' : '') + S.partialText : '');
+      return;
+    }
+    var frag = document.createDocumentFragment();
+    if (S.baseText) {
+      var p1 = document.createElement('span');
+      p1.textContent = S.baseText;
+      frag.appendChild(p1);
+    }
+    if (S.partialText) {
+      var p2 = document.createElement('span');
+      p2.className = 'partial';
+      if (S.baseText) p2.textContent = '\n' + S.partialText;
+      else p2.textContent = S.partialText;
+      frag.appendChild(p2);
+      var caret = document.createElement('i');
+      caret.className = 'live';
+      frag.appendChild(caret);
+    }
+    captionText.replaceChildren(frag);
+    // 跟着往下滚：用户没往上翻的时候才自动到底
+    var cap = captionText.closest('.caption');
+    if (cap) {
+      var nearBottom = cap.scrollHeight - cap.scrollTop - cap.clientHeight < 60;
+      if (nearBottom) cap.scrollTop = cap.scrollHeight;
+    }
+  }
+  function scheduleCaption(){
+    if (S.rafPending) return;
+    S.rafPending = true;
+    if (window.requestAnimationFrame) requestAnimationFrame(paintCaption);
+    else setTimeout(paintCaption, 16);
+  }
+  /** 定稿：把 partial 并入 base，重新起一句。done=true 表示这句彻底说完。 */
+  function commitCaption(text, done){
+    var t = String(text == null ? '' : text).trim();
+    if (t) S.baseText = S.baseText ? (S.baseText + '\n' + t) : t;
+    if (done) S.partialText = '';
+    scheduleCaption();
+  }
+  /** 临时结果：只换尾巴，不动 base。 */
+  function partialCaption(text){
+    S.partialText = String(text == null ? '' : text);
+    scheduleCaption();
+  }
+  function resetCaption(base){
+    S.baseText = String(base == null ? '' : base);
+    S.partialText = '';
+    S.lastDiffAt = 0;
+    scheduleCaption();
   }
   function showQuizFeedback(f){
     if (!f) return;
@@ -669,9 +1513,75 @@
   }
   function setQuestion(q){
     S.question = q || null;
-    if (!q) { qchip.hidden = true; qchip.textContent = ''; return; }
+    if (!q) { qchip.hidden = true; qchip.textContent = ''; stopClock(); return; }
     qchip.hidden = false;
-    qchip.textContent = '第 ' + q.index + ' / ' + q.total + ' 题 · ' + q.category;
+    qchip.textContent = '第 ' + q.index + ' / ' + q.total + ' 题' + (q.category ? ' · ' + q.category : '');
+    startClock(q);
+  }  // ── 每题倒计时（2026-12-24）──────────────────────────────────────────
+  // 服务端在题里带 secs（该题的参考时间）；没有就按模式默认。到点只提示、不强停。
+  var clockBox = el('qclock'), clockNum = el('qclockNum'), clockHint = el('qclockHint');
+  var btnClockPause = el('btnClockPause'), btnClockReset = el('btnClockReset');
+  function clockSecsFor(q){
+    var n = Number(q && q.secs);
+    if (isFinite(n) && n > 0) return Math.min(1800, Math.round(n));
+    // 没有就按题型给个默认：问答式短一点，试讲长一点
+    var m = (S.modeInfo && S.modeInfo.id) || S.mode || '';
+    if (m === 'teacher' || m === 'trial') return 300;
+    if (m === 'algo') return 600;
+    return 180;
+  }
+  function fmtClock(s){
+    s = Math.max(0, Math.round(s));
+    return pad(Math.floor(s / 60)) + ':' + pad(s % 60);
+  }
+  function paintClock(){
+    var c = S.clock;
+    if (!c.running && !c.paused) { clockBox.classList.remove('on'); return; }
+    clockBox.hidden = false;
+    clockBox.classList.add('on');
+    clockNum.textContent = c.left >= 0 ? fmtClock(c.left) : '-' + fmtClock(-c.left);
+    clockBox.classList.toggle('warn', c.left > 0 && c.left <= 30);
+    clockBox.classList.toggle('over', c.left <= 0);
+    clockBox.classList.toggle('paused', !!c.paused);
+    clockHint.textContent = c.paused ? '已暂停' : (c.left <= 0 ? '超时了，不用停' : '剩');
+    btnClockPause.disabled = c.left <= 0;
+    btnClockPause.title = c.paused ? '继续计时' : '暂停倒计时';
+    btnClockPause.setAttribute('aria-label', btnClockPause.title);
+    btnClockPause.innerHTML = c.paused
+      ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 5.2v13.6L19 12z" fill="currentColor"/></svg>'
+      : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="7" y="5" width="3.4" height="14" rx="1.1" fill="currentColor"/><rect x="13.6" y="5" width="3.4" height="14" rx="1.1" fill="currentColor"/></svg>';
+  }
+  function stopClock(){
+    if (S.clock.id) { clearInterval(S.clock.id); S.clock.id = null; }
+    S.clock.running = false; S.clock.paused = false;
+    if (clockBox) { clockBox.classList.remove('on', 'warn', 'over', 'paused'); clockBox.hidden = true; }
+  }
+  function clockTick(){
+    if (S.clock.paused) return;
+    S.clock.left -= 1;
+    // 超时后继续往上走：考生还在讲，让计时器如实反映，别替他把时间停掉
+    if (S.clock.left < -599) { stopClock(); return; }
+    paintClock();
+  }
+  function startClock(q){
+    stopClock();
+    var secs = clockSecsFor(q);
+    S.clock.total = secs; S.clock.left = secs; S.clock.qid = (q && q.qid) || '';
+    S.clock.running = true; S.clock.paused = false;
+    paintClock();
+    S.clock.id = setInterval(clockTick, 1000);
+  }
+  function toggleClockPause(){
+    var c = S.clock;
+    if (!c.running || c.left <= 0) return;
+    c.paused = !c.paused;
+    paintClock();
+  }
+  function resetClock(){
+    if (!S.clock.total) return;
+    S.clock.left = S.clock.total; S.clock.paused = false; S.clock.running = true;
+    if (!S.clock.id) S.clock.id = setInterval(clockTick, 1000);
+    paintClock();
   }
   function setCallState(txt, off){
     callState.textContent = txt || '';
@@ -691,8 +1601,271 @@
     if (S.timerId) { clearInterval(S.timerId); S.timerId = null; }
   }
 
-  // ── 立绘动画：单实例双视频层，只切 opacity / play，不重设 src ────────────
+  // ── 状态灯：谁在说话、什么心情（2026-12-25）─────────────────────────
+  /**
+   * 只做一件事：把「现在谁在说」和「她那边的情绪」摆到同一行上。
+   * 情绪优先用服务端给的（复盘/追问时算出来的），没有就按当前阶段推个大概，
+   * 推不出来就留空 —— 宁可空着也别瞎猜。
+   */
+  var MOOD_BY_STAGE = {
+    opening: '开场', asking: '在等你说', listening: '听着呢',
+    comment: '想追问', ended: '收工', review: '在复盘', idle: ''
+  };
+  function paintLamps(){
+    var L = S.lamps;
+    var me = document.getElementById('lampMe');
+    var her = document.getElementById('lampHer');
+    var mood = document.getElementById('lampMood');
+    if (!me || !her || !mood) return;
+    var speakingMe = !!L.listening;
+    var speakingHer = !!L.speaking;
+    me.classList.toggle('active', speakingMe);
+    her.classList.toggle('active', speakingHer);
+    var meState = document.getElementById('lampMeState');
+    var herState = document.getElementById('lampHerState');
+    if (meState) meState.textContent = speakingMe ? '说话中' : (L.me || '待机');
+    if (herState) herState.textContent = speakingHer ? '说话中' : (L.her || '待机');
+    var choice = el('previewMood').value;
+    var txt = choice === '关闭' ? '' : (choice || L.mood || '');
+    var mt = document.getElementById('lampMoodText');
+    if (mt && mt.textContent !== txt) mt.textContent = txt;
+    mood.hidden = !txt;
+  }
+  function setLamp(who, state){
+    if (who === 'me') S.lamps.me = state || '';
+    else if (who === 'her') S.lamps.her = state || '';
+    else if (who === 'mood') S.lamps.mood = state || '';
+    paintLamps();
+  }
+  // 心情：服务端 state 里若带 mood 就用它；否则按阶段给个不冒犯的说法
+  function moodFromState(j){
+    if (!j) return '';
+    var m = j.mood || (j.meta && j.meta.mood) || '';
+    if (m) return String(m).slice(0, 6);
+    var st = S.stage || 'idle';
+    if (st === 'asking' && S.clock && S.clock.running && S.clock.left <= 0) return '等你收尾';
+    return MOOD_BY_STAGE[st] || '';
+  }
+  function syncLampsFromStage(){
+    S.lamps.listening = !!S.listening;
+    var herTalking = stage.classList.contains('speaking');
+    S.lamps.speaking = herTalking;
+    var stageMap = { idle:'待机', opening:'开场', asking:'出题', listening:'听你说',
+                     comment:'点评', ended:'结束' };
+    S.lamps.her = stageMap[S.stage] || '待机';
+    S.lamps.mood = moodFromState(null);
+    paintLamps();
+  }
+
+  // ── 直播预演：弹幕先在本地滚一遍（2026-12-25）────────────────────────
+  /**
+   * 目的不是「接直播」，是「看清楚节奏」：
+   *   · 真实弹幕按原来的时间间隔滚出来，密集段一眼能看出来；
+   *   · 每条右边挂着当时草稿要给的回法（接不上/超预算的会灰掉）；
+   *   · 觉得太密就调采样率、觉得回得太勤就改 minGapMs，改完再看一遍。
+   * 这里全程只读服务端快照，除非你自己去开直播，否则不会发出去一个字。
+   */
+  var RH_ROW_H = 26;          // 每行高度，和 CSS 的 line-height 对齐
+  var RH_MAX_ROWS = 4;        // 同屏最多几条
+  function rhSpeedCycle(){
+    var order = [1, 2, 4];
+    var i = order.indexOf(S.rh.speed);
+    S.rh.speed = order[(i + 1) % order.length];
+    var b = document.getElementById('rhSpeed');
+    if (b) b.textContent = S.rh.speed + 'x';
+  }
+  function rhToggleOpen(force){
+    var box = document.getElementById('rehearsal');
+    if (!box) return;
+    S.rh.open = force === undefined ? !S.rh.open : !!force;
+    box.hidden = !S.rh.open;
+    if (S.rh.open) { loadRehearsal(); } else { rhStop(); }
+  }
+  function rhStop(){
+    if (S.rh.timer) { clearTimeout(S.rh.timer); S.rh.timer = null; }
+    S.rh.paused = true;
+    var b = document.getElementById('rhToggle');
+    if (b) b.textContent = '继续';
+  }
+  function rhFmt(t){
+    var d = new Date(t);
+    if (isNaN(d.getTime())) return '';
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function rhKindOf(e){
+    if (e.type === 'gift' || e.gift) return 'gift';
+    if (e.type === 'enter') return 'enter';
+    if (e.type === 'follow') return 'follow';
+    if (e.type === 'danmaku' || e.type === 'chat') return 'chat';
+    return e.type || 'chat';
+  }
+  // 草稿按时间就近配对：事件和草稿是两个文件，只能靠 at 贴上去
+  function rhMatchDraft(at){
+    var best = null, bestGap = 1500;
+    for (var i = 0; i < S.rh.drafts.length; i++) {
+      var d = S.rh.drafts[i];
+      var gap = Math.abs((d.at || 0) - at);
+      if (gap <= bestGap) { bestGap = gap; best = d; }
+    }
+    return best;
+  }
+  function rhRender(){
+    var stageEl = document.getElementById('rhStage');
+    if (!stageEl) return;
+    var rows = S.rh.rows;
+    // 只留最近几条，老的自然顶出去
+    for (var i = 0; i < stageEl.children.length; i++) {
+      var c = stageEl.children[i];
+      if (c.id === 'rhEmpty') continue;
+    }
+    var old = stageEl.querySelectorAll('.rhRow');
+    for (var k = 0; k < old.length; k++) old[k].remove();
+    var emptyEl = document.getElementById('rhEmpty');
+    if (!rows.length) { if (emptyEl) emptyEl.hidden = false; return; }
+    if (emptyEl) emptyEl.hidden = true;
+    for (var r = 0; r < rows.length; r++) {
+      var it = rows[r];
+      var el = document.createElement('div');
+      el.className = 'rhRow' + (it.kind === 'gift' ? ' gift' : '') + (it.noReply ? ' skipped' : '');
+      el.style.top = (RH_MAX_ROWS - rows.length + r) * RH_ROW_H + 'px';
+      var who = document.createElement('span');
+      who.className = 'rhWho';
+      who.textContent = it.who || '观众';
+      who.title = it.who || '';
+      var say = document.createElement('span');
+      say.className = 'rhSay';
+      say.textContent = it.say;
+      say.title = it.say;
+      el.appendChild(who);
+      el.appendChild(say);
+      if (S.rh.showReply && it.reply) {
+        var rp = document.createElement('span');
+        rp.className = 'rhReply';
+        rp.textContent = it.reply;
+        rp.title = it.reply;
+        el.appendChild(rp);
+      } else if (S.rh.showReply && it.noReply) {
+        var np = document.createElement('span');
+        np.className = 'rhReply';
+        np.textContent = '不回';
+        np.title = it.skipWhy || '按当前规则不回';
+        el.appendChild(np);
+      }
+      stageEl.appendChild(el);
+    }
+  }
+  function rhPush(item){
+    S.rh.rows.push(item);
+    while (S.rh.rows.length > RH_MAX_ROWS) S.rh.rows.shift();
+    rhRender();
+    rhMeter();
+  }
+  function rhMeter(){
+    var m = document.getElementById('rhMeter');
+    if (!m) return;
+    var total = (S.rh.feed || []).length;
+    var told = Math.min(S.rh.play, total);
+    var replied = 0;
+    for (var i = 0; i < S.rh.rows.length; i++) if (S.rh.rows[i].reply) replied++;
+    var st = S.rh.status || {};
+    var cm = st.counters || {};
+    var b = st.budgets || {};
+    m.innerHTML = '已过 <i>' + told + '/' + total + '</i>'
+      + ' · 草稿 <i>' + S.rh.drafts.length + '</i>'
+      + ' · 本分钟 <i>' + (b.sentLastMinute || 0) + '/' + (b.maxPerMinute || '-') + '</i>'
+      + ' · 本小时 <i>' + (b.sentLastHour || 0) + '/' + (b.maxPerHour || '-') + '</i>'
+      + (cm.dropped ? ' · 丢弃 <i>' + cm.dropped + '</i>' : '');
+  }
+  function rhPaintNote(){
+    var note = document.getElementById('rhNote');
+    var mode = document.getElementById('rhMode');
+    var dotEl = document.getElementById('rhDot');
+    if (!note) return;
+    var st = S.rh.status;
+    var live = st && st.dryRun === false;
+    if (mode) {
+      mode.textContent = live ? '已开播' : '预演';
+      mode.className = 'rhTag ' + (live ? 'live' : 'dry');
+    }
+    if (dotEl) {
+      var cs = (st && st.connection && st.connection.state) || 'stopped';
+      dotEl.className = 'rhDot' + (live ? ' err' : (st && st.running ? ' on' : (cs === 'stopped' ? '' : ' warn')));
+    }
+    var feed = S.rh.feed || [];
+    if (!feed.length) {
+      note.innerHTML = '还没有历史弹幕。开播前可以先开着预演——真有人说话时这里会<b>同步滚出来</b>，但不回。';
+    } else if (live) {
+      note.innerHTML = '<b>已开播</b>：下面这些是真的发出去了。觉得太快就把「回法」关掉专心看弹幕。';
+    } else {
+      note.innerHTML = '这是 <b>历史回放</b>，按原始间隔滚（当前 ' + S.rh.speed + 'x）。看顺了再去开播，别直接上。';
+    }
+  }
+  function loadRehearsal(){
+    var box = document.getElementById('rehearsal');
+    if (!box || box.hidden) return;
+    api('live/status').then(function(j){ S.rh.status = j && j.ok ? j : null; rhPaintNote(); rhMeter(); }).catch(function(){});
+    api('live/feed?n=60').then(function(j){
+      if (!j || !j.ok) { rhPaintNote(); return; }
+      S.rh.feed = j.events || [];
+      S.rh.drafts = j.drafts || [];
+      S.rh.play = 0;
+      S.rh.rows = [];
+      rhRender(); rhMeter(); rhPaintNote();
+    }).catch(function(){});
+  }
+  function rhStart(stepOnly){
+    var feed = S.rh.feed || [];
+    if (!feed.length) { loadRehearsal(); return; }
+    if (S.rh.play >= feed.length) S.rh.play = 0;   // 到底了就从头
+    var e = feed[S.rh.play];
+    var prev = feed[S.rh.play - 1];
+    var d = rhMatchDraft(e.at);
+    var kind = rhKindOf(e);
+    var who = e.name || (kind === 'enter' ? '一位观众' : '观众');
+    var say = e.text || '';
+    if (kind === 'gift') say = '送出 ' + ((e.gift && e.gift.name) || '礼物') + (e.gift && e.gift.num > 1 ? ' ×' + e.gift.num : '');
+    if (!say) say = kind === 'enter' ? '进来了' : (kind === 'follow' ? '关注了' : '');
+    if (!say) say = '（无内容）';
+    var reply = d && d.reply ? d.reply : '';
+    var noReply = !reply;
+    rhPush({ who: who, say: say, reply: reply, kind: kind,
+             at: e.at, noReply: noReply, skipWhy: e.skipped || '' });
+    S.rh.play++;
+    rhMeter();
+    if (stepOnly) { S.rh.paused = true; return; }
+    // 真时间差：两条弹幕隔了 8 秒就等 8 秒，别把密集段糊过去
+    var next = feed[S.rh.play];
+    var gap = prev === undefined ? 900 : 900;
+    if (next) gap = Math.max(320, Math.min(6000, (next.at - e.at))) / S.rh.speed;
+    if (!next) { rhStop(); var b = document.getElementById('rhToggle'); if (b) b.textContent = '重播'; return; }
+    S.rh.timer = setTimeout(function(){ S.rh.timer = null; rhStart(false); }, gap);
+  }
+  function rhPlay(){
+    if (S.rh.paused) {
+      S.rh.paused = false;
+      var b = document.getElementById('rhToggle');
+      if (b) b.textContent = '暂停';
+      rhStart(false);
+    } else {
+      rhStop();
+    }
+  }
+  function rhReset(){
+    rhStop();
+    S.rh.play = 0; S.rh.rows = [];
+    rhRender(); rhMeter();
+    var b = document.getElementById('rhToggle');
+    if (b) b.textContent = '重播';
+  }
+  function rhClear(){
+    rhStop();
+    S.rh.rows = [];
+    rhRender(); rhMeter();
+  }
+
   function setSpeaking(on){
+    S.lamps.speaking = !!on;
+    paintLamps();
     if (on) {
       stage.classList.add('speaking');
       vidTalk.classList.add('on');
@@ -706,6 +1879,7 @@
       try { vidTalk.pause(); } catch(e) {}
       vidIdle.play().catch(function(){});
     }
+    updatePortrait();
   }
   audio.addEventListener('playing', function(){ setSpeaking(true); });
   audio.addEventListener('ended', function(){ setSpeaking(false); });
@@ -734,14 +1908,20 @@
   }
 
   // ── 本地摄像头：只预览 + 可选截帧留存，不上传云端 ──────────────────────
+  var cameraRevision = 0;
   function startCam(){
     if (S.camOn) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       toast('这个环境不支持摄像头，打字或语音一样能练', 'warn');
       return;
     }
+    var revision = ++cameraRevision;
     navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' }, audio: false })
       .then(function(stream){
+        if (revision !== cameraRevision) {
+          stream.getTracks().forEach(function(t){ t.stop(); });
+          return;
+        }
         S.camStream = stream;
         vidSelf.srcObject = stream;
         selfView.hidden = false;
@@ -750,14 +1930,16 @@
         var p = vidSelf.play();
         if (p && p.catch) p.catch(function(){});
         startFrameTimer();
-        toast('摄像头已开（当前客户端）：画面不进云端，关键帧只按留存设置存 secrets', 'warn');
+        toast('摄像头已开启。允许留存视频时，关键帧可传至服务端保存。', 'warn');
       })
       .catch(function(err){
+        if (revision !== cameraRevision) return;
         var name = (err && err.name) || '';
         toast(name === 'NotAllowedError' ? '摄像头没有授权，允许后再点一次' : '摄像头打不开，先用文字或语音练', 'warn');
       });
   }
   function stopCam(){
+    cameraRevision++;
     stopFrameTimer();
     try {
       if (S.camStream) S.camStream.getTracks().forEach(function(t){ try { t.stop(); } catch(e) {} });
@@ -839,7 +2021,10 @@
     if (!j) return;
     if (j.sid) S.sid = j.sid;
     if (j.stage) S.stage = j.stage;
-    if (j.ttsEnabled !== undefined) S.ttsEnabled = j.ttsEnabled !== false;
+    // 朗读开关以用户控制台为准：服务端只是回报它那边的配置，
+    //   以前 apply 无条件覆写 S.ttsEnabled，用户明明在控制台关了朗读，
+    //   每次 proceed 回来又被打开，声音自己冒出来。2026-12-24 修。
+    if (j.ttsEnabled !== undefined && S.pref.speak !== false) S.ttsEnabled = j.ttsEnabled !== false;
     if (j.recordAnswers !== undefined) S.recordAnswers = j.recordAnswers !== false && S.policy.keepAudio !== false;
     if (j.mode) { S.modeInfo = j.mode; selectMode(j.mode.id); }
     if (j.policy) setPolicy(j.policy);
@@ -852,10 +2037,28 @@
     if (j.quizFeedback) showQuizFeedback(j.quizFeedback);
     else if (j.stage === 'asking') hideQuizFeedback();
     if (j.review) { S.review = j.review; showReview(j.review); }
-    if (j.sid) { try { sessionStorage.setItem(SID_KEY, j.sid); } catch(e) {} }
+    // 结束的场次不该再往 sessionStorage 里记 —— 记了刷新就能"续上"一场已经收摊的通话
+    if (j.sid && j.stage !== 'ended') { try { sessionStorage.setItem(SID_KEY, j.sid); } catch(e) {} }
+    if (j.stage === 'ended') { try { sessionStorage.removeItem(SID_KEY); } catch(e) {} }
     updateUI();
+    syncLampsFromStage();
     if (j.speak) speak(j.speak);
   }
+
+  /**
+   * 把这次通话占着的硬件全放掉。
+   *   老版本挂断只关摄像头，麦克风流 S.stream 一直开着 —— 页面上看着"已结束"，
+   *   系统托盘还亮着录音红点，用户以为被偷听。现在挂断/重开/关页面都走这里。2026-12-24 修。
+   */
+  var micRevision = 0, clipRevision = 0, mediaRevision = 0;
+  function releaseMedia(){
+    mediaRevision++;
+    if (S.autoTimer) { clearTimeout(S.autoTimer); S.autoTimer = null; }
+    stopListening();
+    stopCam();
+    stopClipRec(true);
+  }
+  window.addEventListener('pagehide', releaseMedia);
 
   function resetForNewCall(){
     S.review = null; S.question = null; S.stage = 'idle'; S.sid = null;
@@ -869,33 +2072,52 @@
     reviewOverlay.hidden = true;
     endOverlay.hidden = true;
     privacyOverlay.hidden = true;
+    el('replayPane').hidden = true;
+    S.replayAt = 0;
+    dmHint.hidden = true;
+    dmHint.className = 'dmHint';
+    dmHint.textContent = '';
+    btnSendDm.disabled = false;
+    btnSendDm.textContent = '发到私聊';
     timerEl.textContent = '00:00';
     answerInput.value = '';
     S.mediaId = '';
     S.mediaInfo = null;
     S.clipBlob = null;
-    stopClipRec(true);
+    releaseMedia();
     autosizeInput();
     try { sessionStorage.removeItem(SID_KEY); } catch(e) {}
   }
 
   function startCall(resume){
     if (S.busy) return;
-    ensureMic();
+    // 麦克风默认关：开场**一律不申请**。
+    //   以前只要 recordAnswers 为真就 ensureMic()，纯打字开场也会弹一次授权，
+    //   用户在这个页面上一进来就被要录音权限，观感很差、也违背"默认关"。
+    //   现在只有点录音键（startRec）才真正 getUserMedia；摄像头同理，见下面 if (S.pref.cam)。
+    //   2026-12-24 修。
     setBusy(true);
+    var body = { mode: S.mode, materialId: S.materialId || '', policy: readStartPolicy() };
+    // 逐场模型：只在这台机器真有该模型时才带上，否则让后端用全局配置
+    if (S.pref.model) body.model = S.pref.model;
     var req = resume
       ? api('state?sid=' + encodeURIComponent(resume), null)
-      : api('start', { mode: S.mode, materialId: S.materialId || '', policy: readStartPolicy() });
+      : api('start', body);
     req.then(function(j){
       if (!j || !j.ok) {
         toast((j && (j.message || j.warning)) || '宿主没有响应，确认 DSH Desktop 正在运行后重试', 'err');
         if (resume) { S.resumeSid = null; el('btnResume').hidden = true; }
         return;
       }
+      openConsole(false);
       startOverlay.hidden = true;
       startTimer();
       apply(j);
-      if (S.videoPref === 'cam') startCam();
+      el('btnConsole').hidden = false;
+      // 摄像头默认关；只有用户**当场**在开始页勾了"用当前设备摄像头"，或控制台里开了，
+      //   才开机。以前这里只看 S.pref.cam，开始页那张卡的勾选了等于白勾。2026-12-24 修。
+      var wantCam = readVideoPref() === 'cam';
+      if (wantCam) startCam();
       else if (S.videoPref === 'file') toast('通话已开始：点「视频回答」上传片段，或直接说话/打字', 'warn');
     }).catch(function(){
       toast('宿主的面试接口连不上，确认 DSH Desktop 正在运行后重试', 'err');
@@ -903,12 +2125,7 @@
   }
 
   // ── 语音输入 ────────────────────────────────────────────────────────────
-  function ensureMic(){
-    if (S.stream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream){
-      S.stream = stream;
-    }).catch(function(){ /* 用户拒绝也不影响打字回答 */ });
-  }
+  // 麦克风只在 startRec() 里懒申请，没有全局的 ensureMic() 了 —— 见上面 startCall 的注释。
   function pickRecMime(){
     if (!window.MediaRecorder) return '';
     var list = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
@@ -918,31 +2135,56 @@
     return '';
   }
   function startRec(){
-    if (!S.recordAnswers || S.policy.keepAudio === false || !S.stream || !window.MediaRecorder || !S.sid) return;
+    if (!S.recordAnswers || S.policy.keepAudio === false || !window.MediaRecorder || !S.sid) return;
+    // 流是懒申请的：麦克风默认关，只有用户真按了录音键才要权限。
+    //   以前开场就 ensureMic()，这里直接用 S.stream；现在开场不申请了，
+    //   所以缺流时在这里补一次，拿到再真正开录。2026-12-24 修。
+    if (!S.stream) {
+      if (S.micPending) return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+      S.micPending = true;
+      var revision = ++micRevision;
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream){
+        if (revision !== micRevision || !S.listening) {
+          stream.getTracks().forEach(function(t){ t.stop(); });
+          if (revision === micRevision) S.micPending = false;
+          return;
+        }
+        S.stream = stream; S.micPending = false; startRec();
+      }).catch(function(){
+        if (revision !== micRevision) return;
+        S.micPending = false;
+        toast('麦克风没有授权；允许后再点一次，或者直接打字', 'warn');
+      });
+      return;
+    }
     try {
-      S.recChunks = [];
-      S.recTurnId = 'q' + (S.question ? S.question.index : 0) + '-d' + (S.stage === 'followup' ? 1 : 0) + '-' + Date.now();
+      var chunks = [], generation = mediaRevision, sid = S.sid;
+      var turnId = 'q' + (S.question ? S.question.index : 0) + '-d' + (S.stage === 'followup' ? 1 : 0) + '-' + Date.now();
       var mime = pickRecMime();
       S.rec = mime ? new MediaRecorder(S.stream, { mimeType: mime }) : new MediaRecorder(S.stream);
-      S.rec.ondataavailable = function(ev){ if (ev.data && ev.data.size) S.recChunks.push(ev.data); };
-      S.rec.onstop = uploadRecording;
+      S.rec.ondataavailable = function(ev){ if (ev.data && ev.data.size) chunks.push(ev.data); };
+      S.rec.onstop = function(){ uploadRecording(chunks, this.mimeType, sid, turnId, generation); };
       S.rec.start();
-    } catch(e) { S.rec = null; }
+    } catch(e) { stopRec(); }
   }
   function stopRec(){
+    micRevision++;
+    S.micPending = false;
     try { if (S.rec && S.rec.state !== 'inactive') S.rec.stop(); } catch(e) {}
     S.rec = null;
+    if (S.stream) S.stream.getTracks().forEach(function(t){ try { t.stop(); } catch(e) {} });
+    S.stream = null;
   }
-  function uploadRecording(){
-    if (!S.recChunks.length || !S.sid) return;
-    var blob = new Blob(S.recChunks, { type: (S.rec && S.rec.mimeType) || 'audio/webm' });
-    S.recChunks = [];
+  function uploadRecording(chunks, mime, sid, turnId, generation){
+    if (!chunks.length || !sid || generation !== mediaRevision) return;
+    var blob = new Blob(chunks, { type: mime || 'audio/webm' });
     if (blob.size > 8 * 1024 * 1024) return;
     var fr = new FileReader();
     fr.onload = function(){
       var b64 = String(fr.result || '').split(',')[1];
-      if (!b64) return;
-      api('record', { sid: S.sid, turnId: S.recTurnId, mime: blob.type, data: b64 }).catch(function(){});
+      if (!b64 || sid !== S.sid || generation !== mediaRevision || !S.policy.keepAudio) return;
+      api('record', { sid: sid, turnId: turnId, mime: blob.type, data: b64 }).catch(function(){});
     };
     fr.readAsDataURL(blob);
   }
@@ -993,8 +2235,13 @@
       return;
     }
     el('btnClipRec').disabled = true;
+    var revision = ++clipRevision;
     navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' }, audio: true })
       .then(function(stream){
+        if (revision !== clipRevision) {
+          stream.getTracks().forEach(function(t){ t.stop(); });
+          return;
+        }
         S.clipStream = stream;
         S.clipChunks = [];
         S.clipDiscard = false;
@@ -1023,11 +2270,17 @@
         S.clipTimer = setTimeout(function(){ if (S.clipRec) stopClipRec(); }, (Number(S.video.maxSeconds) || 120) * 1000);
       })
       .catch(function(err){
+        if (revision !== clipRevision) return;
+        stopClipTracks();
         el('btnClipRec').disabled = false;
         toast((err && err.name === 'NotAllowedError') ? '摄像头/麦克风没有授权' : '录制打不开，改用上传片段', 'warn');
       });
   }
   function stopClipRec(discard){
+    if (discard) {
+      clipRevision++;
+      el('btnClipRec').disabled = false;
+    }
     if (S.clipTimer) { clearTimeout(S.clipTimer); S.clipTimer = null; }
     S.clipDiscard = !!discard;
     try {
@@ -1126,14 +2379,44 @@
     r.continuous = false;
     r.maxAlternatives = 1;
     r.onresult = function(ev){
+      // 实时解析（2026-12-24）：老代码把 answerInput.value 整个替换，
+      //   用户自己敲的字会被一句语音吃掉，而且字幕区不跟着动、看不出"在听"。
+      //   现在：临时的只更新尾巴（字幕+输入框草稿），定稿的才追加，任何一步都不覆盖已定稿内容。
       var finalText = '', interim = '';
       for (var i = ev.resultIndex; i < ev.results.length; i++) {
         var res = ev.results[i];
         if (res.isFinal) finalText += res[0].transcript;
         else interim += res[0].transcript;
       }
-      if (finalText || interim) answerInput.value = (finalText || interim).trim();
+      var now = Date.now();
+      // 首字延迟：从按下麦克风到第一个字冒出来，用户能直接看出"是不是卡了"
+      if (!S.firstWordAt && (interim || finalText)) {
+        S.firstWordAt = now;
+        var lat = S.listenStartAt ? (now - S.listenStartAt) : 0;
+        var lt = el('latency');
+        if (lt && lat > 0) {
+          lt.textContent = '首字 ' + lat + 'ms';
+          lt.className = 'latency' + (lat > 1500 ? ' slow' : '');
+          lt.hidden = false;
+        }
+      }
+      if (interim) {
+        S.lastDiffAt = now;
+        partialCaption(interim);
+        if (!answerInput.value.trim()) answerInput.value = interim.trim();
+        autosizeInput();
+      }
       if (finalText) {
+        S.lastDiffAt = now;
+        commitCaption(finalText, true);
+        // 定稿才写进输入框；用户手敲过的内容保留在前面
+        var typed = answerInput.value.trim();
+        if (!typed || typed === S.partialText.trim() || typed === interim.trim()) {
+          answerInput.value = finalText.trim();
+        } else {
+          answerInput.value = typed + finalText.trim();
+        }
+        autosizeInput();
         stopListening();
         scheduleAutoSend();
       }
@@ -1151,6 +2434,9 @@
     S.listening = !!on;
     btnMic.classList.toggle('listening', !!on);
     listenHint.hidden = !on;
+    S.lamps.listening = !!on;
+    if (on) S.lamps.me = '说话中'; else if (S.lamps.me === '说话中') S.lamps.me = '待机';
+    paintLamps();
   }
   function startListening(){
     if (S.busy) return;
@@ -1161,7 +2447,11 @@
       return;
     }
     if (S.listening) return;
-    answerInput.value = '';
+    // 不清掉用户已经敲的字：语音结果是"接在后面"，不是"替换"
+    S.listenStartAt = Date.now();
+    S.firstWordAt = 0;
+    var lt = el('latency');
+    if (lt) { lt.hidden = true; lt.className = 'latency'; }
     try {
       S.sr.start();
       setListening(true);
@@ -1192,19 +2482,185 @@
     stopListening();
     captureFrame({ key: true });
     var mediaId = S.mediaId || '';
-    S.mediaId = '';
-    S.mediaInfo = null;
-    answerInput.value = '';
-    autosizeInput();
+    // 草稿先留着：提交失败（宿主没开、网络抖一下）得把用户敲的字还给他。
+    //   以前发之前就 answerInput.value=''，一失败那段话就凭空没了，得重打。2026-12-24 修。
+    answerInput.disabled = true;
     setBusy(true);
     api('answer', { sid: S.sid, text: text, mediaId: mediaId }).then(function(j){
-      if (!j || !j.ok) { toast((j && (j.message || j.warning)) || '提交失败', 'err'); return; }
+      if (!j || !j.ok) {
+        toast((j && (j.message || j.warning)) || '提交失败，这段先给你留着', 'err');
+        return;
+      }
+      if (answerInput.value.trim() === text) { answerInput.value = ''; autosizeInput(); }
+      if (S.mediaId === mediaId) { S.mediaId = ''; S.mediaInfo = null; }
       apply(j);
-    }).catch(function(){ toast('提交回答失败，检查宿主是否在运行', 'err'); })
-      .then(function(){ setBusy(false); });
+    }).catch(function(){
+      toast('提交回答失败，检查宿主是否在运行，这段先给你留着', 'err');
+    }).then(function(){ setBusy(false); answerInput.disabled = false; });
   }
 
   // ── 复盘 ────────────────────────────────────────────────────────────────
+  // ── 回放（2026-12-24）────────────────────────────────────────────────
+  // 服务端不留音频（隐私政策），所以回放的是「当时怎么说的」文字轨迹：
+  //   按题逐段翻，一段一段看自己的原话和当时的点评。
+  function replaySegments(){
+    var rev = S.review || {};
+    var out = [];
+    (rev.questions || []).forEach(function(q, i){
+      out.push({
+        n: i + 1,
+        category: q.category || '',
+        question: q.question || '',
+        answer: q.redacted ? '' : String(q.answer || ''),
+        redacted: !!q.redacted,
+        comment: q.comment || '',
+        score: Number(q.score) || 0,
+      });
+    });
+    (rev.results || []).forEach(function(r, i){
+      out.push({
+        n: out.length + 1,
+        category: '判定题',
+        question: r.question || '',
+        answer: r.redacted ? '' : String(r.answer || ''),
+        redacted: !!r.redacted,
+        comment: (r.correct ? '✓ 答对' : '✗ 答错') + ' · 参考答案：' + (r.reference || '（无）'),
+        score: null,
+      });
+    });
+    return out;
+  }
+  function paintReplay(){
+    var segs = replaySegments();
+    var pane = el('replayPane'), list = el('replayList'), pos = el('replayPos');
+    btnReplay.hidden = !segs.length;
+    if (!segs.length) { pane.hidden = true; return; }
+    pane.hidden = false;
+    var idx = Math.max(0, Math.min(S.replayAt || 0, segs.length - 1));
+    S.replayAt = idx;
+    pos.textContent = '第 ' + (idx + 1) + ' / ' + segs.length + ' 段';
+    el('btnReplayPrev').disabled = idx <= 0;
+    el('btnReplayNext').disabled = idx >= segs.length - 1;
+    // 只显示到当前段为止；后面的先藏着，否则一眼看完就没"一段段回"的意思了
+    list.innerHTML = segs.slice(0, idx + 1).map(function(g, i){
+      var cur = i === idx ? ' revealed' : '';
+      var ansText = g.redacted ? '（这段转写按你的设置已抹掉）' : (g.answer || '（未作答）');
+      var meta = g.score == null ? '' : '<div class="replayMeta">本题 ' + g.score + ' 分</div>';
+      return '<div class="replayRow' + cur + '">'
+        + '<div class="replayQ"><span>第 ' + g.n + ' 段</span><i>' + esc(g.category) + '</i></div>'
+        + '<div class="replayA' + (g.redacted ? ' masked' : '') + '">' + esc(ansText) + '</div>'
+        + meta
+        + (g.comment ? '<div class="replayC">当时点评：' + esc(g.comment) + '</div>' : '')
+        + '</div>';
+    }).join('');
+    var last = list.lastElementChild;
+    if (last && last.scrollIntoView) last.scrollIntoView({ block: 'nearest' });
+  }
+  function openReplay(){
+    S.replayAt = 0;
+    paintReplay();
+  }
+
+  // 「复盘发到私聊」（2026-12-25 重写 · 归属授权 P0-A）
+  // 老做法是页面自己弹框问 openid、存 localStorage 以后静默复用 —— 等于谁在这台机器上
+  //   打开页面，都能把复盘发到任意一个 QQ 号。现在收件人只从服务端 /whoami 给的名单里选：
+  //   名单是本机身份表里认的人，页面编不出来，也发不出去。
+  function dmHintShow(text, isErr){
+    dmHint.hidden = false;
+    dmHint.textContent = text;
+    dmHint.className = 'dmHint' + (isErr ? ' err' : '');
+  }
+  // 本机身份 + 可发对象。
+  //   force=false：启动时用，已经有了就不重复问。
+  //   force=true ：点「发到私聊」时用 —— 名单会变（有人刚被加进来/移出去），
+  //                而且这一步是"要发出去"的，宁可多问一次也不拿旧缓存做决定。
+  function loadWho(force){
+    if (S.who && !force) return Promise.resolve(S.who);
+    return api('whoami').then(function(j){
+      if (!j || !j.ok) throw new Error((j && j.message) || '拿不到本机身份');
+      saveToken(j.token);
+      S.who = j;
+      return j;
+    });
+  }
+  function sendDm(){
+    if (!S.sid || !S.review) { dmHintShow('这场还没有复盘，先答完一轮。', true); return; }
+    loadWho(true).then(function(who){
+      var list = (who && who.recipients) || [];
+      if (!who.canShareTo || !list.length) {
+        // 名单空 = 身份表里还没有认过的人。别猜，让用户在本页看。
+        dmHintShow('这台机器还没有认过收私聊的人，先在 QQ 里跟小蓝说句话再回来；眼下可以直接在本页看复盘。', true);
+        return;
+      }
+      // 收件人由服务端按主体绑定给出（boundRef），页面只能展示脱敏名，不能挑别人。
+      var target = null;
+      if (who.boundRef) {
+        for (var i = 0; i < list.length; i++) if (list[i].ref === who.boundRef) { target = list[i]; break; }
+      }
+      if (!target) {
+        dmHintShow('服务端未把本主体绑定到收件人，复盘只能在本页查看或复制。', true);
+        return;
+      }
+      // 发之前把"发给谁"摊开给用户看一眼 —— 不再静默复用旧选择
+      var preview = String(S.review.overall || '').slice(0, 40);
+      var ok = window.confirm('发给：' + target.masked
+        + '\n内容：这份复盘（' + (preview || '分数与建议') + '…）'
+        + '\n\n不含录音、不含整段转写。确定发？');
+      if (!ok) return;
+      doSendDm(target.ref);
+    }).catch(function(e){
+      dmHintShow('没发出去：' + ((e && e.message) || '拿不到本机身份'), true);
+    });
+  }
+  function doSendDm(recipientRef){
+    btnSendDm.disabled = true;
+    btnSendDm.textContent = '发送中…';
+    dmHint.hidden = true;
+    // 每次点击领一个号：早先那次请求的回包要是晚到，不许覆盖这一次的提示
+    var seq = (S.dmSeq = (S.dmSeq || 0) + 1);
+    // api(path, body, opts) 的第二个参数就是正文本身。
+    //   上一版写成 {method:'POST', body:{...}}，等于把 method/body 两个壳一起当 payload 发出去，
+    //   服务端读顶层 sid 读不到，稳定回 bad sid。2026-12-25 修。
+    api('review/dm', { sid: S.sid, recipientRef: recipientRef })
+      .then(function(j){
+        if (seq !== S.dmSeq) return;
+        // 只有 status=queued 才是真的排进了发送队列，这时才敢说"发好了"。
+        //   cooldown 是冷却中没排进去（旧版靠 ok:true 蒙混，界面会假装成功）。2026-12-25
+        var st = (j && j.status) || (j && j.skipped ? 'cooldown' : (j && j.ok ? 'queued' : 'failed'));
+        if (j && j.ok && st === 'queued') {
+          dmHintShow('排上了，30 秒内会出现在 QQ 私聊。（' + (j.chars || 0) + ' 字）', false);
+        } else if (j && j.ok && st === 'cooldown') {
+          var s = Number(j.waitSec) || Math.ceil((Number(j.waitMs) || 0) / 1000);
+          dmHintShow('刚发过一条，' + s + ' 秒后能再发。内容和你眼下这份一样，不用重复点。', false);
+        } else if (j && j.ok && st === 'duplicate') {
+          // 幂等键命中：这条本来就排过，没有再排一条，也不会重复发。
+          var d = Number(j.dueInSec) || 0;
+          dmHintShow(d > 0
+            ? ('这条刚排过，' + d + ' 秒内会到；没重复发。')
+            : '这条已经排过，没重复发。', false);
+        } else if (j && j.ok && st === 'unknown') {
+          dmHintShow('不确定排上没排上，等下点开私聊看看，别急着再点。', false);
+        } else if (j && j.reason === 'not-known') {
+          dmHintShow('这个收件人不在本机名单里，没发。', true);
+        } else if (j && j.reason === 'not-owner') {
+          dmHintShow('这场不是你开的，不能发。', true);
+        } else if (j && j.reason === 'no-owner-record') {
+          dmHintShow('这场没记录主人（以前开的），为免发错人，只能在本页看或复制。', true);
+        } else {
+          dmHintShow('没发出去：' + ((j && j.message) || '服务端没回话'), true);
+        }
+      })
+      .catch(function(){
+        if (seq !== S.dmSeq) return;
+        dmHintShow('没发出去，网络或服务端卡了一下，等下再点。', true);
+      })
+      .then(function(){
+        if (seq !== S.dmSeq) return;
+        btnSendDm.disabled = false;
+        btnSendDm.textContent = '发到私聊';
+      });
+  }
+
   function showReview(rev){
     if (!rev) return;
     S.review = rev;
@@ -1266,13 +2722,25 @@
     var m = rev.metrics || {};
     var src = m.tokenSource === 'ollama' ? '真实（Ollama 回传）' : (m.tokenSource === 'mixed' ? '部分真实' : '估算');
     el('revUsage').textContent = '本场模型调用 ' + (m.modelCalls || 0) + ' 次（失败 ' + (m.modelFailures || 0) + ' 次）· prompt ' + (m.promptTokens || 0) + ' tokens / completion ' + (m.completionTokens || 0) + ' tokens（' + src + '）';
+    // 每次出新复盘：回放从头、私聊提示清空，别把上一场的痕迹留着
+    el('replayPane').hidden = true;
+    S.replayAt = 0;
+    btnReplay.hidden = !replaySegments().length;
+    dmHint.hidden = true;
+    dmHint.className = 'dmHint';
+    dmHint.textContent = '';
+    btnSendDm.disabled = false;
+    btnSendDm.textContent = '发到私聊';
     reviewOverlay.hidden = false;
     updateUI();
   }
 
   // ── 事件绑定 ────────────────────────────────────────────────────────────
   Array.prototype.forEach.call(document.querySelectorAll('.modeCard'), function(b){
-    b.addEventListener('click', function(){ selectMode(b.getAttribute('data-mode')); });
+    b.addEventListener('click', function(){
+      if (b.disabled || b.classList.contains('off')) return; // 服务端没有这个题库，点了也开不了
+      selectMode(b.getAttribute('data-mode'));
+    });
   });
   el('btnStart').addEventListener('click', function(){
     S.videoPref = readVideoPref();
@@ -1319,11 +2787,17 @@
   });
   el('btnHangup').addEventListener('click', function(){
     if (!S.sid) return;
-    if (!window.confirm('结束本场通话？记录会按留存设置写入本机 secrets/interview/。')) return;
-    stopListening();
+    if (!window.confirm('结束本场通话？记录会按服务端留存设置处理。')) return;
+    releaseMedia();
+    openConsole(false);
     setBusy(true);
     api('end', { sid: S.sid }).then(function(j){
+      if (!j || !j.ok || j.stage !== 'ended') {
+        toast('采集已停止，服务端未确认结束。请重试。', 'err');
+        return;
+      }
       apply(j);
+      try { sessionStorage.removeItem(SID_KEY); } catch(e) {}
       endOverlay.hidden = false;
       el('endText').textContent = endSummary();
     }).catch(function(){ toast('结束通话失败', 'err'); })
@@ -1337,8 +2811,8 @@
     if (p.keepVideo === false) off.push('录像帧');
     if (p.keepTranscript === false) off.push('转写文本');
     return off.length
-      ? ('本场不保留：' + off.join('、') + '，已按设置删除；其余只留本机 secrets/interview/。')
-      : '本场记录、评分、录音与转写已保存在本机 secrets/interview/。';
+      ? ('本场设置为不保留：' + off.join('、') + '。其余记录按服务端设置处理。')
+      : '通话已结束。留存位置由服务端配置决定。';
   }
   function openPrivacy(){
     var src = S.sid ? (S.policy || {}) : readStartPolicy();
@@ -1377,6 +2851,71 @@
   }
   el('btnCloseReview').addEventListener('click', function(){ reviewOverlay.hidden = true; });
   el('btnCloseReview2').addEventListener('click', function(){ reviewOverlay.hidden = true; });
+  // 每题倒计时：暂停 / 重来
+  btnClockPause.addEventListener('click', toggleClockPause);
+  btnClockReset.addEventListener('click', resetClock);
+  // 回放：一段一段往前翻
+  btnReplay.addEventListener('click', function(){
+    if (el('replayPane').hidden) openReplay();
+    else el('replayPane').hidden = true;
+  });
+  el('btnReplayPrev').addEventListener('click', function(){
+    S.replayAt = Math.max(0, (S.replayAt || 0) - 1); paintReplay();
+  });
+  el('btnReplayNext').addEventListener('click', function(){
+    S.replayAt = (S.replayAt || 0) + 1; paintReplay();
+  });
+  btnSendDm.addEventListener('click', sendDm);
+
+  // ── 直播预演按钮（2026-12-25）──
+  el('btnRehearsal').addEventListener('click', function(){ rhToggleOpen(); });
+  el('rhClose').addEventListener('click', function(){ rhToggleOpen(false); });
+  el('rhToggle').addEventListener('click', rhPlay);
+  el('rhReplay').addEventListener('click', function(){ rhReset(); rhPlay(); });
+  el('rhStep').addEventListener('click', function(){
+    rhStop();
+    rhStart(true);
+    var b = el('rhToggle'); if (b) b.textContent = '继续';
+  });
+  el('rhClear').addEventListener('click', rhClear);
+  el('rhSpeed').addEventListener('click', rhSpeedCycle);
+  el('rhShowReply').addEventListener('click', function(){
+    S.rh.showReply = !S.rh.showReply;
+    el('rhShowReply').classList.toggle('on', S.rh.showReply);
+    rhRender();
+  });
+
+  // 空格键暂停 / R 重开计时（只在没在打字时——输入框里有内容就别抢键盘）
+  //   以前只有鼠标能重开计时，做题手不离键盘时够不着。2026-12-25
+  function keyIgnored(ev){
+    var t = ev.target;
+    if (!t) return false;
+    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return true;
+    // 焦点在按钮上时空格是「按下这个按钮」，别抢
+    if (t.tagName === 'BUTTON') return true;
+    // 弹层开着时键盘归弹层（留存设置里 Tab 来 Tab 去，别被计时打断）
+    var over = ['privacyOverlay', 'videoOverlay', 'reviewOverlay', 'endOverlay', 'startOverlay'];
+    for (var i = 0; i < over.length; i++) {
+      var n = el(over[i]);
+      if (n && !n.hidden) return true;
+    }
+    return false;
+  }
+  document.addEventListener('keydown', function(ev){
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (keyIgnored(ev)) return;
+    if (ev.key === ' ') {
+      if (!S.clock.running || S.clock.left <= 0) return;
+      ev.preventDefault();
+      toggleClockPause();
+      return;
+    }
+    if (ev.key === 'r' || ev.key === 'R') {
+      if (!S.clock.running) return;
+      ev.preventDefault();
+      resetClock();
+    }
+  });
   function restart(){
     hideOverlays();
     resetForNewCall();
@@ -1399,6 +2938,9 @@
   });
   answerInput.addEventListener('keydown', function(ev){
     if (ev.key !== 'Enter') return;
+    // 中文输入法选词时按的回车是「确认候选」，不是「发送」。
+    //   少了这个判断，打「教学设计」挑词那一下就把半截话发出去。2026-12-24 修。
+    if (ev.isComposing || ev.keyCode === 229) return;
     var code = !!(S.modeInfo && S.modeInfo.codeInput) || S.mode === 'algo';
     if (code) {
       // 贴代码时回车换行，Ctrl/Cmd+Enter 才提交
@@ -1449,9 +2991,14 @@
   if (initLocalBar()) return;
 
   // ── 初始化 ──────────────────────────────────────────────────────────────
+  // 控制台先初始化：皮肤/形象/开关要尽早生效，别等 status 回来闪一下
+  initConsole();
   S.sr = initSR();
   selectMode('teacher');
   updatePrivacyChip();
+  // 先换/续本机凭据再问 status：后面每个请求都要带它，晚一步就是一堆 403。
+  //   失败不拦着页面起来 —— 拿不到凭据时页面只读，比整页白屏强。
+  loadWho().catch(function(){});
   api('status', null).then(function(j){
     if (!j || !j.ok) return;
     if (j.modes && j.modes.length) S.modes = j.modes;
@@ -1462,6 +3009,31 @@
       el('vAnalyzeTranscript').checked = S.videoAnalyze !== 'frames';
     }
     if (j.materials) { S.materials = j.materials; if (S.mode === 'quiz') fillMaterials(); }
+    // 服务端只认得哪几个模式，就只让那几个能点。
+    //   以前 7 张卡全亮着，用户挑了「算法岗」发出去，后端根本没这个题库，
+    //   开场直接失败 —— 页面不该给一个按下去必然失败的按钮。2026-12-24 修。
+    if (j.modes && j.modes.length) {
+      var have = {};
+      j.modes.forEach(function(m){ have[m.id] = true; });
+      var firstOn = null;
+      Array.prototype.forEach.call(document.querySelectorAll('.modeCard'), function(b){
+        var id = b.getAttribute('data-mode');
+        var ok = !!have[id];
+        b.disabled = !ok;
+        b.classList.toggle('off', !ok);
+        b.setAttribute('aria-disabled', ok ? 'false' : 'true');
+        if (!ok) {
+          if (!b.querySelector('.moff')) {
+            var tag = document.createElement('span');
+            tag.className = 'mcount moff';
+            tag.textContent = '本机未装题库';
+            (b.querySelector('.mt') || b).appendChild(tag);
+          }
+        } else if (!firstOn) firstOn = id;
+      });
+      // 当前选中的如果不支持，自动落到第一个可用的，别让人带着死选项去开场
+      if (!have[S.mode] && firstOn) selectMode(firstOn);
+    }
     (j.modes || []).forEach(function(m){
       var c = document.querySelector('[data-count="' + m.id + '"]');
       if (c && m.questions) c.textContent = m.questions + ' 题';
@@ -1484,6 +3056,20 @@
   setCallState('等待开始');
   autosizeInput();
   updateUI();
+  // 直播预演入口（2026-12-25）：从潮汐/陪玩点「直播预演」会带 #rehearsal；
+  // 等本场开始、开始遮罩收起后自动展开预演面板（不另建会话、不自动开播）。
+  try {
+    if (location.hash === '#rehearsal' || /[?&]rehearsal=1\b/.test(location.search)) {
+      var _rhWatch = setInterval(function(){
+        var so = document.getElementById('startOverlay');
+        if (so && so.hidden) {
+          clearInterval(_rhWatch);
+          try { rhToggleOpen(true); } catch(e) {}
+        }
+      }, 400);
+      setTimeout(function(){ clearInterval(_rhWatch); }, 300000);
+    }
+  } catch(e) {}
 })();
 </script>
 </body>

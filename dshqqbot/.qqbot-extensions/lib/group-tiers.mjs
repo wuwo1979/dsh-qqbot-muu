@@ -68,6 +68,16 @@ export function policyFor(tier, cfg = {}) {
   return merged;
 }
 
+// Temporary operator approval changes only group-local recall. In particular
+// it must not enable profile collection, digest generation, or access to media.
+export function recallPolicyFor(tier, cfg, scope, caps) {
+  const policy = policyFor(tier, cfg);
+  if (tier !== 'normal' || !String(scope).startsWith('group:') || policy.recall ||
+      cfg?.tierPolicy?.normal?.recall === false || !policyFor('priority', cfg).recall) return policy;
+  if (caps?.hasPriorityRecall?.() === true) policy.recall = true;
+  return policy;
+}
+
 export function tiersPathOf(dataRoot) {
   const root = String(dataRoot || '').trim();
   return root ? join(root, '.qqbot-extensions', 'data', TIERS_FILE) : '';

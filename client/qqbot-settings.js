@@ -571,7 +571,7 @@ window.__ModuleLoader__.load({
         ],
       },
       {
-        id: 'features', icon: '⑬', kw: '功能开关 模块开关 模块中心 总闸 开 关 停用 关闭 画图 语音 记忆 直播 b站 主动 分享 本地代答 搭话 陪玩 桌宠 创作台 面试官 modules',
+        id: 'features', icon: '⑬', kw: '功能开关 模块开关 模块中心 总闸 开 关 停用 关闭 画图 语音 记忆 直播 b站 主动 分享 本地代答 搭话 陪玩 陪伴 手机打开 远程打开 潮汐 桌宠 创作台 面试官 modules',
         title: '⑬ 模块中心: 每个模块一个总闸（立刻生效）',
         desc: '模块清单在 config/modules.json（前后端唯一来源）：这一页、浮窗标签、host 的 /modules 路由都读它，加功能只改注册表。'
           + '关掉某个模块 ⇒ 它整块不工作，浮窗里对应的标签**一起消失**（不是置灰），不在后台偷偷占显存/发东西。'
@@ -596,10 +596,34 @@ window.__ModuleLoader__.load({
           { k: 'custom-inject', t: 'custom', label: '注入与清理', render: function (ctx) { return h(ContextInjectPanel, { key: 'ci-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
         ],
       },
+      {
+        id: 'catchup', icon: '⑰', kw: '待核对投递 补答 积压 断线 送达 回执 重试 核对',
+        title: '⑰ 待核对投递（运营者）',
+        desc: '断线补答与结果未知批次的脱敏核对入口；确认、取消、明确重试按批次版本校验，不把入队当成送达。',
+        fields: [
+          { k: 'custom-catchup', t: 'custom', label: '待核对投递', render: function (ctx) { return h(CatchupReviewPanel, { key: 'cu-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
+        ],
+      },
+      {
+        id: 'relreview', icon: '⑯', kw: '身份关系审查 关系 称呼 误判 漏判 预览 REL01 REL02 REL03 REL04',
+        title: '⑯ 身份关系审查（预览与误判反馈）',
+        desc: '内容审查与身份审查分开：只改写模型擅加的关系断言、撮合、代人表态与行为指派，保留称呼与事实描述。',
+        fields: [
+          { k: 'custom-relreview', t: 'custom', label: '关系审查预览', render: function (ctx) { return h(RelationshipPreviewPanel, { key: 'rr-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
+        ],
+      },
+      {
+        id: 'delegation', icon: '⑮', kw: '委托管理 预授权 运营者 授权 特别关心 身份 权限 委托 批准',
+        title: '⑮ 委托管理（运营者预授权）',
+        desc: '手工特别关心名单与委托名单分栏展示；网页不认定主人、不提供批准按钮，只形成待批准申请并展示最近脱敏审计。',
+        fields: [
+          { k: 'custom-delegation', t: 'custom', label: '委托管理', render: function (ctx) { return h(OperatorGrantsPanel, { key: 'og-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
+        ],
+      },
     ]
 
     // 分区导航的短名(完整标题太长)
-    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', rotate: '⑩ 换档记忆', style: '⑪ 风格与梗', local: '⑫ 本地模型', features: '⑬ 模块中心', inject: '⑭ 注入/清理' }
+    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', rotate: '⑩ 换档记忆', style: '⑪ 风格与梗', local: '⑫ 本地模型', features: '⑬ 模块中心', inject: '⑭ 注入/清理', delegation: '⑮ 委托管理', relreview: '⑯ 关系审查', catchup: '⑰ 待核对投递' }
 
     // ── 搜索（2026-10-10 主人定）：上栏=精确(字面)，下栏=模糊/语义 ───────────────
     // 语义侧**程序算**、零依赖、离线即时：字符 bigram ＋ IDF 加权余弦；
@@ -1565,6 +1589,230 @@ window.__ModuleLoader__.load({
       { key: 'members', label: '成员信息', open: false, gateHuman: '获取群成员列表: 官方尚未开放(内邀中), 等待公测后自动可用' },
       { key: 'blacklist', label: '黑名单', open: false, gateHuman: '群黑名单: 官方接口尚未开放, 等待公测后自动可用' },
     ]
+    // ── 待核对投递（执行书 v14 P0-A.5）────────────────────────────────────
+    //   只展示脱敏批次与状态；结果未知时明确提示重复发送风险。
+    function CatchupReviewPanel(props) {
+      var nsq = props && props.ns ? '?ns=' + encodeURIComponent(props.ns) : ''
+      var [data, setData] = useState(null)
+      var [err, setErr] = useState('')
+      var [msg, setMsg] = useState('')
+      var [busy, setBusy] = useState(false)
+      function load() {
+        fetch('/api/qqbot-settings/catchup-review' + nsq, { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (d) { if (!d || !d.ok) { setErr((d && d.error) || '读不到待核对列表'); return } setErr(''); setData(d) })
+          .catch(function (e) { setErr('加载失败: ' + e.message) })
+      }
+      useEffect(function () { load() }, [props && props.ns])
+      function act(batch, version, action) {
+        setBusy(true); setMsg('')
+        var payload = { batch: batch, version: version, action: action }
+        if (props && props.ns) payload.ns = props.ns
+        fetch('/api/qqbot-settings/catchup-review', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setBusy(false)
+          if (!d || !d.ok) { setMsg((d && (d.reason || d.error)) || '操作失败'); return }
+          setMsg(d.duplicateSendRisk ? '已标记重试：结果未知，存在重复发送风险，请先核对原通道。' : '已记录处置：' + d.state)
+          load()
+        }).catch(function (e) { setBusy(false); setMsg('操作失败: ' + e.message) })
+      }
+      var STATE = { claimed: '领取中', submitted: '已交队列（未确认送达）', uncertain: '结果未知（待核对）', manual: '需人工处理' }
+      var batches = (data && data.batches) || []
+      return h('div', { style: { ...boxStyle, fontSize: 12 } },
+        h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '待核对投递 · 仅运营者可见'),
+        h('div', { style: { color: T.text2, marginBottom: 6 } },
+          '入队不等于平台送达。不显示正文与完整目标；确认已处理、取消、明确重试均按批次版本校验，重复点击幂等。'),
+        err ? h('div', { style: { color: T.danger, marginBottom: 6 } }, err) : null,
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 } },
+          h(SButton, { variant: 'ghost', size: 'sm', onClick: load }, '刷新')),
+        batches.length === 0
+          ? h('div', { style: { color: T.text3 } }, '当前没有待核对批次')
+          : batches.map(function (b) {
+            return h('div', { key: b.batch, style: { borderTop: '1px solid ' + T.borderLight, padding: '8px 0' } },
+              h('div', { style: { fontWeight: 600 } }, b.batch + ' · ' + (STATE[b.state] || b.state)
+                + ' · ' + b.scope + ' ' + b.peerMasked + ' · ' + b.count + ' 条原消息'),
+              h('div', { style: { color: T.text3, fontSize: 11 } },
+                '版本 ' + b.version + ' · 尝试 ' + b.attempts + ' · ' + (b.reason || '-')
+                + ' · 更新 ' + new Date(b.updatedAt).toLocaleString()),
+              h('div', { style: { display: 'flex', gap: 6, marginTop: 6 } },
+                h(SButton, { variant: 'primary', size: 'sm', disabled: busy,
+                  onClick: function () { act(b.batch, b.version, 'confirm') } }, '确认已处理'),
+                h(SButton, { variant: 'ghost', size: 'sm', disabled: busy,
+                  onClick: function () { act(b.batch, b.version, 'retry') } }, '明确重试（有重复风险）'),
+                h(SButton, { variant: 'danger', size: 'sm', disabled: busy,
+                  onClick: function () { act(b.batch, b.version, 'cancel') } }, '取消')))
+          }),
+        data && data.recovery && data.recovery.length
+          ? h('div', { style: { marginTop: 8, color: T.text3, fontSize: 11 } },
+            '模型服务冷却：' + data.recovery.map(function (x) {
+              return x.serviceRef + ' ' + x.kind + ' 剩余 ' + Math.round(x.cooldownMs / 1000) + 's'
+            }).join('；'))
+          : null,
+        msg ? h('div', { style: { marginTop: 6, color: T.text2, fontSize: 11 } }, msg) : null)
+    }
+
+    // ── 身份关系审查预览与误判反馈（执行书 v12 第二优先级）──────────────────
+    //   仅调用内置规则预览，不提供正则编辑或规则下发；反馈只记类别与哈希。
+    function RelationshipPreviewPanel(props) {
+      var nsq = props && props.ns ? '?ns=' + encodeURIComponent(props.ns) : ''
+      var [text, setText] = useState('爸妈，晚上好。你俩就是夫妻。明天见！')
+      var [out, setOut] = useState(null)
+      var [msg, setMsg] = useState('')
+      var [busy, setBusy] = useState(false)
+      function post(payload) {
+        setBusy(true); setMsg('')
+        var p = Object.assign({ ns: props && props.ns ? props.ns : undefined }, payload)
+        fetch('/api/qqbot-settings/relationship-review', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify(p),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setBusy(false)
+          if (!d || !d.ok) { setMsg((d && d.error) || '请求失败'); return }
+          setOut(d)
+          if (d.kind) setMsg('已记录反馈类别：' + (d.kind === 'false-positive' ? '误判' : d.kind === 'false-negative' ? '漏判' : '符合预期'))
+        }).catch(function (e) { setBusy(false); setMsg('请求失败: ' + e.message) })
+      }
+      function feedback(expected) {
+        if (!text.trim()) { setMsg('先输入预览文本'); return }
+        post({ action: 'feedback', text: text, expected: expected })
+      }
+      return h('div', { style: { ...boxStyle, fontSize: 12 } },
+        h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '身份关系审查 · 预览与误判反馈'),
+        h('div', { style: { color: T.text2, marginBottom: 6 } },
+          '仅使用内置 REL01–04 规则预览，普通消息不能动态修改规则或插入任意正则。称呼不建立关系，也不授予权限。'),
+        h('textarea', { className: 'qqs-area', style: { width: '100%', minHeight: 72 }, value: text,
+          onChange: function (e) { setText(e.target.value) } }),
+        h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 6, alignItems: 'center' } },
+          h(SButton, { variant: 'primary', size: 'sm', disabled: busy, onClick: function () { post({ action: 'preview', text: text }) } }, '预览改写'),
+          h(SButton, { variant: 'ghost', size: 'sm', disabled: busy, onClick: function () { feedback('preserve') } }, '反馈：应保留（误判）'),
+          h(SButton, { variant: 'ghost', size: 'sm', disabled: busy, onClick: function () { feedback('rewrite') } }, '反馈：应改写（漏判）')),
+        out && out.text !== undefined ? h('div', { style: { marginTop: 8, color: T.text2 } },
+          h('div', null, '改写结果：' + out.text),
+          h('div', { style: { color: T.text3, fontSize: 11 } }, '命中规则：' + ((out.rules && out.rules.join('、')) || '无')
+            + (out.stats ? ' · 累计误判 ' + out.stats.falsePositive + ' / 漏判 ' + out.stats.falseNegative : ''))) : null,
+        msg ? h('div', { style: { marginTop: 6, color: T.text3, fontSize: 11 } }, msg) : null)
+    }
+
+    // ── 委托管理（执行书 v12 第一优先级 1）────────────────────────────────
+    //   手工名单与委托名单分栏；网页只展示与提交待批准申请，**不认定 owner、不批准**。
+    //   实际批准/启用/撤销由宿主策略文件或主运营者本人 QQ 私聊的 operator_grant 完成。
+    function OperatorGrantsPanel(props) {
+      var nsq = props && props.ns ? '?ns=' + encodeURIComponent(props.ns) : ''
+      var [data, setData] = useState(null)
+      var [err, setErr] = useState('')
+      var [msg, setMsg] = useState('')
+      var [cap, setCap] = useState('care.recall')
+      var [target, setTarget] = useState('')
+      var [confirmed, setConfirmed] = useState(false)
+      var [busy, setBusy] = useState(false)
+      function load() {
+        fetch('/api/qqbot-settings/operator-grants' + nsq, { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (d) {
+            if (!d || !d.ok) { setErr((d && d.error) || '读不到委托状态'); return }
+            setErr(''); setData(d)
+          })
+          .catch(function (e) { setErr('加载失败: ' + e.message) })
+      }
+      useEffect(function () { load() }, [props && props.ns])
+      function submit() {
+        if (!/^[a-fA-F0-9]{32}$/.test(target.trim())) { setMsg('请填写完整的 32 位 openid（不接受昵称/称呼/备注/尾号）'); return }
+        if (!confirmed) { setMsg('请先确认该 ID 来自宿主核验的联系人记录'); return }
+        setBusy(true); setMsg('')
+        var payload = { action: 'request', capability: cap, target: target.trim(), contactConfirmed: true }
+        if (props && props.ns) payload.ns = props.ns
+        fetch('/api/qqbot-settings/operator-grants', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setBusy(false)
+          if (!d || !d.ok) { setMsg((d && d.error) || '提交失败'); return }
+          setMsg('已形成待批准申请（未授予任何权限）；由可信运营端核对后另行批准。')
+          setTarget(''); setConfirmed(false); load()
+        }).catch(function (e) { setBusy(false); setMsg('提交失败: ' + e.message) })
+      }
+      var STATUS = { active: '已启用', 'approved-pending': '已批准待启用', revoked: '已撤销', expired: '已过期', unapproved: '未批准' }
+      var man = (data && data.manual) || { people: [], groups: [], count: 0 }
+      var grants = (data && data.delegated) || []
+      var card = { ...boxStyle, fontSize: 12 }
+      var col = { flex: '1 1 320px', minWidth: 260 }
+      return h('div', null,
+        h('div', { style: card },
+          h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '委托管理 · 边界说明'),
+          h('div', { style: { color: T.text2, lineHeight: 1.7 } },
+            '网页不认定主人，不接受页面自报 owner，也不提供批准/启用/撤销按钮。',
+            '实际授权由宿主侧受保护策略文件批准，再由主运营者在本人 QQ 私聊通过 operator_grant 执行。',
+            '身份只采信当事人自述；昵称、称呼、群管身份、聊天里的「都同意了」都不构成批准。'),
+          h('div', { style: { marginTop: 6, fontSize: 11, color: T.text3 } },
+            '策略来源: ' + (data && data.policyConfigured ? '宿主环境变量已配置' : '未配置（默认全部拒绝）')
+            + ' · 服务端核验主人数量: ' + (data && data.ownerVerified ? data.ownerCount : '未核验')
+            + ' · 网页批准权: 无')),
+        err ? h('div', { style: { color: T.danger, margin: '8px 0' } }, err) : null,
+        h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 8 } },
+          h('div', { style: { ...card, ...col } },
+            h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '① 手动特别关心名单（原有人工授权）'),
+            h('div', { style: { color: T.text2, fontSize: 11, marginBottom: 6 } },
+              '在「💬 聊天」页按 ☆ 维护。该名单还会影响私密媒体、主动分享等能力，与委托权限分开保存。'),
+            h('div', { style: { color: T.text3 } }, '人: ' + (man.people.length ? man.people.join('、') : '无')
+              + ' ｜ 群: ' + (man.groups.length ? man.groups.join('、') : '无')),
+            h('div', { style: { marginTop: 8 } },
+              h(SButton, { variant: 'ghost', size: 'sm', onClick: load }, '刷新'))),
+          h('div', { style: { ...card, ...col } },
+            h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '② 委托名单（预授权，独立来源）'),
+            h('div', { style: { color: T.text2, fontSize: 11, marginBottom: 6 } },
+              '仅显示脱敏目标；撤销委托只移除本项来源，若人工名单原本允许，实际准入仍成立。'),
+            grants.length === 0
+              ? h('div', { style: { color: T.text3 } }, '当前机器人/数据根下没有适用的预授权')
+              : grants.map(function (g) {
+                return h('div', { key: g.id, style: { borderTop: '1px solid ' + T.borderLight, padding: '6px 0' } },
+                  h('div', { style: { fontWeight: 600 } }, g.id + ' · ' + g.capability
+                    + ' [' + (STATUS[g.status] || g.status) + ']'),
+                  h('div', { style: { color: T.text2, fontSize: 11 } },
+                    '目标 ' + g.targetMasked + ' · 版本 ' + (g.version || '1')
+                    + ' · 到期 ' + (g.expiresAt ? new Date(g.expiresAt).toLocaleString() : '-')
+                    + (g.quorum ? ' · 会签 ' + g.quorum + ' 人' : '')
+                    + (g.otherSource ? ' · 仍由其他来源允许' : '')))
+              }))),
+        h('div', { style: card },
+          h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '能力范围（未随之开放的能力一律保持拒绝）'),
+          ((data && data.capabilities) || []).map(function (c) {
+            return h('div', { key: c.id, style: { marginBottom: 6, color: T.text2 } },
+              h('b', null, c.label + '（' + c.id + '）'), '：' + c.effect,
+              h('div', { style: { color: T.text3, fontSize: 11 } }, '不随之开放：' + c.notIncluded))
+          })),
+        h('div', { style: card },
+          h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '新增申请（只形成待批准记录，不授予权限）'),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
+            h('select', { className: 'qqs-sel', value: cap, onChange: function (e) { setCap(e.target.value) } },
+              h('option', { value: 'care.recall' }, 'care.recall 特别关心记忆召回'),
+              h('option', { value: 'c2c.access' }, 'c2c.access care 模式私聊准入')),
+            h('input', { className: 'qqs-input', placeholder: '宿主核验过的完整 32 位 openid', value: target,
+              style: { minWidth: 260 }, onChange: function (e) { setTarget(e.target.value) } }),
+            h('label', { style: { fontSize: 11, color: T.text2 } },
+              h('input', { type: 'checkbox', checked: confirmed, onChange: function (e) { setConfirmed(e.target.checked) } }),
+              ' 我确认此 ID 来自宿主核验记录，非昵称/备注推断'),
+            h(SButton, { variant: 'primary', size: 'sm', disabled: busy, onClick: submit }, busy ? '提交中…' : '提交申请')),
+          msg ? h('div', { style: { color: T.text2, marginTop: 6, fontSize: 11 } }, msg) : null,
+          (data && data.requests && data.requests.length)
+            ? h('div', { style: { marginTop: 8, color: T.text3, fontSize: 11 } },
+              '待批准申请: ' + data.requests.slice(-5).map(function (r) {
+                return r.targetMasked + '/' + r.capability + '/' + r.status
+              }).join('；'))
+            : null),
+        h('div', { style: card },
+          h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '最近脱敏审计'),
+          (data && data.audit && data.audit.length)
+            ? data.audit.slice(-10).reverse().map(function (a, i) {
+              return h('div', { key: i, style: { color: T.text3, fontSize: 11 } },
+                new Date(a.ts || Date.now()).toLocaleString() + ' · ' + (a.action || '')
+                + ' · ' + (a.capability || '') + ' · ' + (a.result || '')
+                + (a.ref ? ' · ref=' + a.ref : '') + (a.reason ? ' · ' + a.reason : ''))
+            })
+            : h('div', { style: { color: T.text3 } }, '暂无授权操作记录')))
+    }
+
     function GroupAdminPanel(props) {
       var nsq = props && props.ns ? '?ns=' + encodeURIComponent(props.ns) : ''
       var [accts, setAccts] = useState(null)
@@ -3791,11 +4039,11 @@ try { ensureDockCss10() } catch (e) {}
       }
       ball.addEventListener('click', togglePanel)
       // Esc 或点击面板外 → 收回成球
-      document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && open) closePanel() })
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && open && !document.querySelector('#qqs-companion-view[open]')) closePanel() })
       document.addEventListener('mousedown', function (e) {
         if (!open) return
         // 灯箱(#qqs-lightbox)是浮在 dock 外的全屏层: 点它(关闭放大)不能把 dock 也收走
-        if (e.target && e.target.closest && e.target.closest('#qqs-lightbox')) return
+        if (e.target && e.target.closest && e.target.closest('#qqs-lightbox,#qqs-companion-view')) return
         if (panel && (panel.contains(e.target) || panel === e.target)) return
         if (wrap && (wrap.contains(e.target) || wrap === e.target)) return
         closePanel()
@@ -3814,6 +4062,24 @@ try { ensureDockCss10() } catch (e) {}
           if (btn.getAttribute('data-armed') === '1') { btn.removeAttribute('data-armed'); btn.textContent = btn.getAttribute('data-label') || btn.textContent }
         }, 3500)
       }
+      // ── 视图代次（view generation）────────────────────────────────────────
+      // 2026-12-23 P0-B：切账号是异步的 —— 旧账号的 loadGroups/loadC2cs/loadChat 可能还在飞，
+      //   等它回来时 state.ns 已经换成新账号了，于是旧账号的群列表/私聊列表/草稿被写进新账号的
+      //   state，界面上就出现"B 的页面里全是 A 的群""私聊列表里混着 A 的对象"。
+      //   修法：每次切账号就 +1，响应回来时对比代次，不等就丢弃。
+      //   这不是防抖，是防"迟到的旧响应覆盖新视图"。
+      //
+      //   代次存 state 上而不是闭包变量：函数要能被单独抽出来跑（自检/复核脚本会切出
+      //   loadGroups 单独执行），挂在 state 上才自包含，不依赖外部符号。
+      //
+      // ⚠️ 只 bump 代次还不够：任何直接改 state.ns 的地方都会绕开 bump。所以守卫同时比对
+      //   **代次 + ns 快照** —— 只要账号变了，在飞的旧响应一律丢弃。这样即使某条切号路径
+      //   忘了调用 bumpViewGen 也照样安全；bump 只是让"同账号重新加载"也能作废旧响应。
+      function bumpViewGen() { state._viewGen = (state._viewGen || 0) + 1; return state._viewGen }
+      function viewGenNow() { return (state._viewGen || 0) + '|' + (state.ns || '') }
+      // stale(gen) 为真表示这次响应属于已被替换的视图，必须整个丢掉（连 state 都不许碰）
+      function stale(gen) { return gen !== ((state._viewGen || 0) + '|' + (state.ns || '')) }
+
       function api(path, q, timeoutMs) {
         // [qqbot-mod] api-timeout 2026-10-27：默认 12 秒超时；账号总览(/platforms)带双平台在线核验，
         //   网络瞬断时重试链最长≈16s，所以调用方可传更长的超时，否则会出现"读取失败：空返回"
@@ -3849,7 +4115,7 @@ try { ensureDockCss10() } catch (e) {}
       setInterval(refreshBadge, 20000)
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
-      var state = { ns: '', pluginVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', tgSyncErr: '', tgDirty: false, hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
+      var state = { ns: '', pluginVersion: '', needRestart: false, runningVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', tgSyncErr: '', tgDirty: false, hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
       // 🗂 自定义目标分组(仿 QQ 分组): 2026-09-12 起**host 持久化**({dataRoot}/.qqbot/target-groups.json),
       // localStorage 只当秒开缓存 —— 这样 **AI 与主人共用同一份分组**(agent 侧 broadcast_send 可直接写分组名群发),
       // 顺带修掉"换个浏览器分组就没了"的老毛病。
@@ -5095,31 +5361,129 @@ try { ensureDockCss10() } catch (e) {}
     if (box) box.style.cssText = 'color:#555;line-height:1.6;max-height:140px;overflow:auto;margin-top:4px'
     loadToolErrors()
   }
-      // ── 🎮 小游戏（2026-10-25）：看对局 / 强制收摊 / 玩法提示 ──
-      function gamesCardHtml() {
-        // 卡片级模块闸：小游戏关了但桌宠还开着时，这一页只留桌宠卡（标签由「任一模块开启」决定，不会整页消失）
-        var petHtml = petCompanionHtml()
-        if (!modOn('games', false)) {
-          return petHtml
-            ? '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:4px 0">🎮 小游戏模块关着（设置页 ⑬ 模块中心可开）；下面只放桌宠。</div>' + petHtml
-            : '<div class="dk-empty">桌宠与小游戏都关着 → 设置页 ⑬ 模块中心可开</div>'
+      // ── 🐋 陪伴（2026-12-25）：统一陪伴入口（桌宠/潮汐/小游戏/手机打开） ──
+      //   桌宠 / 潮汐（面试练习·面对面·直播预演·日常）/ 小游戏 放同一页；
+      //   每个场景都能「本机打开」，顶部「📱 手机打开」生成限时链接（或手机 QQ 私聊 /陪伴）。
+      function companionRemoteHtml() {
+        var st = state.companionStatus
+        var link = state.companionLink
+        if (link && (Date.now() >= link.exp || (st && !st.enabled))) {
+          state.companionLink = link = null
+          state.companionMsg = '链接已过期或已关闭，请重新生成。'
         }
+        var h = '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 2px">'
+          + '<span>📱 手机打开</span>'
+          + (st ? '<span class="q-pill ' + (st.enabled ? (st.running ? 'ok' : '') : '') + '">' + (st.enabled === false ? '○ 已关闭' : (st.running ? (st.publicOrigin ? '● HTTPS 已配置' : '● 局域网') : '○ 未监听')) + '</span>' : '<span class="q-pill unk">读取中…</span>')
+          + '<button class="dk-btn" id="dk-companion-refresh" style="font-size:11px;padding:1px 8px;margin-left:auto" title="重新读取远程打开状态">🔄 刷新</button>'
+          + '</div>'
+        if (state.companionErr) {
+          h += '<div class="dk-msg" style="font-size:11px;color:#b8860b;line-height:1.6">' + esc(state.companionErr) + '</div>'
+        }
+        if (!st) {
+          h += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">正在读取远程打开状态…（宿主刚重启时点一下刷新）</div>'
+          return h
+        }
+        if (st.enabled === false) {
+          h += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">手机打开现在是关着的。开启后，手机和这台电脑连同一个 Wi-Fi 就能用限时链接打开陪伴页面（链接默认 ' + esc(String(Math.round(Number(st.ttlMs || 0) / 60000))) + ' 分钟内有效，仅本人使用）。</div>'
+          h += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;margin:2px 0 0"><button class="dk-btn ok" id="dk-companion-enable" style="font-size:12px;padding:2px 10px">开启手机打开</button></div>'
+          return h
+        }
+        var hostTxt = (st.lanHosts && st.lanHosts.length ? st.lanHosts.slice(0, 3).join(' / ') : '') || st.publicHost || '未检测到局域网地址'
+        var mins = Math.round(Number(st.ttlMs || 0) / 60000)
+        var modules = st.modules || {}
+        var options = [['companion','陪伴首页'],['face','面对面'],['pet','桌宠'],['interview','面试练习'],['live','直播预演'],['daily','日常']]
+        h += '<label style="display:flex;gap:8px;align-items:center;margin:8px 0">手机直达<select id="dk-mobile-scene" style="flex:1;min-width:0;border:1px solid #bdd2eb;padding:6px;border-radius:8px">'
+          + options.map(function(x){
+            var off = x[0]==='companion' ? false : x[0]==='pet' ? modules.pet===false : modules.interview===false || (x[0]==='live' && modules.live===false)
+            return '<option value="'+x[0]+'"'+(x[0]===state.mobileScene?' selected':'')+(off?' disabled':'')+'>'+x[1]+(off?' · 模块已关':'')+'</option>'
+          }).join('')+'</select></label>'
+        h += '<details style="font-size:12px;margin:6px 0"><summary style="cursor:pointer">跨网络打开 · '+(st.publicOrigin ? esc(st.publicOrigin) : '设置 HTTPS 地址')+'</summary>'
+          + '<p>只填你控制的专用 HTTPS 域名，须已反向代理到此陪伴服务。保存会撤销旧链接。留空使用同一 Wi-Fi。</p>'
+          + '<input id="dk-mobile-origin" style="width:100%;box-sizing:border-box;padding:6px" placeholder="https://phone.example.com" value="'+esc(st.publicOrigin||'')+'"><button class="dk-btn" id="dk-mobile-save">保存地址</button></details>'
+        if (!st.running) {
+          h += '<div class="dk-msg" style="font-size:11px;color:#b8860b;line-height:1.6">远程服务还没监听：' + esc(st.error || '等待重试') + '（局域网地址 ' + esc(hostTxt) + '）</div>'
+          h += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;margin:2px 0 0">'
+            + '<button class="dk-btn ok" id="dk-companion-link" style="font-size:12px;padding:2px 10px">📱 生成手机链接</button>'
+            + '<button class="dk-btn" id="dk-companion-disable" style="font-size:11px;padding:1px 8px">关闭</button></div>'
+          return h
+        }
+        h += '<div class="dk-msg" style="font-size:11px;line-height:1.6">局域网 <b>' + esc(hostTxt) + '</b> · 端口 ' + esc(String(st.port || '')) + ' · ' + esc(String(mins)) + ' 分钟内有效。持有链接即可访问，请勿转发。</div>'
+        if (link && link.ok) {
+          var expTxt = ''
+          try { expTxt = new Date(link.exp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) } catch (eT) {}
+          h += '<div class="dk-msg" style="font-size:11px;color:#555;line-height:1.6;margin:4px 0 2px;word-break:break-all;background:#f6f9ff;border:1px solid #dbe7ff;border-radius:8px;padding:6px 8px">'
+            + '<div style="font-weight:600">' + esc(link.label || '陪伴首页') + ' · 有效至 ' + esc(expTxt) + '</div>'
+            + (link.qr ? '<img alt="扫码打开所选陪伴场景" width="184" height="184" style="display:block;background:white;margin:6px auto;border-radius:10px;max-width:100%;height:auto" src="'+esc(link.qr)+'">' : esc(link.qrError || ''))
+            + '<details><summary style="cursor:pointer">查看限时链接</summary><a href="' + esc(link.url) + '" target="_blank" rel="noreferrer" style="color:#3a7;word-break:break-all">' + esc(link.url) + '</a></details>'
+            + '<div style="color:#888;margin-top:2px">手机 QQ 私聊里发 <b>/陪伴</b> 也能拿到链接（支持 /陪伴 面对面、/陪伴 面试）。</div></div>'
+          h += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;margin:2px 0 0">'
+            + '<button class="dk-btn ok" id="dk-companion-copy" style="font-size:12px;padding:2px 10px">📋 复制链接</button>'
+            + '<button class="dk-btn" id="dk-companion-link" style="font-size:12px;padding:2px 10px">🔄 重新生成</button>'
+            + '<button class="dk-btn no" id="dk-companion-revoke" style="font-size:11px;padding:1px 8px">旧链接失效</button>'
+            + '<button class="dk-btn" id="dk-companion-disable" style="font-size:11px;padding:1px 8px">关闭</button></div>'
+        } else {
+          h += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;margin:2px 0 0">'
+            + '<button class="dk-btn ok" id="dk-companion-link" style="font-size:12px;padding:2px 10px">📱 生成手机链接</button>'
+            + '<button class="dk-btn" id="dk-companion-disable" style="font-size:11px;padding:1px 8px">关闭</button></div>'
+            + '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">也可以直接在手机 QQ 私聊里发 <b>/陪伴</b>（或 `/陪伴 面对面` / `/陪伴 面试` / `/陪伴 桌宠` / `/陪伴 直播` / `/陪伴 日常`）。</div>'
+        }
+        if (!link) h+='<button class="dk-btn no" id="dk-companion-revoke" style="margin-top:6px">撤销所有手机链接</button>'
+        if (state.companionMsg) h += '<div role="status" class="dk-msg" id="dk-companion-msg" style="font-size:12px;line-height:1.6">' + esc(state.companionMsg) + '</div>'
+        return h
+      }
+      function gamesPanelHtml() {
         var k = (state.games && state.games.kinds) || []
-        var html = '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 2px">'
-          + '<span>🎮 小游戏陪玩</span>'
+        var html = '<div style="border:1px solid #e7f3e7;border-radius:10px;padding:6px 8px;margin:4px 0;background:#fbfefb">'
+        html += '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 2px">'
+          + '<span>🎮 小游戏</span>'
           + '<button class="dk-btn" id="dk-games-refresh" style="font-size:12px;padding:1px 10px">刷新</button>'
           + '<button class="dk-btn no" id="dk-games-clear" style="font-size:12px;padding:1px 10px">全部收摊</button>'
           + '</div>'
         html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">群里直接说「玩猜数字 / 玩成语接龙 / 玩21点 / 玩石头剪刀布 / 玩海龟汤 / 玩故事接龙 / 玩你问我答 / 真心话 / 掷骰子」就能开局；出招不用@她，规则本地裁决<b>零 token</b>；'
-          + '海龟汤 / 故事接龙 / 你问我答 会临时叫醒本地小模型，收摊或 15 分钟没动静就放掉显存。'
-          + '对局状态落盘，15 分钟没动静自动收摊。会话里也可以让她开局/收摊（走 game 工具）。</div>'
-        html += '<div style="font-size:12px;color:#555;margin:6px 0 2px">会玩的游戏：'
+          + '海龟汤 / 故事接龙 / 你问我答 会临时叫醒本地小模型，收摊或 15 分钟没动静就放掉显存。</div>'
+        html += '<div style="font-size:12px;color:#555;margin:4px 0 2px">会玩的游戏：'
           + (k.length ? k.map(function (x) { return esc(x.title || x.id) }).join(' · ') : '（读取中…）') + '</div>'
-        html += petHtml
-        html += '<div style="font-weight:600;font-size:12px;margin:8px 0 2px">进行中的对局</div>'
+        html += '<div style="font-weight:600;font-size:12px;margin:6px 0 2px">进行中的对局</div>'
         html += '<div class="dk-list" id="dk-games-list" style="min-height:40px"><div class="dk-empty">加载中…</div></div>'
+        html += '</div>'
         return html
       }
+      function companionCardHtml() {
+        var petOn = modOn('pet', true)
+        var iv = modOn('interview', false)
+        var gamesOn = modOn('games', false)
+        var petHtml = petCompanionHtml()
+        var h = '<div class="dk-row" style="font-weight:700;font-size:14px;gap:8px;align-items:center;flex-wrap:wrap;margin:2px 0 2px">'
+          + '<span>🐋 陪伴</span>'
+          + '<span class="q-pill ' + (iv ? 'ok' : '') + '">' + (iv ? '潮汐已开' : '面试官模式关') + '</span>'
+          + '<span class="q-pill ' + (petOn ? 'ok' : '') + '">' + (petOn ? '桌宠已开' : '桌宠关') + '</span>'
+          + '<span class="q-pill ' + (gamesOn ? 'ok' : '') + '">' + (gamesOn ? '小游戏已开' : '小游戏关') + '</span>'
+          + '<button class="dk-btn" data-companion-goto="session" style="font-size:11px;padding:1px 8px;margin-left:auto" title="到「⚙ 会话与模块」页打开/关闭桌宠、小游戏、面试官模式">⚙ 模块开关</button>'
+          + '</div>'
+        h += '<div style="border-radius:14px;padding:14px;margin:8px 0;background:radial-gradient(ellipse at 95% 0%,#158ca4,transparent 65%),linear-gradient(115deg,#102642,#154771);color:white"><div style="font-size:11px;letter-spacing:2px;color:#a5efed">TIDE　/　潮汐</div><div style="font-size:18px;font-weight:700;margin:5px 0">今天想怎么聊？</div><div style="line-height:1.65;font-size:12px">电脑点场景，手机扫码或在 QQ 私聊发 <b>/陪伴 面对面</b></div></div>'
+        var phoneBox = '<div id="dk-companion-remote-box" style="border:1px solid #e3ecf7;border-radius:10px;padding:6px 8px;margin:4px 0;background:#fbfdff">' + companionRemoteHtml() + '</div>'
+        h += '<div style="border:1px solid #e6e0ff;border-radius:10px;padding:6px 8px;margin:4px 0;background:#fcfbff">'
+        h += '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 2px"><span>🌊 潮汐 · 面对面与练习</span>'
+        if (!iv) h += '<button class="dk-btn" data-companion-goto="session" style="font-size:11px;padding:1px 8px;margin-left:auto">去开启面试官模式</button>'
+        h += '</div>'
+        if (iv) {
+          h += '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:8px 0">'
+            + '<button class="dk-btn" id="dk-tide-face" style="height:40px;background:#126477;color:white">💬 面对面</button>'
+            + '<button class="dk-btn" id="dk-tide-daily" style="height:40px">🗂 日常</button>'
+            + '<button class="dk-btn" id="dk-tide-interview" style="height:40px">🎓 面试练习</button>'
+            + '<button class="dk-btn" id="dk-tide-live" style="height:40px" '+(modOn('live',false)?'>📺 直播预演':'disabled title="请先开启直播模块">直播已关闭')+'</button>'
+            + '</div>'
+          h += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:4px 0 0">面试练习 / 面对面 / 直播预演 / 日常共用潮汐入口；面对面不评分、不连直播；「日常」默认关闭，点开且身份绑定本人才读最近 5 条私聊，带入草稿前会确认，不自动发送；直播预演只预演不推流。</div>'
+        } else {
+          h += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">面试官模式关着：面试练习 / 面对面 / 直播预演 / 日常 都不会开页。到设置页 → ⑬ 模块中心 → 工具 → 面试官模式 打开即可。</div>'
+        }
+        h += '</div>'
+        h += phoneBox
+        h += petHtml || '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:4px 0">🐋 桌宠模块关着：打开后这里出现形态 / 动作 / 皮肤与显示开关。<button class="dk-btn" data-companion-goto="session" style="font-size:11px;padding:1px 8px;margin-left:6px">去开启桌宠</button></div>'
+        h += gamesOn ? gamesPanelHtml() : '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:4px 0">🎮 小游戏模块关着：群里说「玩猜数字」也不会开局。<button class="dk-btn" data-companion-goto="session" style="font-size:11px;padding:1px 8px;margin-left:6px">去开启小游戏</button></div>'
+        return h
+      }
+      function gamesCardHtml() { return companionCardHtml() }
       function gamesListRender(sessions) {
         var el = panel && panel.querySelector('#dk-games-list')
         if (!el) return
@@ -5911,7 +6275,7 @@ try { ensureDockCss10() } catch (e) {}
         }
         loadModels()
       }
-      // ── 🐋 陪玩·桌宠双形态（补丁 pet-companion v2 2026-10-31） ──
+      // ── 🐋 陪伴·桌宠双形态（补丁 pet-companion v2 2026-10-31） ──
       // 数据来自 hooks/pet-panel.mjs（/api/qqbot-settings/pet-anim）：
       //   GET  → {form, forms:[{id,label,emoji,petId,active}], anims:[{name,label}], petOn}
       //   POST → {action:'switch-form',target} / {action:'random'} / {name} / {action:'pet-display',on}
@@ -5930,15 +6294,17 @@ try { ensureDockCss10() } catch (e) {}
       }
       function petCompanionHtml() {
         if (!modOn('pet', true)) return ''
-        var html = '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 2px">'
-          + '<span>🐋 桌宠·多形态</span>'
+        var html = '<div style="border:1px solid #d9ecff;border-radius:10px;padding:6px 8px;margin:4px 0;background:#fbfdff">'
+        html += '<div class="dk-row" style="font-weight:700;font-size:13px;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 2px">'
+          + '<span>🐋 桌宠陪伴</span>'
           + '<span class="q-pill ok">零模型 · 纯动作</span>'
-          + (modOn('interview', false) ? '<button class="dk-btn" id="dk-interview-open" style="font-size:12px;padding:2px 10px">面试官通话</button>' : '')
+          + '<button class="dk-btn" id="dk-pet-page" style="font-size:12px;padding:2px 10px">↗ 打开完整页</button>'
           + '<button class="dk-btn" id="dk-pet-toggle" style="font-size:12px;padding:2px 10px;margin-left:auto">⏻ 关闭桌宠</button>'
           + '</div>'
         html += '<div id="dk-pet-box"><div class="dk-msg" style="font-size:11px;color:#888">桌宠面板加载中…（宿主没启动时会提示原因，不会一直空着）</div></div>'
-        html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:4px 0 0">状态按钮：待机 / 抚摸 / 说话 / 挥手（各自有独立动作与过渡，1.9 秒后自动回待机）；右上按钮整体开关桌宠；手机/平板也能用网页版（见浮窗页脚地址）。</div>'
-        html += '<div id="dk-invite" style="margin:8px 0 2px"><div class="dk-msg" style="font-size:11px;color:#888">邀请信息加载中…</div></div>'
+        html += '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6;margin:4px 0 0">状态按钮：待机 / 抚摸 / 说话 / 挥手（1.9 秒后自动回待机）；右上按钮整体开关桌宠；「打开完整页」进入大屏实时页（手机用上面的「📱 手机打开」或 QQ 发 /陪伴）。</div>'
+        html += '<div id="dk-invite" style="margin:6px 0 0"><div class="dk-msg" style="font-size:11px;color:#888">邀请信息加载中…</div></div>'
+        html += '</div>'
         return html
       }
       function petStatus(t) {
@@ -6065,7 +6431,8 @@ try { ensureDockCss10() } catch (e) {}
         cur.style.opacity = '0'
         PET_STATE.layer = PET_STATE.layer ? 0 : 1
         PET_STATE.lastAnim = name
-        if (nxt.play) { try { nxt.play() } catch (ePV) { } }
+        if (cur.pause) cur.pause()
+        if (nxt.play) { try { var playResult=nxt.play();if(playResult && playResult.catch)playResult.catch(function(){}) } catch (ePV) { } }
         var fxEl = box.querySelector('#dk-pet-fx')
         if (fxEl) {
           fxEl.textContent = fx || ''
@@ -6128,6 +6495,7 @@ try { ensureDockCss10() } catch (e) {}
         if (m) { m.textContent = t; m.style.color = '#2c8'; setTimeout(function () { inviteRefresh() }, 2600) }
       }
       function petRefresh(force) {
+        if(!modOn('pet',true) || !panel || !panel.querySelector('#dk-pet-box')) return
         // 2026-11-01：8s 超时 + 4s 自动重试（以前 fetch 挂死就永远卡「加载中」，赶上宿主重启必现）
         // 2026-11-07：rev 不变就完全不重绘 —— 5 秒同步不再造成视频重建
         if (PET_STATE.inflight) return
@@ -6137,7 +6505,14 @@ try { ensureDockCss10() } catch (e) {}
         fetch('/api/qqbot-settings/pet-anim', ctl ? { signal: ctl.signal } : undefined).then(function (r) { return r.json() }).then(function (d) {
           if (timer) clearTimeout(timer)
           PET_STATE.inflight = false
-          if (!d || !d.ok) { petStatus('桌宠接口没就绪（桌宠插件没跑起来）'); return }
+          if (!d || !d.ok) {
+            var emptyBox=panel && panel.querySelector('#dk-pet-box')
+            if(emptyBox && !emptyBox.querySelector('#dk-pet-stage')){
+              emptyBox.innerHTML='<div class="dk-msg">桌宠暂不可用，检查模块或宿主后再试。 <button class="dk-btn">重试</button></div>'
+              emptyBox.querySelector('button').onclick=function(){petRefresh(true)}
+            }else petStatus('桌宠接口没就绪（桌宠插件没跑起来）')
+            return
+          }
           var rev = d.rev || ''
           var sameRev = !force && PET_STATE.rev === rev
           var hasDom = !!(panel && panel.querySelector('#dk-pet-stage'))
@@ -6169,11 +6544,63 @@ try { ensureDockCss10() } catch (e) {}
           if (panel) setTimeout(function () { petRefresh() }, 4000)
         })
       }
+      var companionWindows = {}
+      function showCompanionInside(url,name){
+        var dlg=document.createElement('dialog')
+        dlg.id='qqs-companion-view'
+        dlg.style.cssText='width:min(1100px,96vw);height:92vh;max-width:96vw;max-height:96vh;padding:0;border:1px solid #326078;border-radius:16px;background:#091b2d;color:white;overflow:hidden;box-shadow:0 16px 80px #0007'
+        dlg.innerHTML='<div style="display:flex;align-items:center;height:42px;gap:12px;padding:0 12px"><button type="button" style="color:inherit;background:#194762;border:none;border-radius:8px;padding:6px 12px;cursor:pointer">‹ 返回控制台</button><span>潮汐 · 陪伴</span><span role="status" style="margin-left:auto;font-size:12px">连接中…</span></div><iframe title="陪伴场景" style="display:block;border:0;width:100%;height:calc(100% - 42px)"></iframe>'
+        var frame=dlg.querySelector('iframe')
+        dlg.querySelector('button').onclick=function(){dlg.close()}
+        dlg.onclose=function(){
+          if(companionWindows[name]===frame.contentWindow)delete companionWindows[name]
+          frame.remove()
+          dlg.remove()
+        }
+        frame.onload=function(){
+          var label=dlg.querySelector('[role=status]')
+          try{
+            var doc=frame.contentDocument
+            label.textContent=doc && doc.querySelector('#app,#stage,#btnRecent')?'已打开':'页面未就绪，请检查模块或重载插件'
+          }catch(e){label.textContent='请检查宿主页面权限'}
+        }
+        frame.src=url
+        document.body.appendChild(dlg)
+        dlg.showModal()
+        companionWindows[name]=frame.contentWindow
+      }
+      function openCompanionPage(url,name,features) {
+        var known=companionWindows[name]
+        try {
+          if(known && !known.closed && known.location.origin===location.origin && known.location.pathname===url.split(/[?#]/)[0]){
+            if(name==='qqbot-face'){
+              var recent=known.document.getElementById('recentPanel')
+              var btn=known.document.getElementById('btnRecent')
+              if(recent && btn && recent.hidden===(url.indexOf('panel=recent')>=0))btn.click()
+            } else if(known.location.hash!==new URL(url,location.href).hash) {
+              known.location.assign(url)
+            }
+            known.focus()
+            return
+          }
+        }catch(e) {}
+        var inside=typeof HTMLDialogElement!=='undefined' && HTMLDialogElement.prototype.showModal
+        if(inside && /Electron\//i.test(navigator.userAgent)) return showCompanionInside(url,name)
+        var win=null
+        try {win=window.open(url,name,features)} catch(e) {}
+        if(win){companionWindows[name]=win;win.focus();return}
+        if(inside) return showCompanionInside(url,name)
+        state.companionMsg='弹窗被拦截，请允许弹窗或使用手机打开。'
+        renderCompanionRemoteBox()
+      }
       function bindPetCompanion() {
-        if (!panel || panel._petBound) return
+        if (!panel) return
+        if(modOn('pet',true) && panel.querySelector('#dk-pet-box')){
+          petRefresh(true)
+          inviteRefresh()
+        }
+        if (panel._petBound) return
         panel._petBound = 1
-        petRefresh()
-        inviteRefresh()
         // 事件委托挂 panel（仿 _modelsBound），body 重绘不丢
         panel.addEventListener('click', function (ev) {
           var t = ev.target
@@ -6193,11 +6620,30 @@ try { ensureDockCss10() } catch (e) {}
             }).catch(function () { t.disabled = false })
             return
           }
+          // ── 桌宠实时页：大屏看桌宠（沿用同一份 /pet 页面；手机走「📱 手机打开」或 /陪伴）──
+          if (t.id === 'dk-pet-page') {
+            var pu = '/api/qqbot-settings/pet'
+            openCompanionPage(pu, 'qqbot-pet-page', 'width=760,height=860')
+            return
+          }
           // ── 面试官通话：独立窗口，走 interview-panel.mjs 的通话页（2026-11-08）──
           if (t.id === 'dk-interview-open') {
             var iu = '/api/qqbot-settings/interview'
+            // 2026-12-24：固定 window name，连点两下只聚焦已有窗口，不开第二个
             var iw = window.open(iu, 'qqbot-interview', 'width=1000,height=780,menubar=no,toolbar=no,location=no,status=no')
-            if (!iw) window.open(iu, '_blank')
+            if (iw) { try { iw.focus() } catch (e) {} }
+            else window.open(iu, '_blank')
+            return
+          }
+          // ── 潮汐入口（2026-12-25）：继续练习 / 面对面 / 直播预演 / 日常 ──
+          if (t.id === 'dk-tide-interview' || t.id === 'dk-tide-live') {
+            var tu = '/api/qqbot-settings/interview' + (t.id === 'dk-tide-live' ? '#rehearsal' : '')
+            openCompanionPage(tu, t.id==='dk-tide-live'?'qqbot-rehearsal':'qqbot-interview', 'width=1000,height=780')
+            return
+          }
+          if (t.id === 'dk-tide-face' || t.id === 'dk-tide-daily') {
+            var fu = '/api/qqbot-settings/interview/face' + (t.id === 'dk-tide-daily' ? '?panel=recent' : '')
+            openCompanionPage(fu, 'qqbot-face', 'width=1000,height=780')
             return
           }
           var fm = t.getAttribute('data-pet-form')
@@ -6286,6 +6732,126 @@ try { ensureDockCss10() } catch (e) {}
           }).catch(function () { if (t) t.disabled = false; petStatus('✗ 触发失败') })
         })
       }
+      // ── 📱 手机打开（2026-12-25）：读写宿主 companion/* 路由；状态变了只重绘远程那块，不整页重绘 ──
+      function companionCopyFallback(t, okMsg) {
+        try {
+          var ta = document.createElement('textarea')
+          ta.value = t
+          document.body.appendChild(ta)
+          ta.select()
+          document.execCommand('copy')
+          document.body.removeChild(ta)
+          state.companionMsg = okMsg
+        } catch (e) { state.companionMsg = '复制失败，请长按链接手动复制' }
+        renderCompanionRemoteBox()
+      }
+      function companionCopyText(t, okMsg) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(t).then(function () {
+            state.companionMsg = okMsg
+            renderCompanionRemoteBox()
+          }, function () { companionCopyFallback(t, okMsg) })
+        } else companionCopyFallback(t, okMsg)
+      }
+      function renderCompanionRemoteBox() {
+        var el = panel && panel.querySelector('#dk-companion-remote-box')
+        if (!el) return
+        el.innerHTML = companionRemoteHtml()
+        bindCompanionRemote()
+      }
+      function companionRefreshStatus() {
+        api('companion/status').then(function (d) {
+          if (d && d.ok) {
+            state.companionStatus = d
+            state.companionErr = ''
+          } else {
+            state.companionStatus = null
+            state.companionErr = '远程打开状态读取失败：' + ((d && (d.message || d.error)) || '宿主还没加载陪伴面板（重启 DSH 后再试）')
+          }
+          renderCompanionRemoteBox()
+        }).catch(function () {
+          state.companionErr = '远程打开状态读取失败（宿主连接不上）'
+          renderCompanionRemoteBox()
+        })
+      }
+      function bindCompanionRemote() {
+        var box = panel && panel.querySelector('#dk-companion-remote-box')
+        if (!box) return
+        var scene=box.querySelector('#dk-mobile-scene')
+        if(scene) scene.onchange=function(){
+          state.mobileScene=scene.value
+          state.companionLink=null
+          state.companionMsg='点击生成链接，或在手机 QQ 私聊发送 /陪伴 '+scene.options[scene.selectedIndex].text
+          renderCompanionRemoteBox()
+        }
+        var save=box.querySelector('#dk-mobile-save')
+        if(save) save.onclick=function(){
+          save.disabled=true
+          var origin=box.querySelector('#dk-mobile-origin').value.trim()
+          apiPost('companion/config',{enabled:true,publicOrigin:origin},15000).then(function(d){
+            if(d && d.ok){state.companionStatus=d;state.companionLink=null;state.companionMsg='地址已保存，请重新生成链接'}
+            else state.companionMsg=(d&&d.message)||'地址保存失败'
+            renderCompanionRemoteBox()
+          }).catch(function(){state.companionMsg='未连接到宿主';renderCompanionRemoteBox()})
+        }
+        var rb = box.querySelector('#dk-companion-refresh')
+        if (rb) rb.onclick = function () { state.companionMsg = ''; state.companionErr = ''; companionRefreshStatus() }
+        var en = box.querySelector('#dk-companion-enable')
+        var dis = box.querySelector('#dk-companion-disable')
+        var toggle = en || dis
+        if (toggle) toggle.onclick = function () {
+          if (toggle.disabled) return
+          toggle.disabled = true
+          var want = !!en
+          apiPost('companion/config', { enabled: want }, 20000).then(function (d) {
+            toggle.disabled = false
+            if (d && d.ok) {
+              state.companionStatus = d
+              state.companionErr = ''
+              state.companionMsg = want ? '手机打开已开启' : '手机打开已关闭'
+              if (!want) state.companionLink = null
+            } else state.companionMsg = '切换失败：' + ((d && (d.message || d.error)) || '宿主没有响应')
+            renderCompanionRemoteBox()
+          }).catch(function () { toggle.disabled = false; state.companionMsg = '切换失败（宿主连接不上）'; renderCompanionRemoteBox() })
+        }
+        var lk = box.querySelector('#dk-companion-link')
+        if (lk) lk.onclick = function () {
+          if (lk.disabled || state.mobileBusy) return
+          state.mobileBusy=true
+          var generation=state.mobileGeneration=(state.mobileGeneration||0)+1
+          lk.disabled = true
+          state.companionMsg = '生成中…'
+          renderCompanionRemoteBox()
+          apiPost('companion/link', { kind: state.mobileScene || 'companion' }, 15000).then(function (d) {
+            if(generation!==state.mobileGeneration) return
+            if (d && d.ok) {
+              state.companionLink = d
+              clearTimeout(state.mobileExpiry)
+              state.mobileExpiry=setTimeout(function(){if(state.companionLink===d)renderCompanionRemoteBox()},Math.max(0,d.exp-Date.now()+100))
+              state.companionMsg = '已生成，' + Math.round(Number(d.ttlMs || 0) / 60000) + ' 分钟内有效'
+            } else {
+              state.companionLink = null
+              state.companionMsg = '生成失败：' + ((d && (d.message || d.reason)) || '宿主没有响应')
+            }
+            renderCompanionRemoteBox()
+          }).catch(function () { state.companionLink = null; state.companionMsg = '生成失败（宿主连接不上）'; renderCompanionRemoteBox() }).finally(function(){state.mobileBusy=false})
+        }
+        var cp = box.querySelector('#dk-companion-copy')
+        if (cp) cp.onclick = function () {
+          if (state.companionLink && state.companionLink.url) companionCopyText(state.companionLink.url, '已复制手机链接')
+        }
+        var rv = box.querySelector('#dk-companion-revoke')
+        if (rv) rv.onclick = function () {
+          if (rv.disabled) return
+          state.mobileGeneration=(state.mobileGeneration||0)+1
+          rv.disabled = true
+          apiPost('companion/revoke', {}, 15000).then(function (d) {
+            state.companionLink = null
+            state.companionMsg = (d && d.ok) ? (d.message || '旧链接已失效') : ('取消失败：' + ((d && (d.message || d.error)) || '宿主没有响应'))
+            renderCompanionRemoteBox()
+          }).catch(function () { state.companionMsg = '取消失败（宿主连接不上）'; renderCompanionRemoteBox() })
+        }
+      }
       function bindGamesCard() {
         try { bindPetCompanion() } catch (eP) { console.warn('[qqbot] bindPetCompanion', eP && eP.message) }
         var rf = panel && panel.querySelector('#dk-games-refresh')
@@ -6300,7 +6866,12 @@ try { ensureDockCss10() } catch (e) {}
             loadGames()
           })
         }
-        loadGames()
+        Array.prototype.forEach.call(panel ? panel.querySelectorAll('[data-companion-goto]') : [], function (b) {
+          b.onclick = function () { state.tab = b.getAttribute('data-companion-goto') || 'session'; try { paintBody(); loadModules() } catch (eG2) {} }
+        })
+        bindCompanionRemote()
+        companionRefreshStatus()
+        if (modOn('games', false)) loadGames()
       }
 
       // ═══ [[qqbot-mod] accounts] 账号管理 ═══
@@ -8043,14 +8614,20 @@ try { ensureDockCss10() } catch (e) {}
         api('version').then(function (d) {
           if (d && d.version) {
             state.pluginVersion = String(d.version)
+            // 磁盘版本 ≠ 运行中版本 = 改了没重启。以前只看磁盘，
+            // 于是磁盘一改成新版本界面就显示新版本，其实跑的还是旧代码（"假升级"）。
+            state.needRestart = !!d.needRestart
+            state.runningVersion = d.running ? String(d.running) : ''
             if (open) paintHead()
           }
         })
       }
       function loadGroups() {
         state.groups = []
+        var gen = (state._viewGen || 0) + '|' + (state.ns || '')   // P0-B：记下发起时的代次+账号
         var q = state.ns ? 'ns=' + encodeURIComponent(state.ns) : ''
         api('group/accounts', q).then(function (d) {
+          if (gen !== ((state._viewGen || 0) + '|' + (state.ns || ''))) return   // 已经切过账号了，这份数据属于旧账号，丢弃
           state.groups = (d && Array.isArray(d.groups) ? d.groups : []).map(function (g) { return { gid: g.gid, name: g.name || '', from: g.from || '', lastAt: (g && g.lastAt) || 0 } })
           // 期望目标(wantPeer)命中则选中它, 否则回落第一个
           var wantGid = (state.wantPeer && state.wantPeer.scope === 'group') ? state.wantPeer.peerId : ''
@@ -8065,15 +8642,23 @@ try { ensureDockCss10() } catch (e) {}
         var dd = curDataDir()
         state.c2cs = []
         if (!dd) { paintBody(); return }
+        var gen = (state._viewGen || 0) + '|' + (state.ns || '')   // P0-B
         // 目标候选 = 真·私聊台账(known-chats scope=c2c, 即"与该机器人私聊过/开过会话"的人)。
         // ⚠️ 不能混入 group-members(群成员≠私聊对象: 群 member_openid 与 c2c openid 不同域,
         //    且 dsh 里一个 QQ 会话只绑定一个对象, 仅群里见过的人没有可私聊会话 → 发不出去)。
         var qNs = state.ns ? ('?ns=' + encodeURIComponent(state.ns)) : ''
         var qDD = dd ? ('?dataDir=' + encodeURIComponent(dd)) : ''
+        // 2026-12-23 P0-B：known-chats 以前只传 dataDir、不传 ns —— 多账号共用同一个 dataDir 时，
+        //   它会把所有账号的私聊对象都吐回来，于是 B 的私聊列表里混着 A 的人。
+        //   现在两个参数一起带：dataDir 定位目录，ns 限定到具体账号。
+        var qChats = []
+        if (dd) qChats.push('dataDir=' + encodeURIComponent(dd))
+        if (state.ns) qChats.push('ns=' + encodeURIComponent(state.ns))
         Promise.all([
-          api('known-chats', qDD.replace('?', '')),
+          api('known-chats', qChats.join('&')),
           api('group/members_local', qNs.replace('?', '')),
         ]).then(function (rs) {
+          if (gen !== ((state._viewGen || 0) + '|' + (state.ns || ''))) return   // 切号了，丢弃
           var known = ((rs[0] && rs[0].chats) || [])
           // 群成员表仅用于给同 id 的私聊对象补昵称(不同域通常不命中, 无副作用)
           var nameByMid = {}
@@ -8545,9 +9130,29 @@ try { ensureDockCss10() } catch (e) {}
       function loadBroadcastTasks(advance, silent) {
         // advance=true 是"推进任务"(会真的发消息), 必须执行, 不被防重入挡
         // (2026-09-10 修复: 原实现一律挡, paintBody 的静默请求在飞时用户点"确认群发"会被吞 → 任务一直 queued 发不出去)
-        if (bcTaskLoading && !advance) return
+        //
+        // 2026-12-23 P0-C: 推进改成 POST 专用端点。以前推进是搭在 GET list 上的(host 一看到 gc
+        // 就无条件 advance), 结果任何一次列表刷新/轮询都会真的往群里发一条 —— 用户没点任何东西,
+        // 消息就出去了。现在 GET 永远只读, 推进只能走 POST broadcast/tick。
+        if (advance) {
+          apiPost('group/broadcast/tick', { ns: state.ns }).then(function (d) {
+            if (d && d.ok && Array.isArray(d.tasks)) {
+              state.bcTasks = d.tasks
+              if (silent !== true) paintBody()
+            }
+          }).catch(function () {}).then(function () {
+            // tick 之后仍要拉一次只读列表, 让界面与真实状态对齐
+            refreshBroadcastListOnly(silent)
+          })
+          return
+        }
+        refreshBroadcastListOnly(silent)
+      }
+      // 纯只读: 绝不推进, 用于界面刷新
+      function refreshBroadcastListOnly(silent) {
+        if (bcTaskLoading) return
         bcTaskLoading = true
-        api('group/broadcast/list' + (advance ? '' : '?noadvance=1')).then(function (d) {
+        api('group/broadcast/list').then(function (d) {
           if (d && d.ok && Array.isArray(d.tasks)) {
             state.bcTasks = d.tasks
             if (silent !== true) paintBody()
@@ -8616,9 +9221,11 @@ try { ensureDockCss10() } catch (e) {}
           if (r1) {
             var parts = String(r1).split('|')
             var t1 = (state.bcTasks || []).find(function (x) { return x.task_id === parts[0] })
-            var who = t1 && t1.targets.find(function (t2) { return t2.peerId === parts[1] })
+            // 2026-12-23: 第 3 段是 scope —— 群和私聊可能同一个 id，不带 scope 会撤错路由
+            var sc1 = parts[2] === 'c2c' ? 'c2c' : (parts[2] === 'group' ? 'group' : '')
+            var who = t1 && t1.targets.find(function (t2) { return t2.peerId === parts[1] && (!sc1 || t2.scope === sc1) })
             bcHint('撤回中…')
-            apiPost('group/broadcast/recall', { ns: state.ns || undefined, task_id: parts[0], peerId: parts[1] }).then(function (d) {
+            apiPost('group/broadcast/recall', { ns: state.ns || undefined, task_id: parts[0], peerId: parts[1], scope: sc1 || undefined }).then(function (d) {
               bcHint(d && d.ok ? ('✅ 已撤回 ' + ((who && who.name) || parts[1])) : ('❌ ' + ((d && d.err) || '撤回失败')))
               loadBroadcastTasks(false)
             })
@@ -8801,7 +9408,11 @@ try { ensureDockCss10() } catch (e) {}
           if (!state.gid) { state.msg = '先选群'; state.busy = ''; paintBody(); return }
           body.gid = state.gid
         }
+        // P0-B：记代次。只用来决定要不要显示回执，绝不用来取消发送 —— 消息已经真发出去了，
+        //   切号改变不了这个事实，只是不该把 A 的回执贴到 B 的界面上。
+        var gen = (state._viewGen || 0) + '|' + (state.ns || '')
         apiPost(state.sendScope === 'c2c' ? 'chat/send' : 'group/send', body).then(function (d) {
+          if (gen !== ((state._viewGen || 0) + '|' + (state.ns || ''))) return   // 已切号：别动新账号的草稿和提示
           state.busy = ''
           state.msg = (d && (d.msg || (d.err && d.err.human))) || (d && d.error) || '发送结果未知'
           if (d && d.ok) state.sendText = ''
@@ -8868,7 +9479,12 @@ try { ensureDockCss10() } catch (e) {}
         h.innerHTML = '<img src="data:image/png;base64,' + QQS_WHALE_B64 + '" alt="" style="width:22px;height:22px;border-radius:50%;object-fit:cover;flex:none;background:#e3f4ff"><span>小蓝 · 控制台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
           + '<span style="flex:1"></span>'
-          + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发' + (state.pluginVersion ? ' · v' + esc(state.pluginVersion) : '') + '</span>'
+          + '<span class="dk-msg" id="dk-headmsg" style="color:' + (state.needRestart ? '#c27c00' : '#888') + ';font-size:12px">'
+          + (state.needRestart
+            ? '⚠ 已更新到 v' + esc(state.pluginVersion) + '，但仍在运行 v' + esc(state.runningVersion || '?') + ' —— 重启 DSH 才生效'
+            : '直连 QQ 官方 · 面板操作 = 主人直发' + (state.pluginVersion ? ' · v' + esc(state.pluginVersion) : ''))
+          + '</span>'
+          + '<span title="面板资源版本，独立于插件包版本" style="font-size:11px;color:#16818b">陪伴 R18</span>'
           + '<button class="dk-btn" id="dk-full" title="全屏/还原">⛶</button>'
           + '<button class="dk-btn" id="dk-close" title="收回成球">➖</button>'
         var fb = h.querySelector('#dk-full')
@@ -8877,11 +9493,47 @@ try { ensureDockCss10() } catch (e) {}
         h.querySelector('#dk-ns').onchange = function (e) {
           // 先把当前账号的勾选存到它自己的键下，再换出目标账号的勾选（cookie/账号 A 的勾不许跟到账号 B）
           try { localStorage.setItem(rosterSelKey(state.ns), JSON.stringify(state.rosterSel || {})) } catch (err) {}
-          state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
-          state.rosterSel = {}
+          // 2026-12-23 P0-B：先 bump 代次 —— 这一步必须发生在改 state.ns 之前。
+          //   之后所有在飞的旧账号请求回来时会发现自己 stale，直接丢弃，不会再往新账号头上写数据。
+          bumpViewGen()
+          resetAccountScopedState()
+          state.ns = e.target.value
           try { var _rs2 = localStorage.getItem(rosterSelKey(state.ns)); if (_rs2) { var _rso2 = JSON.parse(_rs2); if (_rso2 && typeof _rso2 === 'object') state.rosterSel = _rso2 } } catch (err) {}
           refreshAll(); paintHead()
         }
+      }
+      // 切账号时必须清空的所有「属于某个账号」的字段。
+      //   2026-12-23 P0-B：以前这里是手写一串赋值，切一次号补一次，永远漏（草稿、草稿回执、群列表、
+      //   私聊列表、广播任务都漏过）。现在集中一处，新加账号相关字段只改这里。
+      function resetAccountScopedState() {
+        state.gid = ''
+        state.sendTo = ''
+        state.sendName = ''
+        state.wantPeer = null
+        state.msg = ''
+        state.rosterSel = {}
+        // 群/私聊/成员列表：不清就会把上一个账号的群名、对象 id 显示在新账号页面上
+        state.groups = []
+        state.c2cs = []
+        state.members = null
+        state.mutes = null
+        state.joins = null
+        // 广播：任务列表与草稿都绑账号，草稿回执尤其不能跨号残留
+        state.bcTasks = null
+        state.bcDraft = null
+        // 当前打开的会话内容
+        state.chatItems = []
+        state.chatMore = false
+        state.chatOldest = 0
+        state.chatErr = ''
+        // 别处按群缓存的东西也要清，否则切号后还显示上一个群的成员/留言
+        state.qunGroups = []
+        state.qunGc = ''
+        state.qunMembers = []
+        state.tgGroups = []
+        state.tgCur = ''
+        // 版本号是全局的，保留；accts 是全局账号表，保留
+        // needRestart / runningVersion 同理：和账号无关，切号不能影响"要不要重启"的提示
       }
       function applyTargetFilter(panel, state) {
         var q = String(state.targetQ || '').trim().toLowerCase()
@@ -8948,7 +9600,17 @@ try { ensureDockCss10() } catch (e) {}
             + '<button class="dk-btn" id="dk-bc-refresh" style="margin-left:auto">🔄 刷新进度</button></div>'
           state.bcTasks.forEach(function (tk) {
             var stc = { draft: '#888', queued: '#1971c2', sending: '#f08c00', partial_failed: '#e03131', done: '#2f9e44', cancelled: '#868e96' }[tk.state] || '#888'
-            var okN = tk.targets.filter(function (t2) { return tk.results[t2.peerId] && tk.results[t2.peerId].ok }).length
+            // 2026-12-23: 结果格子是 scope:peerId（群和私聊可能同一个 id）。老任务的 key 只有 peerId，
+            //   只有在"该 id 在这份任务里唯一"时才认，避免把群的已发冒充成私聊的已发。
+            var bcRes = function (task, tg) {
+              var rs = (task && task.results) || {}
+              var hit = rs[tg.scope + ':' + tg.peerId]
+              if (hit) return hit
+              if (!rs[tg.peerId]) return null
+              var same = (task.targets || []).filter(function (y) { return y.peerId === tg.peerId })
+              return same.length === 1 ? rs[tg.peerId] : null
+            }
+            var okN = tk.targets.filter(function (t2) { return !!bcRes(tk, t2) && bcRes(tk, t2).ok }).length
             // 2 分钟撤回窗口(以服务端为准): 从任务完成时刻起算的剩余秒数
             var left = ''
             if ((tk.state === 'done' || tk.state === 'partial_failed') && tk.done_at) {
@@ -8964,11 +9626,11 @@ try { ensureDockCss10() } catch (e) {}
               + '</div>'
             // 逐目标明细 + 该目标的「↩ 撤回」(2026-09-12): 谁发出去了、谁失败了、谁能撤, 一眼看清
             tk.targets.forEach(function (t2) {
-              var r2 = tk.results && tk.results[t2.peerId]
+              var r2 = bcRes(tk, t2)
               var mark = !r2 ? '⏳ 待发' : (r2.ok ? '✅ 已发' : ('❌ ' + esc(String(r2.err || '失败'))))
               out += '<div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#555;padding-left:6px">'
                 + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-4)) + '</span> ' + mark + '</span>'
-                + (r2 && r2.ok ? '<button class="dk-btn no" data-bcrecall1="' + esc(tk.task_id) + '|' + esc(t2.peerId) + '" style="font-size:11px">↩ 撤回</button>' : '')
+                + (r2 && r2.ok ? '<button class="dk-btn no" data-bcrecall1="' + esc(tk.task_id) + '|' + esc(t2.peerId) + '|' + esc(t2.scope === 'c2c' ? 'c2c' : 'group') + '" style="font-size:11px">↩ 撤回</button>' : '')
                 + '</div>'
             })
             out += '</div>'
@@ -9712,11 +10374,11 @@ try { ensureDockCss10() } catch (e) {}
         //   🎚 模块 → 并入「⚙ 会话设置」。浮窗标签从 10 个减到 7 个，关掉的模块不再留空壳。
         { key: 'roster', label: '📇 群组与联络' },
         { key: 'chat', label: '💬 聊天' },
+        { key: 'games', label: '🐋 陪伴' },
         { key: 'memory', label: '🧠 记忆' },
         { key: 'session', label: '⚙ 会话与模块' },
         { key: 'bili', label: '🛰 运营中心' },
         { key: 'video', label: '🎬 创作台' },
-        { key: 'games', label: '🐋 陪玩' },
         { key: 'llm', label: '🖥 本地模型' },
       ]
       var dockHidden = {}
@@ -9729,8 +10391,8 @@ try { ensureDockCss10() } catch (e) {}
       function dockCacheKey(base) { return base + (state.ns ? ':' + state.ns : '') }
       try { var _dh = localStorage.getItem(dockCacheKey('qqs-dock-hidden-tabs')); if (_dh) dockHidden = JSON.parse(_dh) || {} } catch (e) {}
       try { var _mo = localStorage.getItem(dockCacheKey('qqs-dock-modules-on')); if (_mo) moduleOn = JSON.parse(_mo) || {} } catch (e) {}
-      function dockTabVisible(k) { return !dockHidden[k] }
-      // 模块 → 标签：**同一个标签可能挂多个模块**（桌宠和小游戏都挂在「陪玩」上）。
+      function dockTabVisible(k) { return k==='games' || !dockHidden[k] }
+      // 模块 → 标签：**同一个标签可能挂多个模块**（桌宠和小游戏都挂在「陪伴」上）。
       // 规则：只要还有一个挂在这个标签上的模块是开的，标签就留着 —— 别因为关掉小游戏把桌宠也弄没了。
       function applyModules(j) {
         if (!j || !j.ok || !Array.isArray(j.modules)) return false
@@ -9745,7 +10407,7 @@ try { ensureDockCss10() } catch (e) {}
         })
         var next = {}
         DOCK_TABS.forEach(function (t) {
-          if (declared[t.key] && !onTabs[t.key]) next[t.key] = true
+          if (t.key!=='games' && declared[t.key] && !onTabs[t.key]) next[t.key] = true
         })
         dockHidden = next
         moduleOn = on
@@ -9898,7 +10560,7 @@ try { ensureDockCss10() } catch (e) {}
           return '<option value="' + esc(c.id) + '"' + (c.id === state.sendTo ? ' selected' : '') + '>' + esc(label) + '</option>'
         }).join('')
         // 标签由模块注册表驱动：关掉的模块不渲染标签（chat 恒在，最少留一个可用页）
-        if (dockHidden[state.tab]) state.tab = 'chat'
+        if (!dockTabVisible(state.tab)) state.tab = 'chat'
         var tabs = '<div class="dk-tab">'
           + DOCK_TABS.filter(function (t) { return dockTabVisible(t.key) }).map(function (t) {
             return '<button data-t="' + t.key + '" class="' + (state.tab === t.key ? 'on' : '') + '">' + t.label + '</button>'
@@ -9966,6 +10628,8 @@ try { ensureDockCss10() } catch (e) {}
           body += '<div class="dk-chat-wrap">'
             + '<div class="dk-chat-head">'
             + '<button class="dk-btn ok" id="dk-chat-refresh">🔄 刷新</button>'
+            + '<button class="dk-btn" id="dk-chat-companion" title="打开陪伴，不自动带入聊天记录">🐋 陪伴</button>'
+            + (modOn('interview',false)?'<button class="dk-btn" id="dk-chat-face" title="打开面对面闲聊">面对面</button>':'')
             // [qqbot-mod] chat-tier-toggle（主人 2026-10-26）：群等级设置挪进聊天页——正在看的群一键设/取消特别关心；
             // [qqbot-mod] chat-tier-unify（主人 2026-10-27）：群聊/私聊统一——同一个按钮，私聊用 set-person-tier，群聊用 set-tier；
             // 查看板块（⭐特别关心列表/批量门槛）仍留在记忆页
@@ -10780,7 +11444,7 @@ try { ensureDockCss10() } catch (e) {}
             if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
             else if (state.tab === 'roster') { loadOutMode(); loadContact() }
             else if (state.tab === 'session') { loadLocalModel(); bindLocalModel(); loadModules() }
-            else if (state.tab === 'games') { bindGamesCard() }
+            // The companion tab binds after paintBody creates its controls.
             else if (state.tab === 'bp') loadBotplay()
             else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; }
             else if (state.tab === 'memory') loadMemoryPanel()
@@ -10842,6 +11506,10 @@ try { ensureDockCss10() } catch (e) {}
         var rm = panel.querySelector('#dk-refresh-mute')
         if (rm) rm.onclick = loadMutes
         var crf = panel.querySelector('#dk-chat-refresh')
+        var goCompanion=panel.querySelector('#dk-chat-companion')
+        if(goCompanion) goCompanion.onclick=function(){state.tab='games';paintBody()}
+        var goFace=panel.querySelector('#dk-chat-face')
+        if(goFace) goFace.onclick=function(){openCompanionPage('/api/qqbot-settings/interview/face','qqbot-face','width=1000,height=780')}
         if (crf) crf.onclick = function () { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; loadChat(true) }
         // [qqbot-mod] chat-tier-toggle：群特别关心开关（聊天页头部）
         // [qqbot-mod] chat-tier-unify 2026-10-27：群聊/私聊统一——

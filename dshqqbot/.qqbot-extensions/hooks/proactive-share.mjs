@@ -26,8 +26,9 @@
  *   不受间隔与静默时段限制 —— 人主动点的，就该马上说。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { loadMemories } from '../lib/memory.mjs';
+import { reviewFinalCopy } from '../lib/final-copy.mjs';
 
 const CONFIG_NAME = 'share-config.json';
 const STATE_NAME = 'share-state.json';
@@ -226,7 +227,15 @@ export function takeShareRequest(root) {
 
 // ── timers.json（插件自带的定时任务队列，30s 重读磁盘）─────────────────
 
-function timersPath(root) { return join(String(root), 'timers.json'); }
+function timersPath(root) {
+  // 调度器读的是 {dataRoot}/.qqbot/timers.json（dist/features/schedule-store.js）。
+  //   ⚠ 2026-12-25 修：以前写 {dataRoot}/timers.json，只有 canonical 为空时会被"接管"一次，
+  //   之后排进去的任务永远不到点 —— 表现成"说好会分享，结果一次都没发"。
+  const d = basename(String(root).replace(/[\\/]+$/, '')) === '.qqbot'
+    ? String(root)
+    : join(String(root), '.qqbot');
+  return join(d, 'timers.json');
+}
 
 function readTimers(root) {
   const j = readJson(timersPath(root), null);
@@ -297,6 +306,9 @@ export async function run(env = {}) {
 
       /** 排一条：状态、日志、文案统一走这里，自动与手动共用 */
       const fire = (t, line, key, dueAt) => {
+        // 主动消息文案同样过统一最终稿审查，日志、定时提示与后续发送共用一份已审文本。
+        try { line = reviewFinalCopy(line, { dataRoot: root, channel: 'proactive', target: t.id }).text; }
+        catch { line = '……'; }
         const who = t.name || 'TA';
         const id = `${JOB_PREFIX}${day}-${hash(t.id).slice(0, 6)}-${hash(key).slice(0, 6)}`;
         const r = scheduleShare(root, { id, openid: t.id, prompt: sharePrompt(line, who), dueAt });

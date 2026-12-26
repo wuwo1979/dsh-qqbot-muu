@@ -67,7 +67,10 @@ export function extractTurnError(reason) {
     if (reason.kind !== 'error')
         return undefined;
     const detail = reason.error ?? reason.failure;
+    const status = detail?.status ?? detail?.statusCode ?? detail?.response?.status ?? reason.status;
     return {
+        ...(status != null ? {status} : {}),
+        ...(detail?.retryAfterMs != null ? {retryAfterMs:detail.retryAfterMs} : {}),
         code: detail?.code ?? reason.code ?? 'UNKNOWN',
         message: detail?.message ?? reason.message ?? 'unknown error',
     };

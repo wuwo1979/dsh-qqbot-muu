@@ -1,0 +1,118 @@
+/* Tide studio. Keep the existing stage and its two media elements as the only player. */
+body{--signal:#74edeb;--wash:68,202,235;--ring:var(--signal)}
+body.skin-earth{--signal:#ffc286;--wash:255,144,64}
+body[data-ambience="鼓励"]{--ring:#ffd18c}
+body[data-ambience="专注"]{--ring:#84cdff}
+body[data-ambience="平静"]{--ring:#81eab7}
+body[data-ambience="关闭"] .studio-orbit{visibility:hidden}
+#app{--cx:50%;--cy:35%;--diam:min(75vw,49dvh)}
+#app:has(#startOverlay:not([hidden])){--cx:21%;--cy:44%;--diam:min(37vw,58dvh)}
+#app .stage{
+  background:radial-gradient(circle at var(--cx) var(--cy),rgba(var(--wash),.23),transparent 45%),
+    radial-gradient(ellipse at 75% 100%,#132640,transparent 65%),#060e1b;
+}
+#app .stage::before{content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:linear-gradient(90deg,#86caff0b 1px,transparent 1px),linear-gradient(#86caff0b 1px,transparent 1px);
+  background-size:44px 44px;mask-image:radial-gradient(circle at var(--cx) var(--cy),black,transparent 74%)}
+#app .studio-orbit,#app .stage .layer{position:absolute;pointer-events:none;inset:auto;left:var(--cx);top:var(--cy);
+  transform:translate(-50%,-50%);width:var(--diam);height:var(--diam);object-fit:contain;object-position:center}
+#app .studio-orbit{color:var(--ring);opacity:.8;transition:color .25s}
+#app .studio-placeholder{display:none}
+#app .stage.no-portrait .studio-placeholder{display:block}
+#app .stage.no-portrait .layer{visibility:hidden}
+#app .stage.no-portrait .studio-orbit{visibility:visible;color:var(--signal)}
+body[data-ambience="关闭"] #app .stage.no-portrait .studio-orbit > :not(.studio-placeholder){visibility:hidden}
+#app .stage .layer{filter:drop-shadow(0 14px 22px #02091577);transform:translate(-50%,-50%) scale(1.23)}
+#app :is(#btnMic,#answerRow,#codeFoot)[hidden]{display:none}
+#app .captionWrap{bottom:var(--controls-height,160px)}
+#app .controls{max-height:54dvh;overflow-y:auto}
+#app .lamps{justify-content:center;flex-wrap:wrap}
+#app .stage.speaking .studio-orbit{filter:drop-shadow(0 0 6px var(--ring))}
+#app .grain{opacity:.13}
+#app .vignette{background:linear-gradient(0deg,#050b16aa,transparent 32%)}
+#app:has(#startOverlay:not([hidden])) .stage :is(.topbar,.captionWrap,.controls){display:none}
+#app:has(#startOverlay:not([hidden])) #btnConsole{right:auto;left:calc(42% - 156px);top:32px;width:auto;
+  padding:0 13px;gap:7px;display:flex;align-items:center;border:1px solid #b0d7ef3b;color:#e2eeff}
+#app:has(#startOverlay:not([hidden])) #btnConsole::after{content:"通话设置";font:500 13px system-ui}
+#app:has(#startOverlay:not([hidden])) #consolePanel{left:max(14px,calc(42% - 380px));top:78px;
+  max-height:calc(100dvh - 95px);background:#0b182bf7}
+#app :focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+#app #startOverlay:not([hidden]){display:grid;grid-template-columns:42% 58%;padding:0;background:none;
+  backdrop-filter:none;align-items:stretch;overflow:hidden}
+#startOverlay .studio-preview{display:flex;position:relative;flex-direction:column;justify-content:space-between;
+  padding:32px clamp(24px,3.4vw,68px) 7dvh;min-width:0}
+.studio-brand{display:flex;align-items:center;gap:11px;height:38px;font-size:20px;font-weight:700;letter-spacing:3px}
+.studio-brand svg,.studio-state{color:var(--signal)}
+.studio-brand small,.studio-state{font:600 11px/1.5 system-ui;letter-spacing:2px}
+.studio-brand small{color:#abc3d5}
+.studio-state{text-align:center;margin-bottom:18px}
+.studio-picks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.studio-picks label{color:#a6bfd2;font-size:12px;min-width:0;letter-spacing:1px}
+.studio-picks select{display:block;width:100%;margin-top:6px;border-radius:9px;border:1px solid #9ac5ec44;
+  padding:10px 6px;color:#eef6ff;background:#102036;font:600 14px system-ui;cursor:pointer;color-scheme:dark}
+#app #startOverlay .startCard{align-self:center;margin:0 auto 0 0;width:min(96%,810px);max-height:calc(100dvh - 52px);
+  padding:clamp(18px,2vw,36px);background:linear-gradient(135deg,#132439ee,#091321f7);
+  border:1px solid #9ac9ee30;box-shadow:0 28px 82px #0004;scrollbar-width:thin;scrollbar-color:#51738f transparent}
+#startOverlay .tag{align-self:flex-start;color:var(--signal);background:none;padding:0;border:0;letter-spacing:2px}
+#startOverlay h1{margin:9px 0;font-size:clamp(21px,2.15vw,34px)}
+#startOverlay #startDesc{font-size:13px;color:#aec4d9;line-height:1.6}
+#startOverlay #modeGrid{grid-template-columns:repeat(2,minmax(0,1fr));min-height:148px;max-height:36dvh;
+  padding:2px 6px 3px 2px;scroll-snap-type:y proximity}
+#startOverlay .modeCard{scroll-snap-align:start;border-radius:12px;transition:background .15s,border-color .15s;align-items:center}
+#startOverlay .modeCard .md{-webkit-line-clamp:1}
+#startOverlay .modeCard .mt{font-size:13px;gap:4px}
+#startOverlay .modeCard .mi{color:#c1d1e5;background:#a2c8ef14}
+#startOverlay .modeCard.on,#startOverlay .modeCard:enabled:hover{border-color:var(--signal);background:rgba(var(--wash),.09);box-shadow:none}
+#startOverlay .modeCard.on .mi,#startOverlay .btn.primary,#startOverlay .ptog input:checked{background:var(--signal);color:#091729;box-shadow:none}
+#startOverlay .vRadio input{accent-color:var(--signal)}
+#startOverlay .vRadio:has(:checked){border-color:rgba(var(--wash),.6);background:rgba(var(--wash),.08)}
+#startOverlay .pGrid{grid-template-columns:repeat(4,minmax(0,1fr))}
+#startOverlay .ptog{padding:8px;gap:6px}
+#startOverlay .startActions{background:#0d1b2d;padding:7px 0;margin-top:10px;z-index:2}
+#startOverlay .fine{margin-top:4px;color:#8fa9c5}
+@media(max-width:1110px){
+  .studio-brand small{display:none}
+  #startOverlay .pGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #startOverlay .modeCard .mi{display:none}
+  #startOverlay .modeCard .mt{font-size:12px}
+  #startOverlay .modeCard{padding:9px}
+}
+@media(max-width:760px){
+  #app:has(#startOverlay:not([hidden])){--cx:50%;--cy:73px;--diam:130px}
+  #app #startOverlay:not([hidden]){grid-template-columns:100%;grid-template-rows:212px minmax(0,1fr)}
+  #startOverlay .studio-preview{padding:14px}
+  #app:has(#startOverlay:not([hidden])) #btnConsole{left:auto;right:14px;top:14px;padding:0 9px}
+  #app:has(#startOverlay:not([hidden])) #consolePanel{left:auto;right:14px;top:60px}
+  .studio-brand{font-size:15px;gap:6px}
+  .studio-brand svg{width:24px}
+  .studio-state{position:absolute;left:14px;top:63px;width:24%;letter-spacing:0;text-align:left}
+  .studio-picks{gap:7px}
+  .studio-picks select{font-size:13px;margin-top:3px;padding:7px 4px}
+  #app #startOverlay .startCard{align-self:stretch;width:100%;border-radius:20px 20px 0 0;max-height:none;min-height:0;
+    padding:16px 14px calc(12px + env(safe-area-inset-bottom))}
+  #startOverlay .startActions{margin-top:4px}
+  #startOverlay .videoRow{gap:5px}
+  #startOverlay .videoBox,#startOverlay .privacyBox{margin-top:10px;padding-top:9px}
+  #startOverlay .modeCard .md{display:none}
+  #startOverlay .modeCard{min-height:48px}
+  #startOverlay #modeGrid{min-height:112px}
+  .studio-state{width:27%}
+  #app .controls{padding-inline:8px}
+  #app .navRow .btn{font-size:12px;padding:9px}
+  #app .caption{max-height:26dvh}
+}
+@media(max-height:620px) and (min-width:761px){
+  #app:has(#startOverlay:not([hidden])){--diam:min(33vw,44dvh);--cy:43%}
+  #startOverlay .studio-preview{padding-bottom:22px}
+  .studio-state{margin-bottom:5px}
+}
+@media(max-height:510px){
+  #app #startOverlay:not([hidden]){overflow-y:auto;display:block}
+  #startOverlay .studio-preview{min-height:210px;padding:14px}
+  #app:has(#startOverlay:not([hidden])){--cx:50%;--cy:76px;--diam:128px}
+  #app:has(#startOverlay:not([hidden])) #btnConsole{left:auto;right:14px;top:14px}
+  #app #startOverlay .startCard{max-height:none;width:100%}
+  #startOverlay #modeGrid{max-height:none}
+  .studio-state{position:absolute;left:15px;top:65px}
+}
+@media(prefers-reduced-motion:reduce){#app *{transition:none!important;animation:none!important}}

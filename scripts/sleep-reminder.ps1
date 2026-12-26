@@ -1,4 +1,4 @@
-<#
+﻿<#
   sleep-reminder.ps1  ——  23:20 睡前提醒（Windows 侧）
 
   由计划任务 QQSleepReminder 每天 23:20 调用：

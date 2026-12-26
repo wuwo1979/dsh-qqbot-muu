@@ -1,6 +1,6 @@
 {
   "name": "dsh-qqbot-muu",
-  "version": "0.1.33",
+  "version": "0.1.34",
   "description": "独立的 DSH QQ 桌宠助手插件：统一记忆库/印象卡、人格注入、表情包视觉打标、三形态桌宠+公网受限链接、逐帧视频流水线、B站运营（自持底盘，零 @zaofan 依赖）",
   "type": "module",
   "main": "./entry.js",
@@ -21,6 +21,18 @@
       "types": "./dist/features/schedule-store.d.ts",
       "import": "./dist/features/schedule-store.js"
     },
+    "./operator-grants": {
+      "import": "./dist/features/operator-grants.js"
+    },
+    "./relationship-review": {
+      "import": "./dshqqbot/.qqbot-extensions/lib/relationship-review.mjs"
+    },
+    "./catchup": {
+      "import": "./dist/features/catchup.js"
+    },
+    "./model-recovery": {
+      "import": "./dist/features/model-recovery.js"
+    },
     "./client": "./client/qqbot-settings.js"
   },
   "bin": {
@@ -37,10 +49,8 @@
     "package.json",
     "settings-host.js",
     "voice-convert.mjs",
-
     "dist/**",
     "client/**",
-
     "config/**",
     "!config/fan/**",
     "!config/episodes/**",
@@ -50,10 +60,9 @@
     "!config/**/*.bak*",
     "!config/**/*.orig-*",
     "!config/**/*.orig",
-
-  "services/**",
-  "!services/**/*.md",
-  "!services/comfyui/ComfyUI/**",
+    "services/**",
+    "!services/**/*.md",
+    "!services/comfyui/ComfyUI/**",
     "!services/**/.venv*/**",
     "!services/**/__pycache__/**",
     "!services/**/*.pyc",
@@ -65,7 +74,6 @@
     "!services/*/state.json",
     "!services/*/models.json",
     "!services/*/clients.json",
-
     "scripts/**",
     "!scripts/*.bak*",
     "!scripts/dbg-*",
@@ -88,7 +96,11 @@
     "!scripts/wx4-*.cmd",
     "!scripts/publish-npm.mjs",
     "!scripts/*.ps1",
-
+    "scripts/sleep-choice.ps1",
+    "scripts/sleep-reminder.ps1",
+    "scripts/install-schedule-tasks.ps1",
+    "scripts/sleep-choice.cmd",
+    "scripts/sleep-2325.cmd",
     "qqbot-mod/scripts/sd_server.py",
     "qqbot-mod/scripts/scene_bg.py",
     "qqbot-mod/scripts/text_render.py",
@@ -97,7 +109,6 @@
     "!skills/voice-sing/**/__pycache__/**",
     "!skills/voice-sing/**/*.pyc",
     "!skills/voice-sing/**/*.bak*",
-
     "dshqqbot/.qqbot-extensions/**",
     "!dshqqbot/.qqbot-extensions/vendor/**/node_modules/**",
     "!dshqqbot/.qqbot-extensions/lib/.pet-form.json",
@@ -112,10 +123,8 @@
     "!dshqqbot/.qqbot-extensions/**/*.orig-*",
     "!dshqqbot/.qqbot-extensions/**/*.lnk",
     "!dshqqbot/.qqbot-extensions/**/.state/**",
-
     "docs/RELEASE_CHECKLIST.md",
     "!docs/README.md",
-
     "!dist/_backup*/**",
     "!dist/**/*.bak*",
     "!dist/**/*.map",

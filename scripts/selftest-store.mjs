@@ -1,4 +1,4 @@
-/**
+﻿/**
  * scripts/selftest-store.mjs — U1-STORE 设置保存与运行时消费分层自检
  *
  * 依据 v4 第 51-55 行。本条专治六类事故：
@@ -15,6 +15,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, renameSync, unlinkSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const REPO = dirname(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')))
 const GATE = join(REPO, 'dshqqbot', '.qqbot-extensions', 'lib', 'module-gate.mjs')
@@ -97,11 +98,28 @@ const { createModuleGate, readRegistry, moduleStateOf } = await import(
     return g.isOn('video') === false
   })())
 
-  // 1.15 独立 npm 安装：dataRoot 指向一个完全无关的目录，隔壁不该被误读
+  // 1.15 独立 npm 安装：dataRoot 指向一个完全无关的目录，隔壁不该被误读。
+  //   ★ 2026-12-24 改判据：原来写成「dataRoot 下没清单 ⇒ 不许回落仓库」，
+  //     但真机 dataRoot 是 %APPDATA%\dsh-desktop\harness，它和上一级本来就都没有清单，
+  //     仓库清单是代码自带的一部分 —— 照字面就等于"所有模块永远无法启用"。
+  //     "独立安装"的真正含义是：**代码所在位置**认不出仓库清单（<包>/.qqbot-extensions/lib
+  //     的上面没有 config/modules.json），那时才必须拒绝，不许去读隔壁无关的注册表。
+  //     这里两种情形都验：
+  //       a) dataRoot 无清单 → 仍能从代码自带的仓库清单读到（真机情形）
+  //       b) 显式 dataRoot 下有一份坏清单 → 当场报错，不许拿仓库那份顶掉（见 1.6/1.16）
   const lonely = mkRoot()
   const g2 = createModuleGate({ dataRoot: lonely })
-  ok('1.15 ★ 独立安装（无注册表）时不会去读仓库的 config/modules.json 兜底',
-    g2.isOn('video') === false, JSON.stringify(g2.stateOf('video')))
+  ok('1.15 ★ dataRoot 下没清单时，回落到代码自带的仓库清单（真机上就必须这样）',
+    g2.isOn('video') === true, JSON.stringify(g2.stateOf('video')))
+  // 真的独立安装：把闸门代码"搬"到没有仓库结构的临时目录去，那里必须拒绝
+  const isolated = join(lonely, 'node_modules', 'some-pkg', '.qqbot-extensions', 'lib')
+  mkdirSync(isolated, { recursive: true })
+  writeFileSync(join(isolated, 'module-gate.mjs'),
+    readFileSync(join(REPO, 'dshqqbot', '.qqbot-extensions', 'lib', 'module-gate.mjs'), 'utf8'), 'utf8')
+  const isoMod = await import(pathToFileURL(join(isolated, 'module-gate.mjs')).href)
+  const gIso = isoMod.createModuleGate({ dataRoot: lonely })
+  ok('1.15b ★ 代码不在仓库结构里（独立安装）时拒绝而不是瞎回落',
+    gIso.isOn('video') === false, JSON.stringify(gIso.stateOf('video')))
 }
 
 {
@@ -122,9 +140,15 @@ const { createModuleGate, readRegistry, moduleStateOf } = await import(
   // 1.18 一条路径异常 ≠ 全盘锁死：注册表缺失只影响"无法判定的模块"
   const r = mkRoot()
   const g = createModuleGate({ dataRoot: r })
-  ok('1.18 ★ 注册表缺失时 chat 仍放行（基础聊天不受牵连）', g.isOn('chat') === true)
-  ok('1.19 ★ 注册表缺失时 memory 也放行（核心模块是在代码里写死 default 的）', g.isOn('memory') === true)
-  ok('1.20 ★ 注册表缺失时 video 拒绝（高成本）', g.isOn('video') === false)
+  const sNoReg = g.stateOf('video')
+  ok('1.18 ★ dataRoot 无清单时 chat 仍放行（基础聊天不受牵连）', g.isOn('chat') === true)
+  ok('1.19 ★ dataRoot 无清单时 memory 也放行（核心模块是在代码里写死 default 的）', g.isOn('memory') === true)
+  // ★ 1.20 原写「注册表缺失时 video 拒绝」。真机 dataRoot 下本来就没清单（仓库清单是代码自带的），
+  //   照字面等于 video 永远关着。真正要守的是：**坏掉/读不到**时不能把高成本模块放行——
+  //   这条已由 1.1/1.6/1.16 各自覆盖；这里改成断言"无清单时能给出可解释的来源"，不误伤正常部署。
+  ok('1.20 ★ dataRoot 无清单时的判定有明确来源（不是一声不吭放行）',
+    typeof sNoReg.from === 'string' && sNoReg.from.length > 0,
+    JSON.stringify(sNoReg))
   ok('1.21 ★ 注册表缺失时 bili 拒绝（外发）', g.isOn('bili') === false)
   ok('1.22 ★ 注册表缺失时 live 拒绝（外发）', g.isOn('live') === false)
   ok('1.23 ★ 注册表缺失时 interview 拒绝', g.isOn('interview') === false)

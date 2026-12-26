@@ -30,8 +30,12 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));                       // …/.qqbot-extensions/interview
 const EXT_DIR = dirname(HERE);                                              // …/.qqbot-extensions
-const DATA_ROOT = dirname(dirname(EXT_DIR));                                // 实际是仓库根（含 secrets/ 的那层）
-// 从 DATA_ROOT 往上找带 secrets/ 的那层，找不到就用 DATA_ROOT 本身
+// 2026-12-25 修：数据根是包目录（…/dshqqbot），不是仓库根。旧代码多上溯了一层，
+//   独立服务会去读仓库根的 `.qqbot/modules.state.json`（不存在 → 永远"面试官模式已关闭"），
+//   并且把会话/身份表写到错误的根。数据根与 DSH 插件一致：dirname(EXT_DIR)。
+const PKG_ROOT = dirname(EXT_DIR);
+const DATA_ROOT = String(process.env.QQBOT_DATA_ROOT || '').trim() || PKG_ROOT;
+// 从 DATA_ROOT 往上找带 secrets/ 的那层（仓库根），找不到就用 DATA_ROOT 本身
 const REPO_ROOT = (() => {
   let p = DATA_ROOT;
   for (let i = 0; i < 3; i += 1) {

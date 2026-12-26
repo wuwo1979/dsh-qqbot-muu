@@ -12,6 +12,8 @@
  */
 import { createHash } from 'node:crypto';
 import { getChatState, setChatState } from '../lib/chatlog-db.mjs';
+import { reviewOutgoing } from '../lib/relationship-review.mjs';
+import { reviewFinalCopy } from '../lib/final-copy.mjs';
 
 export const name = 'sanitize-out';
 
@@ -170,15 +172,15 @@ export async function onOutbound(ctx, next) {
   if (!ctx || ctx.phase !== 'send' || ctx.kind !== 'text') return next();
   const before = String(ctx.text || '');
   if (!before) return next();
-  let after = sanitize(before);
-  if (after && isHurtful(after)) {
-    try {
-      ctx.note && ctx.note('sanitize: 拦住伤人的话');
-      ctx.logger?.warn?.('[sanitize] 拦下伤人话，已换成安全回复');
-    } catch { /* 记日志失败不影响发送 */ }
-    after = SAFE_HURTFUL_REPLY;
+  // 统一最终稿：内容审查 + 身份审查共用一份结果，供文字/语音/字幕/重试/历史消费。
+  const reviewed = reviewFinalCopy(before, ctx);
+  let after = reviewed.text || '……';
+  if (reviewed.hurtful) {
+    try { ctx.note && ctx.note('sanitize: 拦住伤人的话'); } catch { /* 不影响发送 */ }
   }
-  if (!after) after = '……';
+  if (reviewed.changed) {
+    try { ctx.note && ctx.note('sanitize: 已清理出站文本'); } catch { /* 不影响发送 */ }
+  }
 
   const key = dupKeyOf(ctx);
   const norm = normForDup(after);
@@ -201,7 +203,7 @@ export async function onOutbound(ctx, next) {
 
   if (after !== before) {
     try {
-      ctx.note && ctx.note('sanitize: 剥掉了内部标记');
+      ctx.note && ctx.note('sanitize: 已清理出站文本');
     } catch {}
     try {
       ctx.rewrite(after);

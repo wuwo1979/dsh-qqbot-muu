@@ -19,6 +19,7 @@ import { lookupImagePath, rememberImagePath } from '../features/image-path-cache
 import { extractFaceImageUrls, slimQuoteText } from './quote-text.js';
 import { lookupMsgContent, rememberMsgContent } from './msg-content-cache.js';
 import { appendMsgHistory, readMsgHistory } from '../features/msg-history.js';
+import { trackInbound, discardInbound, catchupEnabled } from '../features/catchup.js';
 import { recordImageUrl, lookupStickerIdByUrl } from '../features/image-url-ledger.js';
 import { pushQuote } from '../features/quote-cache.js';
 import { computeRelevance, touchAffinity, classifyEmo, getAffinityEntry, memoryStrength } from '../features/local-signals.js';
@@ -109,6 +110,13 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     const scope = msg.kind === 'group' ? 'group' : 'c2c';
     const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;
     const mwState = (state ?? {});
+    // Index only a real dispatch, never an archive mirror or a suppressed message.
+    const trackForRecovery = () => {
+        if (_kind !== 'text' || !catchupEnabled(config)) return;
+        trackInbound({dataRoot:dataRootOf(config),appId:config.appId,scope,peerId,
+            senderId:msg.senderId,id:msg.messageId,text:_text,bot:msg.senderIsBot,
+            mentioned:mwState.mention?.wasMentioned === true,logger});
+    };
     const replyTarget = {
         scope,
         targetId: peerId,
@@ -141,6 +149,15 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         });
     }
     catch { /* 台账失败不影响主流程 */ }
+    // 执行书 v14 P0-A.1：在准入/去重之后、首个可能失败的模型依赖（getOrCreate）之前
+    // 留存可恢复事实。若会话创建失败，这条消息仍在待答库里，可由补答巡检恢复；
+    // 后面明确静默/重复派发时会用 discardInbound 标成 silent，不会冒充漏答。
+    trackForRecovery();
+    const discardForRecovery = (reason) => {
+        if (config?.catchup?.enabled === false) return;
+        discardInbound({dataRoot:dataRootOf(config),appId:config.appId,scope,peerId,
+            senderId:msg.senderId,id:msg.messageId,logger},reason);
+    };
     // （自动撤回已由 middleware-setup.ts 里"debounce 之前"的中间件负责，这里不再重复）
     // ── 读取中间件已下载的文件（attachmentProcessor 写入 state.downloadedFiles） ──
     const downloaded = mwState.downloadedFiles ?? [];
@@ -223,8 +240,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     }
     catch { /* 台账失败不影响主链 */ }
     let agentBody = assembleAgentBody(msg, mwState, scope, logger, downloaded, refEnabled, msgRef, dataRootOf(config), stickerDirOf(config));
-    if (!agentBody)
+    if (!agentBody) {
+        discardForRecovery('empty-body');
         return;
+    }
     // 条件注入规则(配置化): 消息含图/链接/自定义条件时追加 [系统提示]。
     // 含内置读图兜底(未配置 hasImage 规则时自动生效, 行为与旧写死版一致)。
     // ⚠️ 本地手改功能（曾被重编译冲掉），改完务必保持 src 与部署 dist 同步。
@@ -324,7 +343,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 logger.warn(`getOrCreate 自愈成功(最后手段：已轮换 sessionId 重开): ${_msg1}`);
             }
             catch (err2) {
-                logger.error(`ERROR creating session (重试也失败, 这条只能丢): ${err2 instanceof Error ? err2.message : String(err2)}`);
+                logger.error(`ERROR creating session (重试失败，符合条件的文本保留待补答): ${err2 instanceof Error ? err2.message : String(err2)}`);
                 return;
             }
         }
@@ -918,6 +937,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                             }
                         }
                         clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+                        discardForRecovery('group-score-silent');
                         return;
                     }
                     // ② 附件放行（图片默认放行、或主人勾了放行的类型）：只打日志，分数照记
@@ -958,6 +978,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             //   它还在群历史里，下次真人消息唤醒时由 [历史] 段带入正文。
             if (skipSilentAppend(a, logger, 'nothink')) {
                 record.lastInboundAt = Date.now();
+                discardForRecovery('nothink');
                 return;
             }
             try {
@@ -989,6 +1010,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             const _dk0 = dispatchKeyOf(scope, peerId, msg);
             if (alreadyDispatched(_dk0)) {
                 logger.warn(`[dispatch-guard] 同一消息已派发过，跳过重复回合(nothink 兜底): key=${scope}:${peerId}`);
+                discardForRecovery('duplicate-dispatch');
                 return;
             }
         }
@@ -1002,6 +1024,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     const _dispatchKey = dispatchKeyOf(scope, peerId, msg);
     if (alreadyDispatched(_dispatchKey)) {
         logger.warn(`[dispatch-guard] 同一消息已派发过，跳过重复回合 key=${scope}:${peerId} id=${String(msg.messageId ?? '').slice(0, 14) || '(无)'}`);
+        discardForRecovery('duplicate-dispatch');
         return;
     }
     record.lastInboundAt = Date.now();

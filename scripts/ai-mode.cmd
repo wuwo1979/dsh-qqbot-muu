@@ -1,5 +1,7 @@
 @echo off
-REM ܿأai-mode status ^| hybrid ^| local ^| lite ^| restart
+REM Toggle the assistant mode: ai-mode status ^| hybrid ^| local ^| lite ^| restart
+REM ASCII only: cmd.exe reads this file in the console codepage, and a non-ASCII
+REM byte in a REM line can swallow the line after it.
 setlocal
 REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
 if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"

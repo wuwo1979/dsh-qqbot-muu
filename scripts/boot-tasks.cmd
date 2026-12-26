@@ -3,34 +3,34 @@ setlocal EnableExtensions EnableDelayedExpansion
 chcp 936 >nul
 
 REM ############################################################################
-REM #  boot-tasks.cmd     / ѺڣΨһڣӲ裩
+REM #  boot-tasks.cmd    one-shot boot routine for this machine (the only place that decides it)
 REM #
-REM #  ˭
-REM #    - ƻ QQBootWakeÿ 07:30WakeToRun=trueѻ S4 ѣ
-REM #    - ͬһ AtLogOn ֶ / ¼Ҳһ
-REM #    - ֹcmd /c %QQBOT_ROOT%\scripts\boot-tasks.cmd
+REM #  Callers
+REM #    - scheduled task QQBootWake: daily 07:30, WakeToRun=true, wakes the box from S4
+REM #    - the same task with AtLogOn, so a manual logon also runs it once
+REM #    - manual: cmd /c %QQBOT_ROOT%\scripts\boot-tasks.cmd
 REM #
-REM #  Ӳ [3.5] / [4.5] ֱţ˳壬ǰģ
-REM #    [1]   ʼʱ䡢
-REM #    [2]   磺ȡ IPv4 -> logs\boot.log + data\net\last-ip.txt
-REM #    [3]   طlocalai(8188) / (8090) / (8199)
-REM #          ȫغ̨̽һνд־
-REM #    [3.5] << · / ² >>
-REM #    [4]   qq-whitelist.cmdһдھ skipped
-REM #    [4.5] << Ҫ/ѾĲ >>
-REM #    [4.6] ϵ Coder ģͣ .part  strata install̨ܣ
-REM #    [5]   βʱ + ܺʱ
+REM #  Hard requirement: steps [3.5] and [4.5] run in strict order, see notes there
+REM #    [1]  start marker / begin log
+REM #    [2]  network: wait for a usable IPv4 -> logs\boot.log + data\net\last-ip.txt
+REM #    [3]  services: localai(8188) / gateway(8090) / draw(8199)
+REM #         all three use the platform probe and append their own log lines
+REM #    [3.5] << set up the SSH tunnel >>
+REM #    [4]  qq-whitelist.cmd (QQ whitelist login); writes "skipped" if it already ran
+REM #    [4.5] << download the required model files >>
+REM #    [4.6] resume the Coder model download: drops .part files, strata install each
+REM #    [5]  finish marker + total elapsed time
 REM #
-REM #  Լ
-REM #    - ־һ %QQBOT_ROOT%\logs\boot.logʱֻȡ %date% ֶΣֻ ASCII ؼ
-REM #      cmd д GBKPowerShell д UTF-8һļỨӢȣ
-REM #    -  pause / κνƻû˰
-REM #    - ÿһҪݴʧֻһУϵ
-REM #    - ļ GBK(cp936) ̣qq-whitelist.cmd  UTF-8+chcp 65001
-REM #       chcp 936 עͻᱻ
+REM #  Conventions
+REM #    - one log file: %QQBOT_ROOT%\logs\boot.log; use only %date% for the date, no
+REM #      non-ASCII in log lines. cmd writes GBK, PowerShell writes UTF-8; do not mix.
+REM #    - never call pause or anything that waits for a key
+REM #    - every step that can fail must still add one line to the log
+REM #    - this file is saved as GBK (cp936); qq-whitelist.cmd is UTF-8 + chcp 65001,
+REM #      so do not chcp 936 here or it breaks
 REM #
-REM #  qq-whitelist ˳루Լ壩
-REM #      0 ɹ/  10 ˹¼  20 Ԫûҵ  30 ضʧ  40 ʧ
+REM #  qq-whitelist exit codes (pass-through)
+REM #      0 ok / 10 need login / 20 network down / 30 credential missing / 40 fetch failed
 REM ############################################################################
 
 REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
@@ -90,7 +90,7 @@ call :log "================ BOOT START ================"
 call :log "HOST=%COMPUTERNAME% USER=%USERNAME% TS=%TS%"
 
 REM ==========================================================================
-REM [2] 磺IPv4stu-xdwlan ȣȡĬ·
+REM [2] network: wait for stu-xdwlan (campus wifi) or the default route
 REM ==========================================================================
 set "IP=none"
 set "IPSRC=none"
@@ -104,7 +104,7 @@ if "%IPSRC%"=="" set "IPSRC=none"
 call :log "NET ip=%IP% src=%IPSRC%"
 
 REM ==========================================================================
-REM [3] طغ̨ + ̽⣩
+REM [3] services: start + probe
 REM     localai : http://127.0.0.1:8188/health
 REM     gateway : http://127.0.0.1:8090/healthz
 REM     compute : http://127.0.0.1:8199/
@@ -178,19 +178,19 @@ if "!PORTUP!"=="1" (
 call :probe "http://127.0.0.1:8197/api/status" panel 10
 
 REM ==========================================================================
-REM [3.5] << ·Ͳģ壺
+REM [3.5] << set up the SSH tunnel; reads the tunnel config >>
 REM         call :portup 8000
 REM         if "!PORTUP!"=="1" (call :log "SVC xxx: already up") else (
-REM             powershell -NoProfile -Command "Start-Process -FilePath '<程序路径>' -WindowStyle Hidden"
+REM             powershell -NoProfile -Command "Start-Process -FilePath '<program path>' -WindowStyle Hidden"
 REM         )
 REM         call :probe "http://127.0.0.1:8000/health" xxx 10
-REM     ̽ʧֻ PROBE ... code=ERRӰĲ衣 >>
+REM     a failed probe only writes PROBE ... code=ERR to the log and moves on >>
 REM ==========================================================================
 
 REM ==========================================================================
-REM [4] qq-whitelist.cmdһдģܻڣ=skipped 
-REM     Լ־ %QQBOT_ROOT%\logs\qq-whitelist.log
-REM      stdout 䵽 logs\qq-whitelist.stdout.logȾ boot.log
+REM [4] qq-whitelist.cmd; if it already ran this boot, log =skipped
+REM     its own log: %QQBOT_ROOT%\logs\qq-whitelist.log
+REM     its stdout goes to logs\qq-whitelist.stdout.log so it cannot pollute boot.log
 REM ==========================================================================
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0boot-net-qq.ps1"
 call :log "--- [4] qq-whitelist ---"
@@ -206,19 +206,19 @@ if exist "%QQBOT_ROOT%\scripts\qq-whitelist.cmd" (
 )
 
 REM ==========================================================================
-REM [4.5] << Ҫ/ѾĲͬϱ建桭 >>
+REM [4.5] << download the required model files (same-named dir check) >>
 REM ==========================================================================
 
 REM ==========================================================================
-REM [4.6] ϵ Coder ģͣstrata / modelscope
+REM [4.6] resume the Coder model download: strata / modelscope
 REM
-REM   ģĿ¼ﻹûķƬ
-REM       <模型目录>\models\coder-IQ1_M\*.part
-REM       <模型目录>\models\coder-IQ1_M\*.part.chunks
-REM   Ѿܣͬһ strata.py install ڣͬһ .part
-REM   ˣû .partʲô
-REM   ߼ resume-coder.cmd ׷ӵ logs\coder-download.log
-REM   Ą̊́boot-tasks ֻ𡸵𡹣
+REM   model dir placeholder, do not create it:
+REM       <model dir>\models\coder-IQ1_M\*.part
+REM       <model dir>\models\coder-IQ1_M\*.part.chunks
+REM   check: a running strata.py install owns the same .part
+REM   if there is no .part left, nothing to do
+REM   do not start resume-coder.cmd here (it writes logs\coder-download.log)
+REM   the platform already runs it at boot; this step only reports status
 REM ==========================================================================
 call :log "--- [4.6] coder model resume ---"
 set "CODERDIR=%QQBOT_ROOT%\.models\llm\strata\models\coder-IQ1_M"
@@ -247,7 +247,7 @@ if "!HASPART!"=="0" (
 )
 
 REM ==========================================================================
-REM [5] βʱ + ܺʱ
+REM [5] finish marker + total elapsed time
 REM ==========================================================================
 set "T1="
 set "TS1="
@@ -263,7 +263,7 @@ endlocal & exit /b 0
 
 
 REM ############################################################################
-REM #  ӹ̣ɾ
+REM #  cleanup: delete the temp file
 REM ############################################################################
 
 :log
@@ -274,14 +274,14 @@ for /f "tokens=1,2" %%a in ("%date%") do (
     set "D1=%%a"
     set "D2=%%b"
 )
-REM %date% ϵͳǡ2026/11/25 containing '/' Ǹ
+REM %date% on a zh system looks like 2026/11/25 -> containing '/' (format varies)
 if defined D1 if not "%D1:/=%"=="%D1%" set "DT=%D1%"
 if not defined DT if defined D2 set "DT=%D2%"
 >>"%LOG%" echo [%DT% %time%] %~1
 exit /b 0
 
 :nap
-REM %1 = 룻ƻûп̨timeout ᱨض֧֡ Start-Sleep
+REM %1 = seconds to wait; if no timeout.exe, fall back to Start-Sleep
 if "%~1"=="" (
     powershell -NoProfile -Command "Start-Sleep -Seconds 2" >nul 2>&1
 ) else (
@@ -290,13 +290,13 @@ if "%~1"=="" (
 exit /b 0
 
 :portup
-REM %1=˿ -> PORTUP=1 Ѽ / 0 û
+REM %1 = port -> PORTUP=1 if listening / 0 if not
 set "PORTUP=0"
 for /f "delims=" %%p in ('powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort %~1 -State Listen -ErrorAction SilentlyContinue) { '1' } else { '0' }"') do set "PORTUP=%%p"
 exit /b 0
 
 :probe
-REM %1=url %2= %3=ԼΣÿʧܼ 3s
+REM %1=url  %2=name  %3=log path; retry 3s per attempt
 set "PURL=%~1"
 set "PNAME=%~2"
 set "PTRY=%~3"
@@ -309,4 +309,4 @@ for /l %%n in (1,1,%PTRY%) do (
     )
 )
 call :log "PROBE %PNAME% url=%PURL% code=!PCODE! tries=%PTRY%"
-exit /b 0
+exit /b 0

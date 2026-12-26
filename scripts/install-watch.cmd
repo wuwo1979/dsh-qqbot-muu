@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 REM Register/unregister the network watcher (HKCU Run, current user, NO admin).
 REM Usage: install-watch.cmd           -> register + start hidden watcher
 REM        install-watch.cmd remove    -> remove autostart

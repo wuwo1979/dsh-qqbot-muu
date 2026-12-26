@@ -1664,19 +1664,21 @@ export async function apply(ctx) {
         if (!t)
             return `任务不存在(可能已被清理); task_id=${fallbackId ?? '(未给)'}`;
         // 2026-09-12 token 瘦身: 逐目标明细最多列 5 个(超出只报数量), 免得一次群发 20 个目标把结果灌爆上下文
+        // 2026-12-23: 结果按 scope:peerId 取(群和私聊可能是同一个 id 域),
+        //   老任务里只有 peerId 的 key 由 targetResult 兼容读。
         const shownTargets = t.targets.slice(0, 5);
         const rows = shownTargets.map((tg) => {
-            const r = t.results[tg.peerId];
-            const who = tg.name ? `${tg.name}(${tg.peerId})` : tg.peerId;
+            const r = broadcastQueue.targetResult(t, tg);
+            const who = (tg.name ? `${tg.name}(${tg.peerId})` : tg.peerId) + (tg.scope === 'c2c' ? ' [私聊]' : '');
             if (!r)
                 return `· ${who} ⏳ 待发`;
             if (r.ok)
                 return `· ${who} ✅ message_id=${r.message_id ?? '(无)'}`;
-            return `· ${who} ❌ ${r.err ?? '失败'}(已重试 ${t.retries[tg.peerId] ?? 0} 次)`;
+            return `· ${who} ❌ ${r.err ?? '失败'}(已重试 ${broadcastQueue.targetRetries(t, tg)} 次)`;
         });
         if (t.targets.length > shownTargets.length)
             rows.push(`…还有 ${t.targets.length - shownTargets.length} 个目标(省略)`);
-        const okN = t.targets.filter((tg) => t.results[tg.peerId]?.ok).length;
+        const okN = t.targets.filter((tg) => broadcastQueue.targetResult(t, tg)?.ok).length;
         const done = t.state === 'done' || t.state === 'partial_failed' || t.state === 'cancelled';
         const head = done
             ? `群发${t.state === 'done' ? '完成' : t.state === 'cancelled' ? '已取消' : '部分失败'}: ${okN}/${t.targets.length} 成功 task_id=${t.task_id}`
@@ -1748,8 +1750,9 @@ export async function apply(ctx) {
                     return { ok: false, msg: 'recall 需要 task_id(从发送结果里拿)' };
                 const out = [];
                 for (const tg of resolved.targets) {
-                    const r = await broadcastQueue.recallTaskMessage(root, taskId, tg.peerId, ga.client);
-                    out.push(`${r.ok ? '✅ 已撤回' : '❌ 撤回失败'} ${tg.name ?? ''}(${tg.peerId})${r.err ? ' — ' + r.err : ''}`);
+                    // 带上 scope：同一个 id 既可能是群也可能是私聊，不带就撤回请求会打错路由
+                    const r = await broadcastQueue.recallTaskMessage(root, taskId, tg.peerId, ga.client, tg.scope);
+                    out.push(`${r.ok ? '✅ 已撤回' : '❌ 撤回失败'} ${tg.name ?? ''}(${tg.peerId}${tg.scope === 'c2c' ? ' 私聊' : ''})${r.err ? ' — ' + r.err : ''}`);
                 }
                 return { ok: true, msg: out.join('\n') };
             }
@@ -3113,11 +3116,13 @@ export async function apply(ctx) {
                             const recAny = sess?.rec;
                             const ga = mgr?.groupAdmin;
                             const caps = makeExtCaps({
-                                dataRoot: extRoot,
+                                dataRoot: def.name === 'operator_grant' ? sess?.ch.manager?.dataRoot : extRoot,
                                 logger: ctx.logger,
                                 appId: mgr?.config?.appId,
                                 appSecret: mgr?.config?.appSecret,
-                                owners: [...new Set([...(mgr?.config?.owners ?? []), ...(mgr?.config?.groupAdmin?.owners ?? [])].map(String).filter(Boolean))],
+                                owners: def.name === 'operator_grant'
+                                    ? (sess?.ch.manager?.config?.groupAdmin?.owners ?? []).map(String)
+                                    : [...new Set([...(mgr?.config?.owners ?? []), ...(mgr?.config?.groupAdmin?.owners ?? [])].map(String).filter(Boolean))],
                                 sender: sess?.ch.sender,
                                 replyTarget: (recAny?.replyTarget ?? sess?.rec.replyTarget),
                                 agent: recAny?.agent,

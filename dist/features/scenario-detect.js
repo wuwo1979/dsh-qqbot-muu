@@ -29,8 +29,20 @@ const LONG_MSG_CHARS = 200;
 
 /** 指令动词（用户在派活） */
 const INSTRUCTION_RE = /(帮我|帮忙|改一下|改成|写个|写一个|写个脚本|修一下|修复|跑一下|跑跑|部署|实现|加个|加上|删掉|查一下|排查|调试|报错|怎么弄|怎么改|能不能做|做一个|生成|导出|重构|提交|push|commit|install|npm |node )/i;
-/** 路径 / 文件名 */
-const PATH_RE = /(?:[A-Za-z]:[\\/][^\s，。；、！？"'）)】]+)|(?:(?:[\w.-]+[\\/]){2,}[\w-]+[\.][A-Za-z0-9]{1,6}\b)|(?:\b[\w.-]+\.(?:js|mjs|cjs|ts|tsx|json|md|py|yml|yaml|toml|txt|sh|ps1|bat|ini|log|css|html)\b)/;
+/** 路径 / 文件名
+ *  ⚠️ 2026-12-24 修：原来 `[A-Za-z]:[\\/]` 会命中 `https://` 里的 **`s://`**
+ *     （`s` 被当成盘符），于是**任何 https 分享链接都被算成本地文件路径**，
+ *     三条分享就 3×0.8=2.4 分，常被误判成任务型。现在：
+ *     ① 先剥掉 URL 再判路径（分享链接不是本地文件）；
+ *     ② 盘符分支加左边界，要求是独立 token（`D:\` 而不是 `https:` 里的 `s://`）；
+ *     ③ 文件名分支负向排除域名后缀，避免 `page.html` 这类被当成工作文件。
+ */
+const URL_RE = /\b(?:https?:\/\/|www\.)[^\s，。；、！？"'）)】<>]+/gi;
+const PATH_RE = /(?:^|(?<=[\s，。；、！？"'（(【\[：:=]))[A-Za-z]:[\\/][^\s，。；、！？"'）)】]+|(?:(?:[\w.-]+[\\/]){2,}[\w-]+[.][A-Za-z0-9]{1,6}\b)|(?:\b[\w.-]+\.(?:js|mjs|cjs|ts|tsx|json|md|py|yml|yaml|toml|txt|sh|ps1|bat|ini|log|css)\b)/;
+/** 去掉 URL，只留「像本地路径」的部分 */
+function stripUrls(text) {
+    return String(text ?? '').replace(URL_RE, ' ');
+}
 /** 代码块 / 终端痕迹 */
 const CODE_RE = /(```|^\s*[$>]\s+\S|^\s*(?:const|let|function|import|export|class|def|return)\s)/m;
 /** 闲聊痕迹（表情包、哈哈、单字回合） */
@@ -171,8 +183,8 @@ export function classifyScenario({ messages, toolCalls = 0, threshold } = {}) {
     else
         reasons.push({ key: 'long', label: '长消息(>200字)', weight: 0, hit: false, detail: '无' });
 
-    // 4) 文件名 / 路径
-    const pathMsgs = users.filter((m) => PATH_RE.test(m.text)).length;
+    // 4) 文件名 / 路径（先剥 URL：分享链接不是本地文件）
+    const pathMsgs = users.filter((m) => PATH_RE.test(stripUrls(m.text))).length;
     const pathHit = Math.min(2.4, pathMsgs * 0.8);
     if (pathMsgs > 0) {
         score += pathHit;
@@ -288,9 +300,9 @@ export function extractTaskAnchors(messages, { maxEach = 4, maxLen = 120 } = {})
                 uniqPush(todos, l);
             if (ERROR_RE.test(l))
                 uniqPush(errors, l);
-            if (PATH_RE.test(l)) {
-                const m2 = l.match(PATH_RE);
-                uniqPush(paths, m2 ? m2[0] : l);
+            if (PATH_RE.test(stripUrls(l))) {
+                const m2 = stripUrls(l).match(PATH_RE);
+                uniqPush(paths, m2 ? m2[0].trim() : l);
             }
         }
     }

@@ -103,7 +103,7 @@ print(json.dumps({'rows': out, 'problems': R.problem_checks(routing), 'auto': R.
   // 写到临时文件再跑，避免 shell 引号问题
   writeFileSync(fin, py, 'utf8')
   const input = JSON.stringify({ routing: routingOverride || cfg.routing, cloud: cfg.cloud, cases })
-  const out = execFileSync(PY, [fin], { input, encoding: 'utf8', timeout: 60000 })
+  const out = execFileSync(PY, ['-X','utf8',fin], { input, encoding: 'utf8', timeout: 60000 })
   return JSON.parse(out)
 }
 
@@ -221,7 +221,7 @@ print(json.dumps(R.backend_for_model('auto', 8, 'cloud-first', payload['routing'
 `
   const fin = join(process.env.TEMP || '.', 'qqbot-routing-cloud.py')
   writeFileSync(fin, py, 'utf8')
-  const out = JSON.parse(execFileSync(PY, [fin], {
+  const out = JSON.parse(execFileSync(PY, ['-X','utf8',fin], {
     input: JSON.stringify({ routing: cfg.routing, cloud: cloudOn }), encoding: 'utf8', timeout: 60000,
   }))
   ok('[7] 云启用时走 cloud', out[0] === 'cloud' && out[1] === 'test-cloud-model', JSON.stringify(out))

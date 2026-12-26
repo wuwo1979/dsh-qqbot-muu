@@ -184,13 +184,13 @@ export function markSession(scope, peerId) {
 }
 /** 记一条（写入当天文件） */
 /** 台账文本清理：剥掉工具调用语法（DSML 标签），这类东西进台账后被召回，模型会跟着复读 */
-function stripToolMarkup(v) {
+export function stripToolMarkup(v) {
     return String(v ?? '').replace(/<\/?[^<>]{0,48}?DSML[^<>]{0,48}?>/gu, ' ');
 }
 // 注入块（[设定]/[信条]/[听懂]/[接梗]…）不许进台账：它们进过一次，下一轮召回就会
 // 被当成“用户说过的话”再喂回模型，越滚越脏（2026-12-13 群里查到的上下文污染）。
 const INJECTED_BLOCKS = ['记忆', '信条', '设定', '印象', '旧识', '性格观察', '成长', '关系', '状态', 'B站', '学', '情绪回响', '约定', '听懂', '接梗', '看见'];
-function stripInjectedBlocks(v) {
+export function stripInjectedBlocks(v) {
     let t = String(v ?? '');
     const pair = new RegExp(`\\[(?:${INJECTED_BLOCKS.join('|')})\\][\\s\\S]*?\\[\\/(?:${INJECTED_BLOCKS.join('|')})\\]`, 'gu');
     t = t.replace(pair, ' ');

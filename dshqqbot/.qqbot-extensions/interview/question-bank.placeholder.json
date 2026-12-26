@@ -2,7 +2,7 @@
   "_说明": "占位题库：正式题库由另一条线准备，落地到 secrets/interview/question-bank.json 后自动优先读取。本文件只保证没有正式题库时流程也能跑通。",
   "version": 1,
   "rules": [
-    "本场是模拟教师面试，共四个板块：教学能力、学科专业、情景应变、自我认知。",
+    "本场是模拟教师面试，共五个板块：教学能力、学科专业、情景应变、自我认知、复试口语。",
     "每题你可以先回答，我会追问 1 到 2 层，然后给一句点评。",
     "回答尽量说具体做法；说不下去可以直接说“跳过”，我们进入下一题。"
   ],
@@ -95,6 +95,29 @@
           "probeHints": [
             "你正在用什么办法补这个短板？",
             "你怎么判断自己有没有进步？"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "oral",
+      "name": "复试口语",
+      "rubricDimension": "oral",
+      "questions": [
+        {
+          "id": "oral-1",
+          "text": "Please introduce yourself briefly, in about one minute.",
+          "probeHints": [
+            "Could you say a bit more about why you chose this major?",
+            "What would you like to do after graduation?"
+          ]
+        },
+        {
+          "id": "oral-2",
+          "text": "Why do you want to study at this university?",
+          "probeHints": [
+            "Which research direction interests you most?",
+            "Have you read any papers in this area?"
           ]
         }
       ]

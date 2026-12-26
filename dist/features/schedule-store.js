@@ -108,6 +108,8 @@ export class ScheduleStore {
     logger;
     /** 上次读到磁盘时的 mtime —— 外部(工具/手改)写了 timers.json 就据此重读 */
     _mtimeMs = 0;
+    /** 上次 load 时的任务快照 —— commit() 据此算「我改了什么」，避免整库覆盖别人的新增 */
+    _baseline = [];
     constructor(dataDir, logger) {
         this.dataDir = dataDir;
         this.logger = logger;
@@ -123,25 +125,42 @@ export class ScheduleStore {
             if (existsSync(p)) {
                 const raw = JSON.parse(readFileSync(p, 'utf8'));
                 this.jobs = Array.isArray(raw.jobs) ? raw.jobs : [];
+                // 基线快照：commit() 靠它区分「我删的」和「别人加的」
+                this._baseline = this.jobs.map(j => ({ ...j }));
                 try { this._mtimeMs = statSync(p).mtimeMs; } catch { /* 拿不到 mtime 就下次再说 */ }
             }
+            else {
+                this.jobs = [];
+                this._baseline = [];
+            }
             // 旧版工具/面板把任务写在 {dataRoot}/timers.json，调度器读的是 {dataRoot}/.qqbot/timers.json
-            // ⇒ 用工具建的任务永远不会到点。空的时候把旧文件接管过来（只接管一次，旧文件留着当备份）。
+            // ⇒ 用工具建的任务永远不会到点。空的时候把旧文件接管过来（旧文件留着当备份）。
+            //   ⚠ 执行书 v12 A：不能让旧任务在清空后被迁移逻辑**再次**导入。
+            //   所以接管过一次就在 dataDir 里留迁移标记，之后即使正式文件被清空也不再搬。
             if (!this.jobs.length && basename(this.dataDir) === '.qqbot') {
                 const legacy = join(this.dataDir, '..', FILE_NAME);
-                if (existsSync(legacy)) {
-                    const raw = JSON.parse(readFileSync(legacy, 'utf8'));
-                    const jobs = Array.isArray(raw.jobs) ? raw.jobs : [];
-                    if (jobs.length) {
-                        this.logger?.info?.(`[schedule] 接管旧任务 ${jobs.length} 条：${legacy} → ${p}`);
-                        this.jobs = jobs;
-                        this.save();
+                const stamp = join(this.dataDir, '.legacy-timers-adopted');
+                if (!existsSync(stamp) && existsSync(legacy)) {
+                    let adopted = false;
+                    try {
+                        const raw = JSON.parse(readFileSync(legacy, 'utf8'));
+                        const jobs = Array.isArray(raw.jobs) ? raw.jobs : [];
+                        if (jobs.length) {
+                            this.logger?.info?.(`[schedule] 接管旧任务 ${jobs.length} 条：${legacy} → ${p}`);
+                            this.jobs = jobs;
+                            adopted = true;
+                        }
                     }
+                    catch { /* 旧文件坏了就跳过，不阻断启动 */ }
+                    try { writeFileSync(stamp, String(Date.now()), 'utf8'); } catch { /* ignore */ }
+                    if (adopted)
+                        this.save();
                 }
             }
         }
         catch {
             this.jobs = [];
+            this._baseline = [];
         }
     }
     /**
@@ -167,16 +186,88 @@ export class ScheduleStore {
             if (!this.dirty)
                 return;
             this.dirty = false;
-            try {
-                const p = this.file();
-                const tmp = `${p}.tmp`;
-                writeFileSync(tmp, JSON.stringify({ version: 1, jobs: this.jobs }, null, 2), 'utf8');
-                renameSync(tmp, p);
-            }
-            catch (err) {
-                this.logger?.warn?.(`[schedule] save failed: ${err instanceof Error ? err.message : String(err)}`);
-            }
+            this.commit();
         }, 300);
+    }
+    /**
+     * 提交（2026-12-25 · 执行书 v12 第三优先级 A）：
+     *   以前这里直接把内存里的 this.jobs 整库写出去。问题是调度器内存可能停在旧版本：
+     *   面板 / qq_timer 刚往 timers.json 里塞了一条新任务，这边一 flush 就把它整份覆盖掉
+     *   —— 新任务凭空消失，而且**同进程就能复现**（v12 复现第 2 条）。
+     *   现在改成：写之前重读磁盘，把「相对基线（上次 load 时那一份）的差量」合并到磁盘现状上。
+     *   差量的算法按稳定键（job.id）比对：
+     *     · 基线有、现在没了   → 是我删的，从磁盘上删（别人重新加过就不删，先到先得不行就让它活着）
+     *     · 基线没有、现在有了 → 是我加的，追加进磁盘（除非磁盘已有同 id）
+     *     · 两边都有但内容变了 → 是我改的，以我的为准
+     *   别人的新增（基线里没有、我内存里也没有）原样保留 —— 这是本次修复的关键。
+     *   仍然不是数据库事务：提交窗口只有「读 → 写」几毫秒的同步段，跨进程极端并发下
+     *   依然是 last-writer-wins。要做到真正事务，得由宿主服务持有唯一写入口（见执行书 A 的推荐）。
+     */
+    commit() {
+        const p = this.file();
+        const mine = this.jobs;
+        let onDisk = null;
+        try {
+            if (existsSync(p)) {
+                const raw = JSON.parse(readFileSync(p, 'utf8'));
+                onDisk = Array.isArray(raw.jobs) ? raw.jobs : null;
+            }
+        }
+        catch {
+            // 磁盘坏了：不拿自己的内存去盖它（那会把还能救的数据抹掉），直接报错留给人工处理
+            this.dirty = true;
+            this.logger?.warn?.('[schedule] timers.json 解析失败，拒绝覆盖；本次改动没写盘');
+            return false;
+        }
+        let merged = mine;
+        if (onDisk) {
+            const base = this._baseline || [];
+            const baseById = new Map(base.map(j => [j.id, j]));
+            const mineById = new Map(mine.map(j => [j.id, j]));
+            const diskById = new Map(onDisk.map(j => [j.id, j]));
+            const sig = (j) => JSON.stringify(j);
+            const out = [];
+            // 1) 按磁盘顺序走：别人的新增保留；我改过的用我的；我删掉的剔除
+            for (const d of onDisk) {
+                const b = baseById.get(d.id);
+                const m = mineById.get(d.id);
+                if (m) {
+                    out.push(sig(m) === sig(b) ? d : m);
+                }
+                else if (b) {
+                    // 基线里有、我现在没有 = 我删的。但如果磁盘上这条已经被别人改过，就别硬删。
+                    if (sig(d) === sig(b))
+                        continue;
+                    out.push(d);
+                }
+                else {
+                    out.push(d);   // 纯别人的新增，原样留着
+                }
+            }
+            // 2) 我的新增 / 重排（磁盘上还没有的）
+            const seen = new Set(out.map(j => j.id));
+            for (const m of mine) {
+                if (seen.has(m.id))
+                    continue;
+                if (!baseById.has(m.id) || !diskById.has(m.id))
+                    out.push(m);
+            }
+            merged = out;
+        }
+        try {
+            const tmp = `${p}.tmp`;
+            writeFileSync(tmp, JSON.stringify({ version: 1, jobs: merged }, null, 2), 'utf8');
+            renameSync(tmp, p);
+            this.jobs = merged;
+            this._baseline = merged.map(j => ({ ...j }));
+            try { this._mtimeMs = statSync(p).mtimeMs; } catch { /* ignore */ }
+            return true;
+        }
+        catch (err) {
+            this.dirty = true;
+            this.logger?.warn?.(`[schedule] save failed: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
+        }
     }
     flush() {
         if (this.saveTimer) {
@@ -186,10 +277,7 @@ export class ScheduleStore {
         if (!this.dirty)
             return;
         this.dirty = false;
-        try {
-            writeFileSync(this.file(), JSON.stringify({ version: 1, jobs: this.jobs }, null, 2), 'utf8');
-        }
-        catch { /* ignore */ }
+        this.commit();
     }
     /** 新建任务; 返回 {ok, id?, error?}。kind 缺省: atTime 且无 seconds→daily, 否则 once */
     add(input) {

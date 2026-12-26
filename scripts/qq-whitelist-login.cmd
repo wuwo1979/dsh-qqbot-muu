@@ -18,7 +18,7 @@ set "PYTHONIOENCODING=utf-8"
 echo ============================================================
 echo  QQ whitelist - manual login helper
 echo  1) an Edge window opens on https://q.qq.com/#/
-echo  2) scan the QR with phone QQ (account MuU / ľ)
+echo  2) scan the QR with phone QQ (account MuU)
 echo  3) window is kept in front, screenshot every 20s, QR auto-refresh
 echo  4) after login it continues to update the IP whitelist
 echo ============================================================

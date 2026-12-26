@@ -86,19 +86,19 @@
     },
     {
       "id": "pet",
-      "name": "桌宠与外观",
+      "name": "桌宠陪伴",
       "icon": "🐋",
       "group": "companion",
       "order": 10,
       "default": true,
       "config": null,
       "surfaces": { "dock": ["games"] },
-      "desc": "大肥鱼桌宠：多形态 / 动作 / 衣服（pet-gate），后续接本地生图优化外观",
+      "desc": "桌宠陪伴：多形态 / 动作 / 皮肤（pet-gate），浮窗「🐋 陪伴」页与手机限时链接共用",
       "effect": "关掉后浮窗里桌宠卡片消失，桌宠窗口不再被拉起；衣服与动作素材保留"
     },
     {
       "id": "games",
-      "name": "小游戏陪玩",
+      "name": "小游戏",
       "icon": "🎮",
       "group": "companion",
       "order": 20,
@@ -106,7 +106,7 @@
       "config": null,
       "surfaces": { "dock": ["games"] },
       "desc": "猜数字 / 成语接龙 / 21 点 / 海龟汤 / 故事接龙…（本地裁决，零 token）",
-      "effect": "默认关；关掉后浮窗不显示对局面板，群里说「玩…」也不会开局"
+      "effect": "默认关；关掉后「🐋 陪伴」页不显示对局面板，群里说「玩…」也不会开局"
     },
     {
       "id": "alive",

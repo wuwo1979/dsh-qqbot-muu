@@ -1,6 +1,9 @@
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { resolveMsgIndex } from './msg-index.js';
 import { dataRootOf } from '../gateway/data-root.js';
+import { reviewFinalCopy } from '../features/outbound-review.js';
+import { originalMessage, discardInbound, validDelivery, confirmBatch } from '../features/catchup.js';
+import { recordSuccess, serviceRefOf } from '../features/model-recovery.js';
 import { noteThinking } from '../features/thinking-log.js';
 import { noteTurnSignals, extractInnerText, applyTurnAttitude } from '../features/four-source.js';
 import { getLastSender } from '../features/attitude.js';
@@ -34,7 +37,8 @@ export function isGateSilence(rawArgs) {
 import { parseEvent, extractTurnError, } from './events.js';
 import { feedReasoning, endReasoningTurn } from '../features/reasoning-bus.js';
 import { rewriteLocalMarkdownImages } from '../features/md-media-rewrite.js';
-import { loadTurns, saveTurns, bumpTurns } from '../features/session-rotate.js';
+import { loadTurns, saveTurns, bumpTurns, resolveContextWindow, DEFAULT_ROTATE_USED_RATIO_TASK, DEFAULT_ROTATE_USED_RATIO_CHAT, DEFAULT_ROTATE_TOKENS_TASK, DEFAULT_ROTATE_TOKENS_CHAT, ROTATE_OUTPUT_RESERVE_RATIO } from '../features/session-rotate.js';
+import { estimateAgentTokens } from '../features/contextless-trim.js';
 /** 不展示给用户的轮次错误码（底层传输/网络错误，对用户无意义，且常被重试兜住） */
 const SILENT_TURN_ERROR_CODES = new Set(['STREAM_CLOSED']);
 /** 适配主动: 同一入站消息(msg_id)最多被动回复条数(QQ 回复同一消息上限 ~4-5 条), 超出自动转主动 */
@@ -196,7 +200,7 @@ class OutboundRouter {
         // 仅真实入站(QQ 收到消息)后 5 分钟内算「最近收到消息」; 定时注入不刷新 lastInboundAt → 直接主动
         const recent = Date.now() - (record.lastInboundAt || 0) <= ADAPTIVE_RECENT_MS;
         if (!recent)
-            return { scope: rt.scope, targetId: rt.targetId };
+            return { scope: rt.scope, targetId: rt.targetId, [originalMessage]: rt.msgId };
         const key = record.sessionKey;
         let st = this.adaptiveState.get(key);
         if (!st || st.msgId !== rt.msgId) {
@@ -565,6 +569,9 @@ class OutboundRouter {
     }
     /** 轮次结束：清理 buffer，异常结束时告知用户 */
     onTurnEnd(sessionId, _record, event) {
+        const retryCatchup = _record.retryCatchup;
+        _record.retryCatchup = undefined;
+        const sawOutput = this.streamSawText.has(sessionId) || !!this.buffers.get(sessionId)?.text?.trim();
         // 2026-10-20：把"本回合有没有正文"告诉 reasoning 总线（扩展据此决定要不要转发 [汇报]）
         try {
             endReasoningTurn(sessionId, this.streamSawText.has(sessionId));
@@ -595,6 +602,32 @@ class OutboundRouter {
             finish();
         }
         const failure = extractTurnError(event.reason);
+        // 2026-12-25：路由类失败（NO_ADAPTER/模型不存在）立刻修会话模型并拉黑坏路由，
+        // 下一条消息自动走可用模型；别让每个新会话都撞同一个不存在的 provider。
+        const _routeFail = failure !== undefined
+            && /no_adapter|model_not_found|no adapter|unknown model|provider .*not found/i.test(String(failure.code ?? '') + ' ' + String(failure.message ?? ''));
+        if (_routeFail) {
+            try {
+                void Promise.resolve(this.manager?.reportModelFailure?.(_record.scope, _record.peerId ?? _record.targetId, failure))
+                    .catch(() => { /* 修复失败不影响主流程 */ });
+            }
+            catch { /* ignore */ }
+        }
+        if (silenced && !retryCatchup && _record.replyTarget?.msgId && this.config.catchup?.enabled !== false) {
+            discardInbound({dataRoot:dataRootOf(this.config),appId:this.config.appId,scope:_record.replyTarget.scope,
+                peerId:_record.replyTarget.targetId,id:_record.replyTarget.msgId,logger:this.logger});
+        }
+        // 执行书 v14 P0-B：中英文故障统一分类；鉴权/配额/配置错误不空转重排，
+        // 临时传输故障由 catchup 的持久化预算与同服务冷却限制，避免宿主已重试 5/5 后插件再循环。
+        if (retryCatchup && !silenced) {
+            const {provider,model,credentialRef} = _record.agent?.options ?? {};
+            const route = { provider,model,credentialRef };
+            try {
+                if (failure && !sawOutput) retryCatchup(failure,route);
+                else if (!failure && sawOutput) recordSuccess({dataRoot:dataRootOf(this.config),
+                    serviceRef:serviceRefOf({...route,appId:this.config.appId})});
+            } catch { this.logger.warn('[catchup] 恢复状态写入失败'); }
+        }
         // 0.1.14（用户反馈：上下文过长后开不了新会话）：
         //   ① 本回合报"上下文超长/token 超限" → 立刻换新档（旧档保留），下一轮从干净上下文开始；
         //   ② 回合数超过阈值（默认 60，可用 QQBOT_SESSION_MAX_TURNS 调）→ 同样换新档，避免无限堆积。
@@ -629,25 +662,61 @@ class OutboundRouter {
         const _errText = failure === undefined ? '' : (String(failure.code ?? '') + ' ' + String(failure.message ?? '')).toLowerCase();
         const _overflow = _errText !== '' && /context|too long|maximum|token limit|413|超长|超出/.test(_errText);
         const _maxTurns = Number(process.env.QQBOT_SESSION_MAX_TURNS || 60) || 60;
-        // 2026-11-25 提交 B：新的「带摘要会话轮换」(sessionRotate) 开着时，按轮数的兜底让位
+        // 2026-11-25 提交 B：新的「带摘要会话轮换」(sessionRotate) 开着时，这里的兜底让位
         //   （换档由 getOrCreate 的 maybeRotate 做，带摘要 + 空闲判断，避免同一回合连换两次档；
-        //    overflow 兜底仍然保留）。关着时这里用**文件里的**轮数兜底。
-        const _turnLimit = this.config.sessionRotate !== true
-            && this.config.sessionRotateByTurns !== false && _turnsNow >= _maxTurns;
+        //    overflow 兜底仍然保留）。关着时这里兜底。
+        //
+        // 2026-12-24 R2：旧写法 `_turnsNow >= _maxTurns` **单凭轮数**就换档，与「轮数/空闲/占用比/
+        //   绝对值，无一项能单独换档」直接冲突 —— 轮数到了但上下文才用了一点点，换档只会白白丢上下文。
+        //   现在轮数降为**必要条件**，另需同时满足容量侧判据之一：
+        //     · 窗口占用比（estTokens / 可用窗口）达到与 maybeRotate 同一档的阈值；
+        //     · 或估算 token 超过绝对值上限。
+        //   引擎真报超长（_overflow）仍单独放行：那是"已经撞墙"，不换就回不了话。
+        let _turnLimit = false;
+        if (this.config.sessionRotate !== true
+            && this.config.sessionRotateByTurns !== false && _turnsNow >= _maxTurns) {
+            try {
+                const _live = this.manager?.sessions?.get?.(_record.sessionKey);
+                const _agent = _live?.agent;
+                const _est = _agent ? estimateAgentTokens(_agent) : 0;
+                // 场景：看这条会话上一轮记下的 scenario（maybeRotate 写进 session-turns），
+                //   避免在出站路径里再跑一次完整判定。
+                const _st = loadTurns(_turnsRoot, _record.sessionKey);
+                const _task = String(_st?.scenario || '') === 'task';
+                const _win = resolveContextWindow(this.config, _agent);
+                const _usable = Math.max(4096, Math.round(_win.tokens * (1 - ROTATE_OUTPUT_RESERVE_RATIO)));
+                const _ratio = _task ? DEFAULT_ROTATE_USED_RATIO_TASK : DEFAULT_ROTATE_USED_RATIO_CHAT;
+                const _absLimit = _task ? DEFAULT_ROTATE_TOKENS_TASK : DEFAULT_ROTATE_TOKENS_CHAT;
+                const _used = _usable > 0 ? _est / _usable : 0;
+                _turnLimit = _used >= _ratio || _est > _absLimit;
+                if (!_turnLimit) {
+                    this.logger.debug?.(`im-qqbot: 轮数已到但不换档 key=${_record.sessionKey} turns=${_turnsNow}/${_maxTurns} est=${_est} used=${(_used * 100).toFixed(1)}%/${(_ratio * 100)}%`);
+                }
+            }
+            catch (_rotErr) {
+                // 判据算不出来时**不换**：轮数本身不足以支撑换档（R2）。宁可下轮 maybeRotate 再判。
+                this.logger.debug?.(`im-qqbot: 换档判据计算失败(本轮不换): ${_rotErr instanceof Error ? _rotErr.message : String(_rotErr)}`);
+            }
+        }
         if ((_overflow || _turnLimit) && typeof this.manager?.forceRotate === 'function') {
             const _why = _overflow ? 'context-overflow' : 'turn-limit';
             this.logger.warn?.(`im-qqbot: 换新档 key=${_record.sessionKey} turns=${_turnsNow} reason=${_why}`);
             void Promise.resolve(this.manager.forceRotate(_record.scope, _record.peerId ?? _record.targetId, _why)).catch((e) => this.logger.warn?.(`im-qqbot: 换档失败: ${e instanceof Error ? e.message : String(e)}`));
         }
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
-        if (failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
-            void this.send(_record, `⚠️ 本轮异常结束\n\`${failure.code}\`: ${failure.message}`, 'sendTurnEndError');
+        if (failure !== undefined && !retryCatchup && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
+            // Avoid exposing provider details or promising a switch before it succeeds.
+            const _msg = _routeFail ? '⚠️ 当前模型暂时不可用，请检查模型配置。' : '⚠️ 本轮异常结束，暂时未能完成回复。';
+            void this.send(_record, _msg, 'sendTurnEndError');
         }
         this.gateSilenced.delete(_record.sessionKey);
         this.logger.debug(`im-qqbot: turn/end sessionId=${sessionId}${silenced ? ' (闸门静默回合)' : ''}`);
     }
     /** 统一发送：逐条自适应目标(适配主动) + 富媒体感知分块；媒体指令([MEDIA:..]/[RECALL])被剔除，失败降级记录 */
     async send(_record, text, tag) {
+        const ticket = tag==='sendMarkdown' && _record.retryCatchup?.delivery;
+        const delivery = ticket ? {...ticket,accepted:0,missing:false} : undefined;
+        if(delivery && !validDelivery(delivery)) return;
         try {
             // 2026-10-21: 正文里的本地图 markdown 自动传 QQ、转 qqbot-media 引用（失败保留原样）
             // 2026-10-21 修：不再依赖全局 factory（managersOf() 拿不到 groupAdmin），
@@ -688,9 +757,11 @@ class OutboundRouter {
                     this.logger.debug?.('im-qqbot: style 精修失败(用原文): ' + (err instanceof Error ? err.message : String(err)));
                 }
             }
-            const outText = await rewriteLocalMarkdownImages(body, mdTarget);
+            const outText = reviewFinalCopy(await rewriteLocalMarkdownImages(body, mdTarget),
+                {channel:'qq',logger:this.logger,dataRoot:dataRootOf(this.config)}).text;
+            if (delivery && !validDelivery(delivery)) return;
             // 2026-10-21: 改写后含 qqbot-media 图片引用 → 必须走 markdown 通道(msg_type=2)，普通文本不渲染图片
-            if (outText.indexOf('qqbot-media://') >= 0) {
+            if (tag==='sendMarkdown' && !delivery && outText.indexOf('qqbot-media://') >= 0) {
                 try {
                     await this.bot.sendMarkdown(this.activeTarget(_record), outText);
                     return;
@@ -700,7 +771,8 @@ class OutboundRouter {
                 }
             }
             // 0.1.6：同样要把 target/sender/phase 传下去（0.1.5 只传到 refLookup ⇒ 扩展的补发落在 null sender 上）
-            await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), { target: _record.replyTarget, sender: this.bot, logger: this.logger, turnId: _record.sessionKey, phase: 'send' });
+            await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), { target: _record.replyTarget, sender: this.bot, logger: this.logger, turnId: _record.sessionKey, phase: 'send', delivery, nonReply:tag!=='sendMarkdown', dataRoot:dataRootOf(this.config) });
+            if (delivery?.accepted) confirmBatch({...delivery,uncertain:delivery.missing});
         }
         catch (err) {
             this.logger.error(`im-qqbot: ${tag} failed: ${err instanceof Error ? err.message : String(err)}`);

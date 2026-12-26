@@ -20,6 +20,14 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, statSy
 import { dirname, join, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+// ⚠️ 不能静态 import './selfupdate-lib.mjs'：
+//    selftest-flows-exit / entry-parity 会把 flows.mjs 单独复制进临时 repo 跑（那里没有脚本目录），
+//    静态 import 会让它们直接 ERR_MODULE_NOT_FOUND，把整个入口测试误判成红。
+//    和上面 dist/shared/paths.js 一样，动态 import + 兜底。
+let _installedRoots = null
+try {
+  _installedRoots = (await import('./selfupdate-lib.mjs')).installedRoots
+} catch { /* 临时 repo / 缺脚本：下面会跳过副本检查 */ }
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 // 2026-12-22（P2）：以前写死作者机的 Anaconda。现在与 dist/shared/paths.js 共用同一套探测：
@@ -111,17 +119,15 @@ function doctor() {
 
   // 5) DSH 所有 profile 的安装副本：版本必须等于仓库版本、模型注册表不能空
   //    （2026-12-14 实测：运行的是 desktop，sync 却只覆盖了 web，副本停在 0.1.18）
-  const profilesRoot = join(process.env.APPDATA || '', 'dsh-desktop', 'harness', 'profiles')
+  //    路径解析统一走 selfupdate-lib.installedRoots()：
+  //    不写死发行版目录名（dsh-desktop / .dsh / DSH_HOME 都认），
+  //    也不把没人指向的残留副本算进来（否则会永远红着，最后没人看这条）。
   const repoVersion = String(readJson(join(ROOT, 'package.json'))?.version || '')
-  const copies = []
+  let copies = []
   try {
-    for (const name of readdirSync(profilesRoot)) {
-      const pnpm = join(profilesRoot, name, 'node_modules', '.pnpm')
-      if (!existsSync(pnpm)) continue
-      for (const hit of readdirSync(pnpm).filter((x) => x.startsWith('dsh-qqbot-muu@'))) {
-        copies.push({ profile: name, hit, dir: join(pnpm, hit, 'node_modules', 'dsh-qqbot-muu') })
-      }
-    }
+    copies = _installedRoots ? _installedRoots()
+      .filter((r) => r.linked !== false)
+      .map((r) => ({ profile: r.profileName, dir: join(r.root, r.pkgName), label: r.profileName })) : []
   } catch { /* 没有 profiles 就跳过 */ }
   if (!copies.length) ok('安装副本', true, '没检测到 DSH 插件副本（可能不是本机运行）')
   for (const c of copies) {
@@ -130,7 +136,7 @@ function doctor() {
     const st = existsSync(copyReg) ? statSync(copyReg) : null
     const cj = st ? readJson(copyReg) : null
     const cn = (cj && Array.isArray(cj.models)) ? cj.models.length : 0
-    ok(`安装副本 ${c.profile}/${c.hit.slice('dsh-qqbot-muu@'.length, 'dsh-qqbot-muu@'.length + 8)}`,
+    ok(`安装副本 ${c.label}`,
       copyVer === repoVersion && cn > 0,
       `v${copyVer || '?'}${copyVer === repoVersion ? '' : '（仓库 v' + repoVersion + '，跑 node scripts/sync-plugin-copies.mjs）'} · ${st ? cn + ' 个模型' : '缺 models.registry.json'}`)
   }
@@ -268,14 +274,37 @@ const SUITES = [
   // core
   { file: 'selftest-queue-meme.mjs',           group: 'core',    note: '排队/去重/合并/梗信号/风格/违禁词' },
   { file: 'selftest-safety.mjs',               group: 'core',    note: '伤人话识别与出站闸' },
+  { file: 'selftest-relationship-review.mjs',  group: 'core',    note: '称呼、关系断言、行为指派及中性改写' },
+  { file: 'selftest-relationship-review-v12.mjs', group: 'core', note: '引号/否定/条件/转述/跨逗号/@/谐音与误判漏判统计、设置页预览' },
+  { file: 'selftest-operator-grants.mjs',      group: 'core',    note: '运营者预授权、撤销、过期、账号和用途隔离' },
+  { file: 'selftest-operator-grants-hardening.mjs', group: 'core', note: '撤销墓碑、会签版本、CAS 防覆盖与多机器人消费端隔离' },
+  { file: 'selftest-operator-grants-ui.mjs',      group: 'core',    note: '设置页委托管理：宿主认证、分栏、脱敏审计与申请-only' },
+  { file: 'selftest-delivery-lifecycle.mjs',   group: 'core',    note: '投递意图幂等、写盘协调、热挂载生命周期' },
+  { file: 'selftest-review-binding.mjs',       group: 'core',    note: '复盘身份绑定：不透明 ref、token 不进 URL、本人目标核验' },
+  { file: 'selftest-recovery-v15.mjs', group: 'core', note: '补答回执隔离、故障分类和真实流式审查' },
+  { file: 'selftest-v14-reliability.mjs',      group: 'core',    note: 'v14 断线续答、批次结案、模型恢复、全渠道最终稿与待核对入口' },
+  { file: 'selftest-model-route-guard.mjs',    group: 'core',    note: '模型路由护栏：不存在的 provider/model 自动回退、坏 override 修复与运行期 NO_ADAPTER 修复' },
+  { file: 'selftest-face-chat.mjs',            group: 'core',    note: '面对面闲聊与潮汐入口：token、内存历史、近期消息默认关、模块闸与陪伴页入口' },
+  { file: 'selftest-companion-open.mjs',       group: 'core',    note: '陪伴统一入口与手机远程打开：令牌/吊销/白名单/命令权限/真实面板/浮窗文案' },
   { file: 'selftest-session-continuity.mjs',   group: 'core',    note: '会话隔离/补历史' },
   { file: 'selftest-session-title.mjs',        group: 'core',    note: '昵称解析/会话标题' },
   { file: 'selftest-lifecycle.mjs',            group: 'core',    note: '看门狗/timer 释放/turn 记账' },
+  { file: 'selftest-catchup-recovery.mjs',     group: 'core',    note: 'QQ 积压合并、补答回执、账号隔离与失败重试' },
   { file: 'selftest-ui-contract.mjs',          group: 'core',    note: '浮窗契约（版本/硬件/聊天页）' },
   { file: 'selftest-chat-parse.mjs',           group: 'core',    note: '历史打包与气泡拆分' },
   { file: 'selftest-bot-attribution.mjs',      group: 'core',    note: '多机器人：自己的回声/别的机器人/群成员账归属' },
+  // 2026-12-22（A4）：电源链路。守四件事：
+  //   ① 脚本编码规则（.ps1 含中文必须带 BOM，批处理必须纯 ASCII）—— 无 BOM 的中文 ps1
+  //      在 PS5.1/cp936 下会解析失败，23:20 的提醒在弹出前就死了，用户只看到「没提醒」；
+  //   ② 用真实 PS5.1 Parser::ParseFile 解析 sleep-reminder / sleep-choice，必须 0 错；
+  //   ③ 「今晚不关电脑」决策表：提前选/临执行撤销/重复触发/跨日恢复/过期标记/损坏内容；
+  //   ④ 真跑 sleep-2325.cmd（shutdown 换成 PATH 前置的计数器替身）：跳过时必须 0 次动作。
+  //      这一条必须真跑 cmd —— 曾经 :setfield 多拼一个 '=' 让所有分支落到 UNKNOWN，
+  //      纯函数测试全绿、实机却永远不休眠。
+  { file: 'selftest-power.mjs',                group: 'core',    note: '电源链路（编码/PS5.1解析/今晚不关决策/23:25执行器/任务XML）' },
   // local
   { file: 'selftest-local-models.mjs',         group: 'local',   note: '本地模型能力层（假后端）' },
+  { file: 'selftest-wake-context.mjs',         group: 'local',   note: '代理上下文受本地引擎配置约束（隔离目录）' },
   { file: 'selftest-local-pipeline.mjs',       group: 'local',   note: '视觉链路/本地代答/打标' },
   // 2026-12-19：模型名解析（Q1）。全离线（假上游 + 临时登记表），所以放 local 组而不是 models 组
   // —— models 组那条要真打 11434，CI 里跑不了。
@@ -359,6 +388,18 @@ const SUITES = [
   { file: 'selftest-game-gate.mjs',            group: 'local',   note: '小游戏开关：关后零回复零截断、工具明确 disabled、保留收摊清理路径' },
   // 2026-12-20 U1-PET：桌宠关掉后 8 条路由仍有 5 个写动作放行、卸载不清路由、自校正定时器取消不掉
   { file: 'selftest-pet-gate.mjs',             group: 'local',   note: '桌宠开关：8 路由闸门矩阵/卸载真归还/重挂不叠加/关态不吐熟悉度与凭据' },
+  // 2026-12-24：面试入口全链。三处入口（QQ /面试、设置页按钮、浮窗按钮）共用一个开关
+  // {dataRoot}/.qqbot/modules.state.json:{interview:bool}；守：开关语义、关态拒绝开场、
+  // 开态 QQ 命令链路完整、/下一题 在 asking/followup 阶段真推进（proceed 空操作回归锁）、
+  // 五个板块含复试口语 oral 都能抽到并打分、浮窗按钮走具名窗口 qqbot-interview 不重复开窗。
+  { file: 'selftest-interview-entry.mjs',      group: 'local',   note: '面试入口：开关语义/关态拒绝/命令链路/下一题真推进/五板块含口语/浮窗具名窗口' },
+  // 2026-12-24（v9 / R0-A）：桌宠形态全链。从 docs/复核样例-v8.mjs 转正，并补了**不带 force**
+  // 的端点回归 —— 本轮「本机 pet 起不来」的真根因就是 parseHelperEndpoint 里 `_ep.fileMtime`
+  // 在 _ep 为 null 时抛 TypeError 被 catch 吞掉，只有 resolveEndpoint(true) 能成功；把 `?.`
+  // 改回去这条会直接红（实测过）。另守：全关后能重开、关不干净/切不过去/无权限都不许报成功、
+  // 偏好只写设置目录且存不住要如实回报、宿主换端口跟上、token 打码报 no-auth、
+  // 8 条路由只挂一次（inject 与 webServer 两条并行路径曾挂成 16 条）、关模块不加菜单、卸载后迟到回调不复活。
+  { file: 'selftest-pet-forms.mjs',            group: 'local',   note: '桌宠形态全链：端点发现(含不带force)/显隐/切换/偏好落盘/路由只挂一次' },
   // 2026-12-20 U1-STORE：开关存储本身不可信 —— 读不到就放行、非法值当关闭、
   // 写失败照样报成功、错误信息泄绝对路径、POST 丢账号。
   { file: 'selftest-store.mjs',                group: 'local',   note: '开关存储：fail-closed/fail-closed 不牵连聊天/非法值 400 且零字节写入/原子替换+rename 失败不残留/失败回磁盘真值/错误码脱敏/两个 POST 的 ns 归属' },
@@ -426,6 +467,11 @@ const SUITES = [
   //   S4 --profile singing --mix-config 真的传进 demo_pipeline（正则搜源码证明不了）；
   //   S5 短试听 --max-seconds 真传、且吃同一套混音；S6 探时长日志按 pid 分开。
   { file: 'selftest-sing-pipeline.mjs',        group: 'local',   note: '唱歌流水线：裁段同进同退/混音参数表真接线/短试听参数/任务日志隔离' },
+  // 2026-12-23：群发队列的两个真 bug —— 撤回窗口按每条自己的 sent_at 算（以前拿整批 done_at，
+  //   批量发慢一点就把窗口内的消息判成超时）；任务库损坏时明确报错且不许被空库覆盖
+  //   （以前 catch 成空库，下一次写就把已确认队列整批抹掉，全程无报错）。两条都做过变异验证。
+  { file: 'selftest-broadcast.mjs',            group: 'local',   note: '群发队列：撤回按每条 sent_at 不许拿 done_at 冒充/损坏库必须报错且不被空库覆盖/群私聊同 id 不串账/取消不复活' },
+  { file: 'selftest-selfupdate.mjs',          group: 'core',    note: '自更新安全网：副本落后检测/版本三态不许把磁盘版本当运行版本/假升级识别' },
   // 2026-12-21 P1-c/P1-d/P1-f：**打真包**再扫包里的东西——不是读仓库。
   //   selftest-portable 判的是"files 白名单写没写全"（静态），这里判的是"npm pack 出来的 tarball
   //   里到底有没有 __pycache__、有没有把打包机盘符写进代码、JSON 带不带 BOM、
@@ -445,8 +491,13 @@ const SUITES = [
   { file: 'selftest-privacy-owners.mjs',       group: 'privacy', note: '主人/特别关心/陌生人可视性' },
   // style
   { file: 'selftest-rotate-style.mjs',         group: 'style',   note: '削腔 A/B/C' },
+  { file: 'selftest-rotate-threshold.mjs',     group: 'core',    note: 'R2 轮换阈值按窗口占用比，含 131072 vs 32768 反例' },
+  { file: 'selftest-scenario-share.mjs',       group: 'core',    note: 'C 分享链接不得算本地路径（https 的 s:// 被当盘符）' },
   { file: 'selftest-style-refine.mjs',         group: 'style',   note: '风格精修（固定 now/rng）' },
   { file: 'selftest-draw-chinese.mjs',         group: 'style',   note: '中文文字档位判定' },
+  { file: 'selftest-selfupdate-sync.mjs',      group: 'core',    note: 'B 段更新/同步的假绿陷阱：checked=0 报同步、实体直装被当残留、扩展依赖热更' },
+  { file: 'selftest-outbound-turnlimit.mjs',   group: 'core',    note: 'R2 第二条换档入口：轮数只是必要条件，还要过占用比/绝对值；判据算不出来时不换' },
+  { file: 'selftest-module-gate.mjs',          group: 'core',    note: '模块清单层级（真实 dataRoot 下也要能找到），层数少一层会变成 registry-missing 保守拒绝' },
 ]
 
 function selftest(argv) {

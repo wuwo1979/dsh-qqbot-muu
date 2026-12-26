@@ -3,24 +3,31 @@ setlocal EnableExtensions
 chcp 936 >nul
 
 REM ############################################################################
-REM #  resume-coder.cmd  ——  断点续传 Coder 模型（strata / modelscope）
+REM #  resume-coder.cmd -- resume an interrupted Coder model download
+REM #                       (strata / modelscope)
 REM #
-REM #  谁调用：boot-tasks.cmd 的 [4.6] 分区（开机/唤醒时，发现 .part 才调）
-REM #  也可以手动跑：scripts\resume-coder.cmd
+REM #  Who calls it: the [4.6] section of boot-tasks.cmd, on boot/wake and only
+REM #  when a .part file is present. Safe to run by hand too:
+REM #      scripts\resume-coder.cmd
 REM #
-REM #  为什么单独一个 .cmd：strata.cmd 自己会重新解析 Python，
-REM #  直接 Start-Process 它拿不到「追加日志」的行为，这里用 cmd 重定向 >> 追加。
+REM #  Why this is a separate .cmd instead of Start-Process on strata.cmd:
+REM #  strata.cmd re-resolves Python on its own, and Start-Process gives us no
+REM #  way to append its output -- this file just uses cmd >> redirection.
 REM #
-REM #  日志：<仓库根>\logs\coder-download.log（追加，不覆盖）
+REM #  Log: <repo root>\logs\coder-download.log (appended, never truncated)
 REM #
-REM #  2026-12-19：所有路径改成从本文件位置推（%~dp0..），不再写死作者机的盘符和用户名。
-REM #  换台机器 / 换用户名都不用改这个文件。
+REM #  2026-12-19: every path is derived from this file's own location (%~dp0..)
+REM #  instead of the author machine's drive letter and user name, so another
+REM #  machine or another user needs no edit here.
+REM #
+REM #  ASCII only: cmd.exe reads this file in the console codepage, so a
+REM #  non-ASCII byte in a REM line can swallow the line after it.
 REM ############################################################################
 
 set "REPO=%~dp0.."
 for %%I in ("%REPO%") do set "REPO=%%~fI"
 
-REM strata.cmd：优先 STRATA 环境变量，其次本机常见安装位置，最后交给 PATH
+REM strata.cmd: STRATA env var first, then the usual per-user install, then PATH
 if not defined STRATA (
     for /d %%V in ("%LOCALAPPDATA%\Strata\components\control\*") do set "STRATA=%%~fV\bin\strata.cmd"
 )

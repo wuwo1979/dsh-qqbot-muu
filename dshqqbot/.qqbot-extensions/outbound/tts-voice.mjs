@@ -274,9 +274,11 @@ export async function onOutbound(ctx, next) {
   return;
 }
 
-/** 工具/调试用：立刻念一句（不看出站链） */
+/** 工具/调试用：立刻念一句（不看出站链，但必须过统一最终稿审查） */
 export async function speakNow(text, opts = {}) {
   const dataRoot = opts.dataRoot || dataRootOf(null);
   const cfg = { ...loadCfg(dataRoot), ...(opts.cfg || {}) };
-  return synthesize(String(text || ''), ttsOpts(cfg, dataRoot));
+  const { reviewFinalCopy } = await import('../lib/final-copy.mjs');
+  const final = reviewFinalCopy(text, { ...opts.ctx, dataRoot, channel: 'tts', target: opts.target });
+  return synthesize(final.text, ttsOpts(cfg, dataRoot));
 }

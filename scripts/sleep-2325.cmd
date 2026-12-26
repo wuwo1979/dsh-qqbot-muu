@@ -1,98 +1,135 @@
 @echo off
 REM ============================================================
-REM  23:25 ʱߣS4 hibernate
-REM  ƻQQSleep2325ÿ 23:25=ǰû InteractiveToken
-REM  Exception: no hibernate on Fri(5)/Sat(6) -- dorm keeps power on weekend nights.
+REM  23:25 hibernate into S4.
+REM  Scheduled task: QQSleep2325, daily 23:25, runs as the logged-on
+REM  user (InteractiveToken) so shutdown /h sees the user session.
 REM
-REM  Ϊʲô shutdown /h  /s
-REM    /s  S5 ȫػS5 ֻ 5VSBWindows ĻѶʱ
-REM    WakeToRun / powercfg /waketimersᱻִУֻܿ
-REM    BIOS  RTC ӿ BIOS  alarm ûϵͳġ
-REM     S4 ߣڴ澵д hiberfil.sysԴȻš
-REM    ACPI ĻѶʱܰѻ07:30  QQBootWake 
-REM    Լѹܿ
+REM  Why hibernate instead of shutdown:
+REM    /s -> S5. In S5 only 5VSB survives, and a WakeToRun timer that
+REM    fires a few seconds before the box reaches S5 never runs.
+REM    A BIOS RTC alarm is the only way out of S5 and most dorm boards
+REM    have no such alarm wired. S4 writes RAM to hiberfil.sys, so the
+REM    ACPI wake timer survives and 07:30 QQBootWake still fires.
 REM
-REM  ǰ install-schedule-tasks.ps1 һΣ
-REM    powercfg /hibernate on      ->  C:\hiberfil.sys/h ſ
-REM    powercfg RTCWAKE = 1        -> Ѷʱ磩
+REM  Prerequisites (install-schedule-tasks.ps1 sets both):
+REM    powercfg /hibernate on      -> creates hiberfil.sys
+REM    powercfg RTCWAKE = 1        -> wake timers enabled
 REM
-REM  ˳룺0 S4 ֮űβһܲ
+REM  All decisions live in scripts\sleep-choice.ps1 (single source of
+REM  truth). This file only runs it and acts on the answer, so the
+REM  23:20 reminder, the skip button and this script cannot disagree.
+REM
+REM  ASCII only on purpose: log lines used to be garbled under cp936.
 REM ============================================================
-setlocal
+setlocal DisableDelayedExpansion
 REM 2026-12-19: repo root derived from this file's location (no author-machine drive letter)
 if not defined QQBOT_ROOT for %%I in ("%~dp0..") do set "QQBOT_ROOT=%%~fI"
 
 set "LOG=%QQBOT_ROOT%\logs\sleep.log"
 if not exist "%QQBOT_ROOT%\logs" mkdir "%QQBOT_ROOT%\logs" >nul 2>&1
 
-call :log "================ SLEEP 23:25 begin ================"
-call :log "host=%COMPUTERNAME% user=%USERNAME%"
-REM ---- one-night skip flag (2026-12-16) -----------------------------------
-REM  The 23:20 reminder window has a "skip tonight" button; it writes
-REM  %QQBOT_ROOT%\data\sleep-skip-tonight.flag whose content is yyyy-MM-dd.
-REM  Only a flag whose date equals today skips tonight; the flag is deleted
-REM  once consumed, so tomorrow's 23:25 hibernate behaves as usual.
-set "SKIPFLAG=%QQBOT_ROOT%\data\sleep-skip-tonight.flag"
-if not exist "%SKIPFLAG%" goto :skip_check_done
-set "TODAY="
-for /f "usebackq delims=" %%d in (`powershell -NoProfile -Command "(Get-Date).ToString('yyyy-MM-dd')"`) do set "TODAY=%%d"
-set "FLAGDATE="
-set /p FLAGDATE=<"%SKIPFLAG%"
-if not "%FLAGDATE%"=="%TODAY%" goto :skip_flag_stale
-call :log "SKIP: user chose skip tonight at 23:20 reminder (flag=%FLAGDATE%)"
-del "%SKIPFLAG%" >nul 2>&1
-call :log "================ SLEEP 23:25 skip ================"
+set "TMPBASE=%TEMP%\qqbot-sleep-%RANDOM%%RANDOM%"
+set "RAWJSON=%TMPBASE%.json"
+set "FLAT=%TMPBASE%.kv"
+
+>>"%LOG%" echo [%date% %time%] ================ SLEEP 23:25 begin ================
+>>"%LOG%" echo [%date% %time%] host=%COMPUTERNAME% user=%USERNAME%
+
+REM ---- stage 1: ask sleep-choice.ps1 for the decision ------------------
+REM  Its stdout is one line of JSON, redirected by cmd into UTF-16LE.
+REM  Never parse that here: cmd sees NUL bytes. Stage 2 converts it.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%QQBOT_ROOT%\scripts\sleep-choice.ps1" -Action decide -Root "%QQBOT_ROOT%" >"%RAWJSON%" 2>&1
+set "RC=%errorlevel%"
+if not "%RC%"=="0" goto :decide_failed
+
+REM ---- stage 2: flatten the JSON into KEY=VALUE lines ------------------
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $o = Get-Content -Raw -LiteralPath '%RAWJSON%' | ConvertFrom-Json } catch { exit 9 }; $o.PSObject.Properties | ForEach-Object { if ($_.Name -eq 'decision' -or $_.Name -eq 'reason') { $_.Name.ToUpper() + '=' + $_.Value } }; 'DEBUG=hour=' + $o.hour + ' dow=' + $o.dow + ' today=' + $o.today + ' skipDate=[' + $o.skipDate + '] stale=' + $o.staleFlag" >"%FLAT%" 2>&1
+set "PRC=%errorlevel%"
+if not "%PRC%"=="0" goto :parse_failed
+
+set "DECISION="
+set "REASON="
+set "DEBUG="
+REM  Delayed expansion stays off: :setfield matches keys literally, so a
+REM  value containing ! or % survives. `call` is required because :setfield
+REM  runs in this same cmd instance and must be able to set variables.
+for /f "usebackq tokens=1,* delims==" %%a in ("%FLAT%") do call :setfield "%%a" "%%b"
+if exist "%RAWJSON%" del "%RAWJSON%" >nul 2>&1
+if exist "%FLAT%" del "%FLAT%" >nul 2>&1
+
+if not defined DECISION goto :parse_failed
+
+>>"%LOG%" echo [%date% %time%] decision=%DECISION% %DEBUG%
+
+if "%DECISION%"=="act-hibernate" goto :do_sleep
+REM  Every skip keeps the machine awake. An unrecognised value is logged
+REM  loudly: it means this file and sleep-choice.ps1 drifted apart.
+if "%DECISION%"=="skip-user" goto :report_skip
+if "%DECISION%"=="skip-weekend" goto :report_skip
+if "%DECISION%"=="skip-out-of-window" goto :report_skip
+if "%DECISION%"=="skip-allow-anytime-off" goto :report_skip
+if "%DECISION%"=="skip-clock-error" goto :report_skip
+>>"%LOG%" echo [%date% %time%] UNKNOWN decision=%DECISION% -- keeping the machine awake
+>>"%LOG%" echo [%date% %time%] ================ SLEEP 23:25 unknown ================
+endlocal & exit /b 1
+
+:report_skip
+>>"%LOG%" echo [%date% %time%] SKIP: %REASON%
+>>"%LOG%" echo [%date% %time%] ================ SLEEP 23:25 skip ================
 endlocal & exit /b 0
-:skip_flag_stale
-call :log "stale skip flag ignored and removed (flag=%FLAGDATE% today=%TODAY%)"
-del "%SKIPFLAG%" >nul 2>&1
-:skip_check_done
-REM ---- ʱ䴰2026-11-26 ----------------------------------
-REM   StartWhenAvailable=true ʱ 23:25 ´οܣ
-REM  ûϿͻᱻֱߵĿӣ
-REM  ֻ 23 ִУҪֶԾͽ %QQBOT_ROOT%\data\sleep-allow-anytime.flag
-REM ---- weekend skip (2026-11-27): no hibernate on Fri/Sat nights --------------
-REM  Dorm power stays on Fri/Sat; keep the box awake for long model jobs.
-REM  Sun..Thu unchanged: 23:25 -> S4, 07:30 QQBootWake.
-set "HH="
-set "DOW="
-set "HD="
-for /f "usebackq delims=" %%t in (`powershell -NoProfile -Command "$d=Get-Date; '{0} {1}' -f $d.Hour,[int]$d.DayOfWeek"`) do set "HD=%%t"
-for /f "tokens=1,2 delims= " %%h in ("%HD%") do (
-    set "HH=%%h"
-    set "DOW=%%i"
-)
-call :log "hour=%HH% dow=%DOW% (0=Sun 5=Fri 6=Sat) allowed=23, skip=5/6"
-if exist "%QQBOT_ROOT%\data\sleep-allow-anytime.flag" (
-    call :log "override flag present -> ignore time window"
-    goto :do_sleep
-)
-if "%DOW%"=="5" (
-    call :log "SKIP weekend: ᲻ϵ磬Զ"
-    call :log "================ SLEEP 23:25 skip ================"
-    endlocal & exit /b 0
-)
-if "%DOW%"=="6" (
-    call :log "SKIP weekend: ᲻ϵ磬Զ"
-    call :log "================ SLEEP 23:25 skip ================"
-    endlocal & exit /b 0
-)
-if "%HH%"=="23" goto :do_sleep
-call :log "SKIP out-of-window:  23 㣬ܾߣֹܰѰߵ"
-call :log "================ SLEEP 23:25 skip ================"
-endlocal & exit /b 0
+
+:decide_failed
+>>"%LOG%" echo [%date% %time%] decision-failed rc=%RC% -- refusing to hibernate blindly
+if exist "%RAWJSON%" type "%RAWJSON%" >>"%LOG%" 2>nul
+if exist "%RAWJSON%" del "%RAWJSON%" >nul 2>&1
+>>"%LOG%" echo [%date% %time%] ================ SLEEP 23:25 error rc=%RC% ================
+endlocal & exit /b %RC%
+
+:parse_failed
+>>"%LOG%" echo [%date% %time%] parse-error rc=%PRC% -- no usable decision, keeping the machine awake
+if exist "%FLAT%" type "%FLAT%" >>"%LOG%" 2>nul
+if exist "%RAWJSON%" del "%RAWJSON%" >nul 2>&1
+if exist "%FLAT%" del "%FLAT%" >nul 2>&1
+>>"%LOG%" echo [%date% %time%] ================ SLEEP 23:25 error rc=1 ================
+endlocal & exit /b 1
 
 :do_sleep
-call :log "action=shutdown /h /f  (S4 hibernate; wake timer QQBootWake 07:30)"
-
-REM ־ߣ S4 ֮вһд꣬
-call :log "requesting hibernate now"
-shutdown /h /f
+>>"%LOG%" echo [%date% %time%] action=shutdown /h /f (S4 hibernate; wake timer QQBootWake 07:30)
+>>"%LOG%" echo [%date% %time%] requesting hibernate now
+REM  `call` is mandatory: an external command run without it makes cmd
+REM  abandon the rest of the batch file once the process exits, which is
+REM  how rc used to vanish and hibernate failures went unlogged.
+call shutdown /h /f
 set "RC=%errorlevel%"
-call :log "shutdown /h returned rc=%RC%"
-call :log "================ SLEEP 23:25 end ================"
+>>"%LOG%" echo [%date% %time%] shutdown /h returned rc=%RC%
+if not "%RC%"=="0" >>"%LOG%" echo [%date% %time%] hibernate FAILED rc=%RC% -- machine stays awake
+if not "%RC%"=="0" goto :sleep_failed
+>>"%LOG%" echo [%date% %time%] ================ SLEEP 23:25 end ================
 endlocal & exit /b 0
 
-:log
->>"%LOG%" echo [%date% %time%] %~1
+:sleep_failed
+>>"%LOG%" echo [%date% %time%] ================ SLEEP 23:25 error rc=%RC% ================
+endlocal & exit /b %RC%
+
+REM ---- helpers ---------------------------------------------------------
+REM  for /f already split the line on the first "=" via "tokens=1,* delims==",
+REM  so %~1 is the key and %~2 is the value verbatim. Do NOT re-join them with
+REM  "%~1=%~2": that reintroduces the "=" into %KV%, and the ":*KEY=" substring
+REM  trim then yields "=skip-user" (leading '='), which never matches the
+REM  decision names below -- every run fell through to UNKNOWN and never slept.
+REM  %~2 does strip surrounding quotes; the decide output quotes every value
+REM  precisely so this is safe.
+:setfield
+if /I "%~1"=="DECISION" goto :sf_decision
+if /I "%~1"=="REASON" goto :sf_reason
+if /I "%~1"=="DEBUG" goto :sf_debug
+exit /b 0
+:sf_decision
+set "DECISION=%~2"
+exit /b 0
+:sf_reason
+set "REASON=%~2"
+exit /b 0
+:sf_debug
+set "DEBUG=%~2"
 exit /b 0

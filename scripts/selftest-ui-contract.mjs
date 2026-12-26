@@ -53,10 +53,16 @@ await ok('浮窗渲染 CPU/GPU 温度、GPU 功耗/利用率、整机功耗', ()
 });
 
 console.log('[3] 安装副本：同步所有 profile，不只软链指向的那一份');
-await ok('sync-plugin-copies 遍历 .pnpm 全部副本且不只按 realpath 返回', () => {
+await ok('sync-plugin-copies 用 installedRoots 发现副本，且不写死发行版目录', () => {
   const src = read('../scripts/sync-plugin-copies.mjs');
-  assert.match(src, /for \(const hit of readdirSync\(pnpm\)/);
-  assert.match(src, /return \[\.\.\.new Set\(out/);
+  // 语义：副本清单来自 selfupdate-lib.installedRoots()（跨 profile、跨 DSH 家目录、realpath 去重）
+  assert.match(src, /installedRoots/);
+  // 语义：--check 与写同步同源，不许各维护一份（原来就是两处各自遍历才漂移的）
+  assert.match(src, /targetRoots\(PAIRS\)/);
+  // 语义：没人指向的残留副本不参与落后判定
+  assert.match(src, /linked !== false/);
+  // 反向：不许再写死 Desktop 发行版目录名（换 DSH_HOME / ~/.dsh 会直接找不到副本）
+  assert.doesNotMatch(src, /['"]dsh-desktop['"]/);
 });
 
 console.log('[4] 浮窗聊天页回归');

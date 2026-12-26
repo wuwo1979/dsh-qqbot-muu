@@ -18,10 +18,11 @@
  * 群聊前置解析 cmdMap + SDK slash 都覆盖 → /命令 重启后即用(宿主有 /bot-restart 一键重启)。
  * 热刷(不重启)留给 P4.2 dock 管理 UI。
  */
-import { readdirSync, statSync, existsSync, mkdirSync, copyFileSync } from 'node:fs';
+import { readdirSync, statSync, existsSync, mkdirSync, copyFileSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { absCwdOf } from '../util/abs-path.js';
 import { scanExtFiles } from './ext-packs.js';
-import { join, extname } from 'node:path';
+import { join, extname, dirname, basename, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 /** 扩展命令目录名(相对 cwd) */
 export const EXT_COMMANDS_SUBDIR = join('.qqbot-extensions', 'commands');
@@ -50,6 +51,12 @@ const ALLOWED_EXT = new Set(['.js', '.mjs', '.cjs']);
  * Node 的 ESM 模块注册表(ModuleMap)对每个 URL 永久强引用, 旧模块实例无法被 GC ——
  * 长时间运行(每次消息 mount / hotReload)会持续吃内存直至 OOM。
  * 改为按 mtime: 文件未改动 → URL 相同 → 复用缓存模块; 改动后自动加载新版本。
+ *
+ * 2026-12-24 补充: 只用**入口文件**的 mtime 不够, 有两个漏判:
+ *   ① 只改入口依赖的 lib/*.mjs, 入口 mtime 不变 → 仍命中旧缓存, 读到旧逻辑;
+ *   ② 用相同 mtime 替换入口(打包/解压/git checkout 常见) → 内容变了却仍命中旧缓存。
+ * 因此版本号改为 **内容指纹**: 入口 + 它所在的扩展树里被 import 到的本地文件一起算哈希。
+ * 关键: 内容没变时哈希完全稳定 → URL 不再无限增殖, 不会退回 OOM 老路。
  */
 function fileVersion(p) {
     try {
@@ -58,6 +65,152 @@ function fileVersion(p) {
     catch {
         return String(Date.now());
     }
+}
+/** 读文件内容哈希(失败返回 null) */
+function sha1Of(p) {
+    try {
+        return createHash('sha1').update(readFileSync(p)).digest('hex');
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * 从入口源码里提取相对 import/require 目标(只做静态字符串匹配, 解析失败不影响加载)。
+ * 不引第三方解析器: 扩展是我们自己写的, 相对导入就是 `from './x.mjs'` 这几种写法。
+ */
+function localSpecifiers(src) {
+    const out = new Set();
+    const re = /(?:from\s*|import\s*\(\s*|require\s*\(\s*)['"](\.[^'"]+)['"]/g;
+    let m;
+    while ((m = re.exec(src))) out.add(m[1]);
+    return out;
+}
+const _treeVerCache = new Map();
+/**
+ * 依赖文件路径(小写) → 内容哈希。
+ *
+ * 为什么要它: 光把**入口**的 URL 加上内容指纹还不够。Node 的 ESM 解析器对
+ * 入口 `import '../lib/shared.mjs'` 会按**依赖自己的 URL**(不带我们的 query)去缓存 ——
+ * 所以入口换了 key, 依赖仍是旧实例, 改了 lib 依旧读到旧逻辑。
+ * 这里登记树的依赖哈希, 由 registerDepLoader() 在解析时把 `?v=<该依赖自身的哈希>`
+ * 注入到依赖 URL 上; 依赖内容没变 → 哈希不变 → 仍是同一个 URL, 不会漏内存。
+ */
+const _depHashByPath = new Map();
+/** 调试用: 导出当前登记的依赖路径(排查缓存键问题) */
+export function __debugDepPaths() {
+    return [..._depHashByPath.keys()];
+}
+/**
+ * 扩展模块的缓存键: 入口内容 + 其扩展树内被引用的本地依赖内容。
+ * 只在该扩展根目录内解析依赖(向上找 `.qqbot-extensions` 或 `commands`/`tools` 的父目录),
+ * 碰到 node_modules / 非 js 一律忽略, 避免把整棵树都拖进来算哈希。
+ * 结果按「入口路径 → 指纹」缓存, 同一轮重复 mount 只算一次, 不额外占内存。
+ */
+export function treeVersion(entryAbs) {
+    try {
+        const entryHash = sha1Of(entryAbs);
+        if (!entryHash) return fileVersion(entryAbs);
+        // 扩展根: 入口所在目录往上, 取到 ".qqbot-extensions" 那一层(或入口目录本身)
+        let rootDir = dirname(entryAbs);
+        for (let i = 0; i < 4; i++) {
+            if (basename(rootDir) === '.qqbot-extensions') break;
+            const up = dirname(rootDir);
+            if (!up || up === rootDir) break;
+            rootDir = up;
+        }
+        const seen = new Set();
+        const queue = [entryAbs];
+        const parts = [entryHash];
+        let budget = 64;      // 硬上限: 单个扩展最多探 64 个依赖文件
+        while (queue.length && budget-- > 0) {
+            const cur = queue.shift();
+            if (!cur || seen.has(cur)) continue;
+            seen.add(cur);
+            let src = '';
+            try { src = readFileSync(cur, 'utf8'); } catch { continue; }
+            for (const spec of localSpecifiers(src)) {
+                let target = resolve(dirname(cur), spec.split('?')[0]);
+                // 允许省略扩展名: 试 .mjs/.js/.cjs
+                if (!existsSync(target)) {
+                    const hit = ['.mjs', '.js', '.cjs'].map((e) => target + e).find((x) => existsSync(x));
+                    if (!hit) continue;
+                    target = hit;
+                }
+                if (!target.toLowerCase().startsWith(rootDir.toLowerCase())) continue;  // 出树的不管
+                if (target.includes('node_modules')) continue;
+                const h = sha1Of(target);
+                if (!h) continue;
+                // 统一成 loader 侧的比较格式: 小写 + 正斜杠 + 去盘符前导斜杠。
+                // 不一致(如这里存 Windows 反斜杠)会让 loader 永远匹配不上, 钩子形同虚设 —— 2026-12-24 修。
+                _depHashByPath.set(target.toLowerCase().replace(/\\/g, '/'), h);
+                parts.push(target.toLowerCase() + ':' + h);
+                queue.push(target);
+            }
+        }
+        const fp = createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+        _treeVerCache.set(entryAbs, fp);
+        return fp;
+    }
+    catch {
+        return fileVersion(entryAbs);
+    }
+}
+/**
+ * 依赖 URL 版本注入钩子(ESM loader)。
+ *
+ * 只在**确有登记过的依赖**上加 `?v=<内容哈希>`, 其余(包括 node_modules、宿主自己的
+ * 大量模块)原样返回, 所以对启动开销的影响是"查一次 Map"。
+ * 用 `module.register` 注册; 拿不到(旧 Node / 已被占用)就**静默降级**为
+ * "只按入口指纹失效" —— 那仍然覆盖同时间戳替换入口, 只是改 lib 后要等入口也变。
+ */
+const DEP_LOADER_SRC = [
+    'import { readFileSync } from "node:fs";',
+    'import { createHash } from "node:crypto";',
+    'let watched = new Set();',
+    'export function initialize(data) { if (data && data.watched) watched = new Set(data.watched); }',
+    'function norm(u) {',
+    '  let p = decodeURIComponent(u.pathname);',
+    '  if (/^\\/[A-Za-z]:/.test(p)) p = p.slice(1);',
+    '  return p.replace(/\\\\/g, "/").toLowerCase();',
+    '}',
+    'function hashOf(p) { try { return createHash("sha1").update(readFileSync(p)).digest("hex").slice(0, 16); } catch { return null; } }',
+    'export async function resolve(spec, ctx, next) {',
+    '  const r = await next(spec, ctx);',
+    '  try {',
+    '    if (!r || !r.url || !r.url.startsWith("file:") || r.url.includes("?v=")) return r;',
+    '    const p = norm(new URL(r.url));',
+    '    if (!watched.has(p)) return r;',
+    '    const h = hashOf(p);',
+    '    if (!h) return r;',
+    '    return { ...r, shortCircuit: true, url: r.url + "?v=" + h };',
+    '  } catch { return r; }',
+    '}',
+].join('\n');
+let _depLoaderReady = null;
+let _depLoaderOk = false;
+/**
+ * 启动依赖版本注入钩子(幂等, 只注册一次)。
+ * 传过去的是"要盯哪些文件"的路径集合, 哈希由 loader 线程自己算 ——
+ * 跨线程只有这一次初始化, 之后每次解析都是纯本地计算, 不用同步 Map。
+ */
+async function ensureDepLoader(watchedPaths) {
+    if (_depLoaderReady !== null) return _depLoaderOk;
+    _depLoaderReady = (async () => {
+        try {
+            const Module = await import('node:module');
+            const register = Module.register || Module.default?.register;
+            if (typeof register !== 'function') return false;
+            const href = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(DEP_LOADER_SRC);
+            await register(href, import.meta.url, { data: { watched: [...watchedPaths] } });
+            return true;
+        }
+        catch {
+            return false;   // 降级: 只按入口指纹失效
+        }
+    })();
+    _depLoaderOk = await _depLoaderReady;
+    return _depLoaderOk;
 }
 /** 归一化为 SDK SlashCommand: 支持 default 导出 或 具名 name/handler */
 function normalizeModule(mod, file, logger) {
@@ -110,7 +263,7 @@ export async function loadExtensionCommands(cwd, logger) {
         const abs = hit.abs;
         try {
             // Windows 绝对路径必须转 file:// URL 再动态 import(版本号=mtime, 见 fileVersion)
-            const url = pathToFileURL(abs).href + `?v=${fileVersion(abs)}`;
+            const url = pathToFileURL(abs).href + `?v=${treeVersion(abs)}`;
             const mod = await import(url);
             const cmd = normalizeModule(mod, f, logger);
             if (cmd) {
@@ -165,11 +318,19 @@ export async function loadExtensionTools(cwd, logger) {
     const base = cwd || process.cwd();
     const hits = scanExtFiles(base, 'tools', ALLOWED_EXT);
     const out = [];
+    // 先为每个入口算一次树指纹(顺带登记依赖路径), 再把依赖清单交给 loader 钩子。
+    // 必须在 import 之前完成: 钩子一旦注册就不能再改盯哪些文件。
+    const watched = new Set();
+    for (const hit of hits) {
+        treeVersion(hit.abs);
+    }
+    for (const k of _depHashByPath.keys()) watched.add(k);
+    if (watched.size) await ensureDepLoader(watched);
     for (const hit of hits) {
         const f = hit.name;
         const abs = hit.abs;
         try {
-            const url = pathToFileURL(abs).href + `?v=${fileVersion(abs)}`;
+            const url = pathToFileURL(abs).href + `?v=${treeVersion(abs)}`;
             const mod = await import(url);
             const def = normalizeToolModule(mod, f, logger);
             if (def) {
@@ -250,7 +411,7 @@ export async function loadBotplayExtensionModule(dataRoot, file, logger) {
         };
     }
     try {
-        const url = pathToFileURL(abs).href + `?v=${fileVersion(abs)}`;
+        const url = pathToFileURL(abs).href + `?v=${treeVersion(abs)}`;
         const raw = await import(url);
         const norm = normalizeBotplayModule(raw);
         if ('error' in norm)

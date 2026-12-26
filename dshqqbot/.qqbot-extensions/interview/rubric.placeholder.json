@@ -36,6 +36,13 @@
       "weight": 0.2,
       "keywords": ["动机", "经历", "反思", "短板", "改进", "行动", "反馈", "成长"],
       "focus": "自我评价是否具体、有反思、有改进行动"
+    },
+    {
+      "id": "oral",
+      "name": "复试口语",
+      "weight": 0.2,
+      "keywords": ["because", "interest", "research", "study", "experience", "graduate", "因为", "兴趣", "研究", "经历"],
+      "focus": "口语是否成句、有信息量、能讲清动机与方向"
     }
   ]
 }

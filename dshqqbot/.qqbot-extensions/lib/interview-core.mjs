@@ -19,7 +19,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
-import { chat, loadConfig as loadLlmConfig } from './local-llm.mjs';
+import { chat, loadConfig as loadLlmConfig, status as llmStatus } from './local-llm.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));            // {dataRoot}/.qqbot-extensions/lib
 const EXT_DIR = dirname(HERE);                                    // {dataRoot}/.qqbot-extensions
@@ -117,7 +117,9 @@ const DEFAULT_MODE = {
   short: '教师面试',
   tagline: '教学能力 · 学科专业 · 情景应变 · 自我认知',
   description: '',
-  categoryIds: ['teaching', 'subject', 'scenario', 'self'],
+  // 2026-12-24：补上 oral（复试口语）。以前这里只有四个板块，题库里就算
+  // 有 oral 也永远抽不到，而开场白模板说的是"五个板块" —— 文案和实现对不上。
+  categoryIds: ['teaching', 'subject', 'scenario', 'self', 'oral'],
   rubricFile: 'rubric.json',
   feedback: 'score',
   questionsPerCategory: 1,
@@ -175,8 +177,97 @@ export function loadConfig(dataRoot) {
   return merged;
 }
 
-/** 正式文件优先（secrets/interview/*.json），缺失时用扩展目录里的占位文件。 */
-function loadContract(dataRoot, officialName, placeholderName) {
+// ── 模型选择（2026-12-24）──────────────────────────────────────────────
+/**
+ * 这一场可以用的模型清单。
+ * 来源是 Ollama 自己在跑/已拉取的那些（local-llm.status 的 models），
+ * 再加上全局配置里的当前模型 —— 配置指向一个本地没拉的模型时也要能在页面上看见，
+ * 否则用户会以为"选的模型消失了"。
+ * 实时性排序：小模型排在前面（参数越少首字越快），这是通话场景最在意的。
+ */
+export async function listModels(dataRoot, opts = {}) {
+  const cfg = loadConfig(dataRoot);
+  const llmCfg = loadLlmConfig(str(dataRoot));
+  let up = false;
+  let models = [];
+  try {
+    const st = await llmStatus(llmCfg, opts.force === true);
+    up = !!st.serverUp;
+    models = Array.isArray(st.models) ? st.models.map(str).filter(Boolean) : [];
+  } catch { up = false; models = []; }
+  const seen = new Set();
+  const out = [];
+  const push = (name, source) => {
+    const n = str(name);
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    out.push({ name: n, source, sizeB: sizeGuessOf(n) });
+  };
+  for (const m of models) push(m, 'ollama');
+  push(cfg.model, 'config');
+  for (const m of Array.isArray(cfg.modelChoices) ? cfg.modelChoices : []) push(m, 'config');
+  // 小的在前：1.5b < 7b < 14b < 32b；估不出大小的排最后但保持原序
+  out.sort((a, b) => {
+    const x = a.sizeB == null ? Number.POSITIVE_INFINITY : a.sizeB;
+    const y = b.sizeB == null ? Number.POSITIVE_INFINITY : b.sizeB;
+    return x === y ? 0 : x - y;
+  });
+  return { ok: true, serverUp: up, current: str(cfg.model), models: out };
+}
+
+/** 从模型名里猜参数量（1.5b / 7b / 32b …），只用于排序与提示，猜不到就 null。 */
+function sizeGuessOf(name) {
+  const m = String(name || '').toLowerCase().match(/(\d+(?:\.\d+)?)\s*b(?![a-z0-9])/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * 把一个页面传来的模型名校验成真的能用的模型。
+ * 只在 listModels 的清单里才放行 —— 不让任意字符串流到 chat() 的后端请求里。
+ * 空串 = 用全局配置，合法。
+ */
+export async function resolveModelChoice(dataRoot, name) {
+  const want = str(name);
+  if (!want) return { ok: true, model: '' };
+  const { models } = await listModels(dataRoot);
+  const hit = models.find((m) => m.name === want);
+  if (hit) return { ok: true, model: hit.name };
+  return { ok: false, model: '', message: `模型不在可用清单里：${want}` };
+}
+
+/**
+ * 本场中途切换模型（2026-12-25）。
+ *
+ * 以前页面中途带 model 只更新了界面提示，服务端仍用 s.cfg.model 跑 —— 看着切了其实没切。
+ * 这里真的改 s.cfg.model 并落盘，下一次 modelLine() 就会用它。
+ * 只认 listModels 清单里出现过的名字（走 resolveModelChoice 白名单），空串=回到全局配置。
+ */
+export async function setSessionModel(dataRoot, sid, name) {
+  const s = loadSession(dataRoot, sid);
+  if (!s) return { ok: false, message: '会话不存在' };
+  const pick = await resolveModelChoice(dataRoot, name);
+  if (!pick.ok) return { ok: false, message: pick.message };
+  const prev = str(s.cfg && s.cfg.model);
+  const next = pick.model;
+  s.cfg = s.cfg || {};
+  s.cfg.model = next;
+  // 记下切换点：这一场已经答了几题，切换从这之后的问题开始算
+  s.modelSwitches = Array.isArray(s.modelSwitches) ? s.modelSwitches : [];
+  s.modelSwitches.push({ at: nowIso(), from: prev, to: next, afterAnswers: (s.answers || []).length });
+  saveSession(dataRoot, s);
+  return {
+    ok: true,
+    changed: prev !== next,
+    model: next,
+    route: next || 'template',
+    source: next ? 'session' : 'template',
+    afterAnswers: (s.answers || []).length,
+  };
+}
+
+/** 正式文件优先（secrets/interview/*.json），缺失时用扩展目录里的占位文件。 */function loadContract(dataRoot, officialName, placeholderName) {
   const official = join(interviewRootOf(dataRoot), officialName);
   const fallback = join(EXT_DIR, 'interview', placeholderName);
   const officialJson = readJson(official, null);
@@ -270,9 +361,23 @@ export function loadModes(dataRoot) {
   return list.length ? list : [{ ...DEFAULT_MODE }];
 }
 
+/**
+ * 按 id 取模式。
+ * 老写法：查不到就静默退回 modes[0] —— 用户发 `/面试 面试`（打错的模式名）会被
+ * 悄悄当成"教师面试"，他以为换了个科目，其实没换。现在给了 id 就必须真存在。
+ * 不传 id 才用默认模式（第一条）。2026-12-24 修。
+ */
 export function modeOf(dataRoot, id) {
   const modes = loadModes(dataRoot);
-  return modes.find((m) => m.id === str(id)) || modes[0];
+  const want = str(id);
+  if (!want) return modes[0];
+  const hit = modes.find((m) => m.id === want);
+  if (hit) return hit;
+  const names = modes.map((m) => m.id).filter(Boolean).join(' / ');
+  const err = new Error(`没有「${want}」这个模式。可选：${names || '（暂无）'}`);
+  err.code = 'MODE_NOT_FOUND';
+  err.known = modes.map((m) => m.id).filter(Boolean);
+  throw err;
 }
 
 export function loadTemplates(dataRoot) {
@@ -477,6 +582,22 @@ export function judgeQuiz(item, text) {
 // ── 会话读写 ────────────────────────────────────────────────────────────
 /** 「不留会话日志」时靠内存撑住状态机（进程重启即丢，符合“不保留”的语义）。 */
 const MEM_SESSIONS = new Map();
+// 内存缓存也必须按数据根隔离：只按 sid 存的话，另一个账号/数据根拿到同一个 sid
+// 就能读到上一根（别人的）会话内容。
+function memKey(dataRoot, sid) {
+  return resolveRootKey(dataRoot) + '\u0000' + String(sid || '');
+}
+const ROOT_KEY_CACHE = new Map();
+function resolveRootKey(dataRoot) {
+  const raw = str(dataRoot) || '.';
+  const hit = ROOT_KEY_CACHE.get(raw);
+  if (hit) return hit;
+  let key = raw;
+  try { key = resolve(raw); } catch { /* 非法路径就按原样当键 */ }
+  if (ROOT_KEY_CACHE.size > 200) ROOT_KEY_CACHE.clear();
+  ROOT_KEY_CACHE.set(raw, key);
+  return key;
+}
 
 function sessionFile(dataRoot, sid) {
   return join(sessionDirOf(dataRoot, sid), 'session.json');
@@ -484,7 +605,8 @@ function sessionFile(dataRoot, sid) {
 
 export function saveSession(dataRoot, s) {
   s.updatedAt = nowIso();
-  MEM_SESSIONS.set(s.sid, s);
+  const k = memKey(dataRoot, s.sid);
+  MEM_SESSIONS.set(k, s);
   if (MEM_SESSIONS.size > 40) {
     const oldest = MEM_SESSIONS.keys().next().value;
     MEM_SESSIONS.delete(oldest);
@@ -503,7 +625,7 @@ export function saveSession(dataRoot, s) {
 
 export function loadSession(dataRoot, sid) {
   if (!SID_RE.test(String(sid || ''))) return null;
-  const mem = MEM_SESSIONS.get(sid);
+  const mem = MEM_SESSIONS.get(memKey(dataRoot, sid));
   if (mem && mem.sid === sid) return mem;
   const j = readJson(sessionFile(dataRoot, sid), null);
   return j && j.sid === sid ? j : null;
@@ -640,6 +762,13 @@ export function publicState(s, extra = {}) {
       : null,
     ttsEnabled: s.ttsEnabled !== false,
     recordAnswers: s.recordAnswers !== false,
+    // 生效模型要回给前端：页面以前只能读 s.cfg.model，切完模型界面根本拿不到确认。
+    //   route 是这一场实际会用的路由（模板模式代表不调用模型）。
+    model: {
+      id: str(s.cfg && s.cfg.model) || '',
+      route: str(s.modelRoute) || (str(s.cfg && s.cfg.model) ? str(s.cfg.model) : 'template'),
+      source: str(s.modelSource) || (str(s.cfg && s.cfg.model) ? 'session' : 'template'),
+    },
     metrics: s.metrics || {},
     warning: extra.warning || '',
     ...extra,
@@ -767,12 +896,18 @@ function queueItem(cat, q, i) {
 }
 
 function buildQueue(bank, mode, material) {
+  // itemCount 语义：>0 才是"只要这么多题"；没写/写 0 一律取用全部可用题目。
+  //   老写法 loadModes 把缺省撑成 0，这里 clamp(0,1,n) 又把它夹成 1 ——
+  //   3 道题的题库只出了 1 题，而且看不出是配置少了字段。2026-12-24 修。
+  const wantN = (total) => {
+    const raw = num(mode.itemCount, 0);
+    return raw > 0 ? clamp(raw, 1, Math.max(1, total)) : Math.max(1, total);
+  };
   // 问答式优先用资料包：题目全部来自资料原文，只判对错+出处
   if (mode.feedback === 'verdict' && material && Array.isArray(material.items) && material.items.length) {
     const cat = { id: 'material', name: material.title, rubricDimension: 'quiz' };
     const items = material.items.map((q, i) => queueItem(cat, q, i));
-    const n = clamp(num(mode.itemCount, 8), 1, items.length);
-    return items.slice(0, n);
+    return items.slice(0, wantN(items.length));
   }
   const cats = modeCategories(bank, mode);
   const out = [];
@@ -781,8 +916,7 @@ function buildQueue(bank, mode, material) {
     for (const cat of cats) {
       for (const q of (cat.questions || [])) all.push(queueItem(cat, q, all.length));
     }
-    const n = clamp(num(mode.itemCount, 8), 1, Math.max(1, all.length));
-    return all.slice(0, n);
+    return all.slice(0, wantN(all.length));
   }
   const perCat = clamp(num(mode.questionsPerCategory, 1), 1, 4);
   for (const cat of cats) {
@@ -804,6 +938,10 @@ function normalizePolicy(base, patch) {
 
 export function createSession(dataRoot, opts = {}) {
   const cfg = loadConfig(dataRoot);
+  // 逐场模型覆盖（2026-12-24）：通话页可以临时指定用哪个模型跑这一场，
+  // 只活在会话里，不动 secrets/interview/config.json 的全局配置。
+  const wantModel = str(opts.model);
+  if (wantModel) cfg.model = wantModel;
   const mode = modeOf(dataRoot, opts.mode);
   const bank = loadQuestionBank(dataRoot);
   const rubric = mode.feedback === 'verdict'
@@ -838,6 +976,20 @@ export function createSession(dataRoot, opts = {}) {
     dataRoot: str(dataRoot),
     stage: 'opening',
     qi: 0,
+    // 归属：谁开的这一场。共享数据根下，只有本人（同一账号）能结束/撤销别人的场次。
+    // 两个来源并存（2026-12-25）：
+    //   · 群聊侧：accountId / senderId（QQ 身份）
+    //   · 网页侧：principal（本地面板的凭据主体，见 lib/interview-auth.mjs）
+    // 以前只认前两个，网页开的场子 principal 被 str(undefined) 吞成空串，
+    //   owner 变成 {accountId:'',senderId:''} —— 看着"有主"，实际谁都能接管。
+    owner: opts.owner && typeof opts.owner === 'object'
+      ? {
+        accountId: str(opts.owner.accountId),
+        senderId: str(opts.owner.senderId),
+        principal: str(opts.owner.principal),
+        local: opts.owner.local === true,
+      }
+      : null,
     followupDepth: 0,
     queue,
     answers: [],
@@ -920,6 +1072,35 @@ export function proceed(dataRoot, sid) {
     saveSession(dataRoot, s);
     return r;
   }
+  // 「跳过这题」：stage 还停在 asking/followup 时用户点了 /下一题。
+  //   以前这里两个 if 都不命中，直接落到末尾 return publicState(s) ——
+  //   把**没动过的旧状态**原样返回，于是 /下一题 成了空操作：题目不变、还带着上次的题干。
+  //   现在补一条 skipped 记录再推进，和「答完进 comment 再 proceed」殊途同归。2026-12-24 修。
+  if (s.stage === 'asking' || s.stage === 'followup') {
+    pushHistory(s);
+    const q = s.queue[s.qi];
+    if (q) {
+      const a = s.answers[s.qi] || (s.answers[s.qi] = {
+        qid: q.qid, categoryId: q.categoryId, rubricDimensionId: q.rubricDimension,
+        categoryName: q.categoryName, questionText: q.text, chunks: [], score: 0,
+        hits: [], missing: [], comment: '',
+      });
+      a.skipped = true;
+      a.scored = false;
+      a.comment = a.comment || '这题跳过了';
+      addTurn(s, 'candidate', '（跳过）');
+      appendSummary(s, `${q.categoryName}·${q.text.slice(0, 30)} 跳过`);
+    }
+    s.qi += 1;
+    if (s.qi >= s.queue.length) {
+      const r = buildReview(dataRoot, s);
+      saveSession(dataRoot, s);
+      return r;
+    }
+    const r = beginQuestion(dataRoot, s);
+    saveSession(dataRoot, s);
+    return r;
+  }
   if (s.stage === 'comment') {
     pushHistory(s);
     s.qi += 1;
@@ -947,15 +1128,51 @@ async function askFollowup(dataRoot, s, q, a, depth) {
   const t = s.templates || {};
   const fallbackPool = Array.isArray(t.followupFallback) ? t.followupFallback : [];
   const hint = q.probeHints && q.probeHints[depth - 1];
-  const last = str((a.chunks || [])[a.chunks.length - 1] && a.chunks[a.chunks.length - 1].text);
+  const full = combinedAnswer(a);
   const algo = s.mode && s.mode.id === 'algo';
 
+  // ★ 2026-12-24：以前只把「最后一段的前 180 字」喂给模型，前面讲的全看不见——
+  //   考生认真讲了三分半的试讲，考官却像没听，只能从结尾抠一句泛泛的追问。
+  //   现在先把整段读完：长答压成按段落的摘录（每段留头一句，保住信息量又不爆 token），
+  //   短答原样给全。追问要说得出「你刚才提到的那句 …」才算真听过。
+  const FILE_LIMIT = num(limits.followupSourceChars, 2600);
+  const clip = (txt, n) => {
+    const t0 = str(txt);
+    return t0.length <= n ? t0 : t0.slice(0, n);
+  };
+  const digest = (txt) => {
+    const whole = str(txt).trim();
+    if (!whole) return '（没有听到内容）';
+    if (whole.length <= FILE_LIMIT) return whole;
+    // 超长：按句切，分段取「第一句 + 关键句」，保持原话，不做改写
+    const paras = whole.split(/\n+|(?<=[。！？!?])/).map((x) => x.trim()).filter(Boolean);
+    const picked = [];
+    let used = 0;
+    for (let i = 0; i < paras.length && used < FILE_LIMIT; i += 1) {
+      const p = paras[i];
+      // 每段都留，但只留前半，避免某一长段吃掉全部预算
+      const piece = clip(p, Math.max(120, Math.floor(FILE_LIMIT / 6)));
+      picked.push(piece);
+      used += piece.length;
+    }
+    return clip(picked.join(' '), FILE_LIMIT) + `\n（原答共 ${whole.length} 字，以上为压缩摘录）`;
+  };
+
+  const whole = digest(full);
+  const hasSubstance = full.trim().length >= 60;
+
   const system = algo
-    ? `你是算法面试官。只输出一句追问，不超过 ${num(limits.followupChars, 40)} 个字。优先追问时间复杂度、空间复杂度、边界条件或能否优化；不要给答案、不要重复原题。`
-    : `你是教师面试考官。只输出一句追问，不超过 ${num(limits.followupChars, 40)} 个字。不要解释、不要评价、不要重复原题。追问要针对考生刚才的回答，逼出一个具体做法。`;
+    ? `你是算法面试官。只输出一句追问，不超过 ${num(limits.followupChars, 40)} 个字。先读完整段回答，再挑他确实说过、但没说透的一个点追问：优先时间复杂度、空间复杂度、边界条件或能否优化。不要给答案、不要重复原题、不要泛泛地说"再详细点"。`
+    : `你是教师面试考官。只输出一句追问，不超过 ${num(limits.followupChars, 40)} 个字。
+【取材规则】考生刚讲完一整段，你要挑的追问点是：
+1) 优先从中段和开头挑：具体环节怎么组织、学生怎么参与、某个设计为什么这么定；
+2) 不要只盯最后一句总结或课后作业——那是最省事也最没信息量的地方；
+3) 可以点名引用他的原话（"你刚才说……，这一步具体怎么带学生做？"）；
+4) 不要解释、不要评价、不要重复原题、不要泛泛地说"再具体一点"。
+只输出这一句话本身。`;
   const user = algo
-    ? `题目：${q.text}\n考生刚才说：${last.slice(0, 200)}\n滚动摘要：${(s.summary || '').slice(-240)}`
-    : `原题：${q.text}\n考生刚才说：${last.slice(0, 180)}\n滚动摘要：${(s.summary || '').slice(-240)}`;
+    ? `题目：${q.text}\n考生完整回答：\n${whole}\n滚动摘要：${(s.summary || '').slice(-240)}`
+    : `原题：${q.text}\n考生完整试讲/回答：\n${whole}\n滚动摘要：${(s.summary || '').slice(-240)}`;
 
   const modelText = await modelLine(dataRoot, s, {
     system,
@@ -964,10 +1181,58 @@ async function askFollowup(dataRoot, s, q, a, depth) {
     charLimit: limits.followupChars,
     kind: 'followup',
   });
+
+  // 模型没给（离线/超时/超字数）时的兜底：也不能只认最后 180 字。
+  //   从整段里挑一句"有内容"的原话，拼成一个指向明确的问题，而不是套话。
+  //   刻意避开最后两成（那多半是"谢谢大家/课后作业"这类收束），从正文里取。
+  const keySentence = (() => {
+    if (!hasSubstance) return '';
+    const sents = full.split(/[。！？!?\n]/).map((x) => x.trim()).filter((x) => x.length >= 12);
+    if (!sents.length) return '';
+    const bodyEnd = Math.max(1, Math.floor(sents.length * 0.8));
+    const idx = Math.min(bodyEnd - 1, Math.max(0, Math.floor(sents.length * 0.55)));
+    return sents[idx];
+  })();
+  const quoteFollow = keySentence
+    ? `你刚才提到「${clip(keySentence, 24)}」，这一步具体怎么带学生做？`
+    : '';
+
+  // ★ 「是不是只听了个结尾」这条要由代码判定，不能指望 7b 听话。
+  //   模型给的问句若整句都能在最后一小块里找到出处，说明它没往前面看 —— 换成摘句追问。
+  const TAIL_CHARS = 180;
+  const tailBlock = full.slice(-TAIL_CHARS);
+  const factTokens = (() => {
+    // 从问句里抠出"实词块"（去掉问法用语），看它们是否全都只在尾巴里出现
+    const cleaned = str(modelText)
+      .replace(/你刚才说|你刚才提到|你说|刚才提到|为什么|怎么|如何|是不是|有没有|能不能|具体|说说|谈谈|呢|吗|？|\?|，|,|。|「|」|“|”|"|'/g, ' ')
+      .split(/\s+/)
+      .filter((x) => x.length >= 2);
+    return cleaned;
+  })();
+  const onlyTail = !!str(modelText) && factTokens.length > 0
+    && factTokens.every((tok) => tailBlock.includes(tok))      // 每个实词都能在尾巴里找到
+    && !factTokens.some((tok) => !tailBlock.includes(tok) && full.includes(tok));
+
   const algoFallback = algo ? '时间复杂度和空间复杂度分别是多少？边界条件有哪些？' : '';
-  const say = modelText || hint || algoFallback || (fallbackPool[(depth - 1) % Math.max(1, fallbackPool.length)]) || '能再具体说一个课堂上的例子吗？';
+  // ★ 模型偶尔会漏格式：把「评语」当追问交回来（"逻辑清晰，应增加互动环节"）。
+  //   那不是问考生的话，念出来考场当场就出戏。没问号且不像提问的，一律丢掉走兜底。
+  const looksLikeQuestion = (txt) => {
+    const t0 = str(txt).trim();
+    if (!t0) return false;
+    if (/[？?]/.test(t0)) return true;
+    return /(吗|呢|如何|怎么|为什么|多少|哪些|是否|能不能|可不可以说|具体说说|说说|谈谈|举一个|举个例子|区别|依据)/.test(t0);
+  };
+  // 顺序讲究：模型给了真问句、且不是只盯结尾的，就用它；否则优先用"从他整段里摘出来的那句"
+  //   追问（最贴人），其次题库预设的 probeHint，最后才轮到通用套话。
+  const modelUsable = !!modelText && looksLikeQuestion(modelText) && !onlyTail;
+  const say = (modelUsable ? modelText : '')
+    || quoteFollow || hint || algoFallback
+    || (fallbackPool[(depth - 1) % Math.max(1, fallbackPool.length)]) || '能再具体说一个课堂上的例子吗？';
   s.stage = 'followup';
   s.followupDepth = depth;
+  // 落一条记录，复盘时能对上"这句追问是从哪句话追出来的"
+  if (keySentence) s.lastFollowupSource = clip(keySentence, 120);
+  if (onlyTail) s.metrics.tailOnlyFollowups = num(s.metrics.tailOnlyFollowups, 0) + 1;
   addTurn(s, 'interviewer', say);
   return say;
 }
@@ -1023,6 +1288,34 @@ function applyTranscriptPolicy(s) {
     m.transcript = '';
     m.redacted = true;
   }
+  // 撤销靠 history 快照回滚：快照里同样存着原文，不清掉的话一步 undo 就把文字捞回来了
+  for (const h of (s.history || [])) {
+    if (!h) continue;
+    if (h.answers) serializeAnswers(h.answers);
+    if (h.review) h.review = stripTranscript(h.review);
+  }
+  if (s.review) s.review = stripTranscript(s.review);
+}
+
+/** 把一份回答数组就地抹掉文本（保留题目与评分，便于复盘看"哪题没讲清"而不泄露讲了什么）。 */
+function serializeAnswers(list) {
+  for (const a of (list || [])) {
+    if (!a) continue;
+    a.redacted = true;
+    for (const c of (a.chunks || [])) { c.text = ''; c.redacted = true; }
+  }
+  return list;
+}
+
+/** 复盘对象里凡是会带出原文的字段，统一抹掉。 */
+function stripTranscript(review) {
+  if (!review || typeof review !== 'object') return review;
+  const out = { ...review };
+  if (Array.isArray(out.questions)) {
+    out.questions = out.questions.map((q) => (q ? { ...q, answer: q.answer ? '（转写未留存）' : '', media: null } : q));
+  }
+  if (out.demoAnswer) out.demoAnswer = '（转写未留存）';
+  return out;
 }
 
 export async function submitAnswer(dataRoot, sid, text, opts = {}) {
@@ -1212,9 +1505,15 @@ export function buildReview(dataRoot, s) {
     };
   });
 
-  const weightSum = dims.reduce((x, d) => x + d.weight, 0) || dims.length || 1;
+  // 权重归一化只做一次。全零权重（或没配权重）时按等权平均，
+  // 老写法分母退成 dims.length、每一项又乘 1/dims.length，等于除了两次，80 分会变成 40。
+  const weighted = dims.reduce((x, d) => x + (d.weight > 0 ? d.weight : 0), 0);
   const overall = dims.length
-    ? Math.round(dims.reduce((x, d) => x + d.score * (d.weight || (1 / dims.length)), 0) / (dims.length ? weightSum : 1))
+    ? Math.round(
+        weighted > 0
+          ? dims.reduce((x, d) => x + d.score * (d.weight > 0 ? d.weight : 0), 0) / weighted
+          : dims.reduce((x, d) => x + d.score, 0) / dims.length,
+      )
     : 0;
 
   const weakest = dims.slice().sort((a, b) => a.score - b.score).slice(0, 3);
@@ -1297,6 +1596,13 @@ export function buildReview(dataRoot, s) {
 
 function writeReport(dataRoot, s, review) {
   try {
+    // 留存策略先于写盘：承诺不留会话日志，就不能在复盘里留一份
+    if (s.policy && s.policy.keepSession === false) return;
+    const keepTurn = !(s.policy && s.policy.keepTranscript === false);
+    if (!keepTurn) {
+      // 不留转写：题目和回答原文都不进复盘文件
+      review = stripTranscript(review);
+    }
     const dir = sessionDirOf(dataRoot, s.sid);
     mkdirSync(dir, { recursive: true });
     const modeLabel = (s.mode && s.mode.label) || '教师面试';
@@ -1381,6 +1687,57 @@ function writeReport(dataRoot, s, review) {
   } catch { return false; }
 }
 
+// ── 复盘转私聊（2026-12-24）──────────────────────────────────────────────
+/**
+ * 把一场复盘压成一条能发进 QQ 私聊的短消息。
+ * 私聊不是文件柜 —— 整份 report.md 塞过去没人看。这里只留：
+ *   分数/对错 → 三条最该改的 → 一句示范 → 一句还能回哪看。
+ * 上限 900 字（QQ 单条太长会被折叠），超了就从中间砍。
+ */
+export function reviewToMessage(dataRoot, sid) {
+  const s = loadSession(dataRoot, sid);
+  if (!s) throw new Error('会话不存在');
+  const rev = s.review || buildReview(dataRoot, s);
+  if (!rev) throw new Error('这场还没出复盘');
+  const label = rev.modeLabel || '面试';
+  const cut = (t, n) => {
+    const x = str(t).replace(/\s+/g, ' ');
+    return x.length <= n ? x : x.slice(0, n - 1) + '…';
+  };
+  const stamp = (() => {
+    const d = new Date(rev.at || s.createdAt || Date.now());
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (v) => String(v).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  })();
+  const lines = [];
+  lines.push(`【${label}复盘】${stamp}`.trim());
+  if (rev.scored === false) {
+    lines.push(`答对 ${rev.correct || 0} / ${rev.total || 0}`);
+  } else {
+    lines.push(`总分 ${rev.overall}（${rev.level}）`);
+    const dims = (rev.dimensions || []).slice(0, 3)
+      .map((d) => `${d.name} ${d.score}`).join(' · ');
+    if (dims) lines.push(dims);
+  }
+  const impr = (rev.improvements || []).slice(0, 3);
+  if (impr.length) {
+    lines.push('');
+    lines.push('最该改的三处：');
+    impr.forEach((x, i) => lines.push(`${i + 1}. ${x}`));
+  }
+  const demo = str(rev.demoAnswer);
+  if (demo) {
+    lines.push('');
+    lines.push(`示范：${cut(demo, 180)}`);
+  }
+  lines.push('');
+  lines.push(`完整逐题记录在 secrets/interview/sessions/${s.sid}/report.md`);
+  let out = lines.join('\n');
+  if (out.length > 900) out = out.slice(0, 897) + '…';
+  return { text: out, sid: s.sid, mode: label };
+}
+
 // ── 回退 / 结束 / 查询 ──────────────────────────────────────────────────
 export function stepBack(dataRoot, sid) {
   const s = loadSession(dataRoot, sid);
@@ -1390,9 +1747,15 @@ export function stepBack(dataRoot, sid) {
   return publicState(s, { say: lastInterviewerSay(s) });
 }
 
-export function endSession(dataRoot, sid) {
+export function endSession(dataRoot, sid, opts = {}) {
   const s = loadSession(dataRoot, sid);
   if (!s) throw new Error('会话不存在');
+  // 归属校验：会话记了主人，就只有主人能收。共享数据根下另一个账号拿同一个 sid
+  // 也能结束别人的练习（老版本就是这样）。2026-12-24 修。
+  const owner = s.owner && typeof s.owner === 'object' ? s.owner : null;
+  const actor = opts.actor && typeof opts.actor === 'object' ? opts.actor : null;
+  if (owner && owner.accountId && actor && str(actor.accountId) && str(actor.accountId) !== owner.accountId)
+    throw new Error('这场不是你开的，不能替人结束');
   s.stage = 'ended';
   const say = str(s.templates && s.templates.closing) || '这场就到这里，辛苦啦。';
   addTurn(s, 'interviewer', say);
@@ -1470,14 +1833,44 @@ export function applyPolicy(dataRoot, sid, patch = {}) {
   if (before.keepTranscript !== false && next.keepTranscript === false) {
     applyTranscriptPolicy(s);
     redactMediaFiles(dataRoot, sid, { transcript: true });
+    // 已经生成过的复盘文件里也有原文，一起清掉（保留结论，抹掉说了什么）
+    scrubReportTranscript(dir);
     changed.push('转写文本');
   }
-  if (before.keepSession !== false && next.keepSession === false) {
+  // 顺序很重要：先让 saveSession 决定落不落盘，再删目录。
+  // 老写法先 removeDir 再 saveSession，等于删完立刻又被写回 session.json。
+  const state = saveSession(dataRoot, s);
+  if (next.keepSession === false) {
     removeDir(dir);
     changed.push('会话日志');
   }
-  saveSession(dataRoot, s);
-  return { policy: next, changed, state: publicState(s, {}) };
+  return { policy: next, changed, state: publicState(state || s, {}) };
+}
+
+/** 把已有复盘文件里的回答原文替换成占位符。 */
+function scrubReportTranscript(dir) {
+  const jsonFile = join(dir, 'report.json');
+  try {
+    const rep = readJson(jsonFile, null);
+    if (rep) {
+      writeJsonAtomic(jsonFile, {
+        ...rep,
+        demoAnswer: rep.demoAnswer ? '（转写未留存）' : '',
+        questions: (rep.questions || []).map((q) => (q ? { ...q, answer: q.answer ? '（转写未留存）' : '', media: null } : q)),
+      });
+    }
+  } catch { /* 没写过或写失败都不影响授权 */ }
+  const mdFile = join(dir, 'report.md');
+  try {
+    if (existsSync(mdFile)) {
+      const md = readFileSync(mdFile, 'utf8');
+      // 复盘 md 里回答段落以 "**回答**" / "A：" 之类的行内文本出现，整段替换成占位
+      const scrubbed = md
+        .replace(/(回答[^\n]*：)[^\n]*/g, '$1（转写未留存）')
+        .replace(/(你的回答[^\n]*：)[^\n]*/g, '$1（转写未留存）');
+      writeFileSync(mdFile, scrubbed, 'utf8');
+    }
+  } catch { /* 同上 */ }
 }
 
 export function getState(dataRoot, sid) {

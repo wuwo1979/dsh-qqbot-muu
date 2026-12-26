@@ -351,10 +351,15 @@ async function selfCheck(caps) {
     tmpWritable: dirWritable(join(ROOT, 'tmp')),
     ffmpegVoiceEncode: Boolean(min.ffmpegOK),
     // 2026-12-22（S2）：交付层以前只看 ffmpeg，不看宿主有没有发送能力。
+    // ★ v6-F3 · 2026-12-23：预检和执行必须用同一份通道判定（fileChannels/voiceChannels）。
+    //   以前预检算"media || file 都能交"、执行只找 media —— 只声明 file 的宿主被
+    //   先承诺能交、结果 0 次调用。现在两处都从同一对函数来，口径不可能再分叉。
     caps: caps ? {
       media: typeof caps.media === 'function',
       voice: typeof caps.voice === 'function',
       file: typeof caps.file === 'function',
+      fileChannels: fileChannels(caps).map((c) => c.name),
+      voiceChannels: voiceChannels(caps).map((c) => c.name),
     } : null,
   };
   if (deliver.mixConfigExist) {
@@ -377,10 +382,12 @@ async function selfCheck(caps) {
   if (!deliver.outWritable) out.blockers.push('成品目录不可写：' + SING_ROOT);
   if (!deliver.tmpWritable) out.blockers.push('临时目录不可写：' + join(ROOT, 'tmp'));
   if (deliver.caps) {
-    if (!deliver.caps.media && !deliver.caps.file) {
-      out.blockers.push('宿主没有 media/file 能力：整首唱好后发不出去（可以 send=false 只生成）');
+    // ★ v6-F3：这里以前也写 media||file —— 判定本身没错，错在 sendNow 不认 file。
+    //   现在两边共用 fileChannels()，这条判定就是「执行时真的会走哪条」的如实转述。
+    if (!deliver.caps.fileChannels.length) {
+      out.blockers.push('宿主没有 file/media 能力：整首唱好后发不出去（可以 send=false 只生成）');
     }
-    if (!deliver.caps.voice && !deliver.caps.media) {
+    if (!deliver.caps.voiceChannels.length) {
       out.warnings.push('宿主没有 voice/media 能力：短试听发不出去');
     }
   }
@@ -393,15 +400,45 @@ async function selfCheck(caps) {
 }
 
 /**
+ * 「整首按文件发」这条通道有哪些，按宿主真实签名排好序（★ v6-F3 · 2026-12-23）。
+ *
+ * 宿主（dist/features/ext-capabilities.js）同时给了两个等价入口：
+ *   media(kind, src) → sender.sendMedia(target, kind, …)
+ *   file(src)        → sender.sendMedia(target, 'file', …)   ← 同一个底层调用
+ * 所以「宿主有没有能力发整首」**不能只看 media**：只声明 file 的宿主以前
+ * 预检说"能交"（selfCheck 认 media||file）、执行却只找 media → 0 次调用、什么都没发。
+ * 这里把预检和执行共用的这一份顺序抽出来，两处再不会各说一套。
+ * 优先 media：它是既有兼容通道，语义上能明确带上 kind。
+ */
+function fileChannels(caps) {
+  const out = [];
+  if (typeof caps?.media === 'function') out.push({ name: "caps.media('file')", call: () => caps.media('file') });
+  if (typeof caps?.file === 'function') out.push({ name: 'caps.file', call: () => caps.file() });
+  return out;
+}
+
+/** 短试听（语音条）通道排序：voice → media('voice')。 */
+function voiceChannels(caps) {
+  const out = [];
+  if (typeof caps?.voice === 'function') out.push({ name: 'caps.voice', call: () => caps.voice() });
+  if (typeof caps?.media === 'function') out.push({ name: "caps.media('voice')", call: () => caps.media('voice') });
+  return out;
+}
+
+/**
  * 直发：按 kind 选路。
  *
  * ★ S1 · 2026-12-21 修：以前是「先 caps.voice()，收下就算成功」——**完全没看 kind**。
  *   于是 full:true（整首）只要宿主的 caps.voice 肯收，就被当语音条发出去，
  *   用户听到的是被 QQ 截断的前几十秒，而工具还回报"发出去了"。
  *   现在：
- *     kind=file  → 只走 caps.media('file', …)；voice 一律不碰（不再给"被截断"的机会）
+ *     kind=file  → 只走文件通道（media('file') → file()）；voice 一律不碰（不给"被截断"的机会）
  *     kind=voice → 先 caps.voice()，不行再退 caps.media('voice', …)
- *   另外：kind=file 时如果宿主没有 media 能力，要**明确失败**并说清楚，
+ *   ★ v6-F3 · 2026-12-23：文件通道以前写死只认 media，只声明 file 的宿主直接 0 次调用。
+ *     现在走 fileChannels()，和 selfCheck 的判定用同一份顺序。
+ *   换路的规矩：**只在能确认上一条没发出去时**才换下一条（sent/uncertain 任何一项都不换），
+ *   免得同一首被投两遍。
+ *   另外：整首时如果宿主一条文件通道都没有，要**明确失败**并说清楚，
  *   而不是悄悄降级成语音条（降级＝用户以为发了整首，其实只听到开头）。
  */
 async function sendNow(caps, path, kind) {
@@ -416,28 +453,45 @@ async function sendNow(caps, path, kind) {
     if (r === false) return { sent: false, uncertain: false, why: `${label} 返回 false` };
     return { sent: false, uncertain: true, why: `${label} 没给明确回执（${String(r)}），不重发` };
   };
+  // 逐条试通道：只有在**确认没发出去**（sent/uncertain 都为 false）时才换下一条。
+  // 任何一次成功或回执未知都立刻收手 —— 换路就等于再发一遍。
+  const tries = [];
+  const attempt = async (channels) => {
+    let last = null;
+    for (const ch of channels) {
+      let r;
+      try {
+        r = judge(await ch.call(path), ch.name);
+      } catch (e) {
+        // 抛错也可能是"已经传上去但回执丢了"，所以同样标不确定 → 不再换路
+        r = { sent: false, uncertain: true, why: `${ch.name} 抛错: ${e instanceof Error ? e.message : String(e)}` };
+      }
+      tries.push(r.why);
+      last = r;
+      if (r.sent || r.uncertain) return r;
+    }
+    return last;
+  };
   try {
     if (kind === 'file') {
-      if (typeof caps.media !== 'function') {
-        return { sent: false, uncertain: false, why: '整首只能按文件发，但宿主没有 media 能力（不发语音条，否则会被截断）' };
+      const channels = fileChannels(caps);
+      if (!channels.length) {
+        return {
+          sent: false,
+          uncertain: false,
+          why: '整首只能按文件发，但这个宿主没有 file/media 能力（不发语音条，否则会被截断）',
+        };
       }
-      return judge(await caps.media('file', path), 'caps.media(file)');
+      const r = await attempt(channels);
+      // 文件通道都明确失败时，把每条的原因都带上，方便查是哪一层拒的
+      return tries.length > 1 ? { ...r, why: tries.join('；') } : r;
     }
     // kind=voice：先 voice，不行再退 media('voice')
-    let voiceWhy = '';
-    if (typeof caps.voice === 'function') {
-      const j = judge(await caps.voice(path), 'caps.voice');
-      if (j.sent || j.uncertain) return j; // 未知也不再补发，避免两条
-      voiceWhy = j.why;
-    }
-    if (typeof caps.media === 'function') {
-      const j = judge(await caps.media('voice', path), 'caps.media(voice)');
-      if (!j.sent && !j.uncertain && voiceWhy) return { ...j, why: `${voiceWhy}；${j.why}` };
-      return j;
-    }
-    return { sent: false, uncertain: false, why: voiceWhy || 'caps 里没有 voice/media' };
+    const channels = voiceChannels(caps);
+    if (!channels.length) return { sent: false, uncertain: false, why: 'caps 里没有 voice/media' };
+    const r = await attempt(channels);
+    return tries.length > 1 ? { ...r, why: tries.join('；') } : r;
   } catch (e) {
-    // 抛错也可能是"已经传上去但回执丢了"，所以同样标不确定
     return { sent: false, uncertain: true, why: `直发抛错: ${e instanceof Error ? e.message : String(e)}` };
   }
 }

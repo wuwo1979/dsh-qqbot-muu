@@ -19,7 +19,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$LogPath = ""
+    [string]$LogPath = "",
+    # 2026-12-23：无副作用预览。只生成三个任务的 XML、逐项校验、打印摘要；
+    #   不 Register、不 powercfg、不 Disable 任何东西。运维与自检都靠它先看一眼。
+    [switch]$Preview
 )
 # 2026-12-19: repo root derived from this script's own location
 $QQBOT_ROOT = Split-Path -Parent $PSScriptRoot
@@ -56,10 +59,15 @@ $sid = $id.User.Value
 $account = $env:USERDOMAIN + '\' + $env:USERNAME
 
 Log ('user=' + $account + '  sid=' + $sid + '  elevated=' + $isAdmin)
-if (-not $isAdmin) {
+# 2026-12-23：-Preview 是只读操作（只生成并校验 XML，不注册、不动电源设置），
+#   所以不受提权门槛约束 —— 没管理员权限也能先预览核对，这正是预览的用处。
+if (-not $isAdmin -and -not $Preview) {
     Log 'FATAL: 不是管理员权限，什么都做不了。请用 install-schedule.cmd 走 UAC。'
     Log 'INSTALL_FAILED rc=5 reason=not-elevated'
     exit 5
+}
+if (-not $isAdmin -and $Preview) {
+    Log 'PREVIEW mode: not elevated, that is fine (nothing will be registered).'
 }
 
 $fail = 0
@@ -67,6 +75,17 @@ $fail = 0
 # ---------------------------------------------------------------------------
 # 1. 打开休眠（S4）
 # ---------------------------------------------------------------------------
+# 2026-12-23：整段 1/2 都是写电源设置的，-Preview 下必须整块跳过。
+#   之前预览虽然「不注册任务」，却照跑 powercfg /hibernate on 和 RTCWAKE 写入 ——
+#   那不是预览，是在后台改用户电源配置。预览只能读，不能写。
+if ($Preview) {
+    Log '--- [1][2] SKIPPED in preview: powercfg writes are not performed ---'
+    # 只读一次当前状态，方便人对着看，绝不写
+    $pcfgA = (& powercfg.exe /a 2>&1 | Out-String)
+    Log ('powercfg /a (read-only) => ' + ($pcfgA.Trim() -replace "`r?`n", ' / '))
+    $hib = 'C:\hiberfil.sys'
+    Log ('hiberfil.sys exists = ' + [bool](Get-Item -LiteralPath $hib -Force -ErrorAction SilentlyContinue))
+} else {
 Log '--- [1] enable hibernate (S4) ---'
 $hib = 'C:\hiberfil.sys'
 $before = [bool](Get-Item -LiteralPath $hib -Force -ErrorAction SilentlyContinue)
@@ -110,6 +129,7 @@ $rtc = 'bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d'
 & powercfg.exe /setactive SCHEME_CURRENT 2>&1 | Out-Null
 $q = & powercfg.exe /query SCHEME_CURRENT SUB_SLEEP $rtc 2>&1 | Out-String
 Log ('RTCWAKE query => ' + ($q.Trim() -replace "`r?`n", ' / '))
+}   # end else (not -Preview)
 
 # ---------------------------------------------------------------------------
 # 3/4. 注册任务（XML 方式，直接控制 WakeToRun）
@@ -134,9 +154,14 @@ function New-TaskXml {
         [string]$ArgLine,   # 不能叫 $Args：那是 PowerShell 自动变量，插值恒为空（2026-11-26 的 bug）
         [string]$WorkDir,
         [bool]$WithLogonTrigger,
-        [string]$ExecLimit = 'PT30M'
+        [string]$ExecLimit = 'PT30M',
+        # 2026-12-23：StartWhenAvailable 以前硬编码 true。对 23:25 的休眠任务这是危险的 ——
+        #   一旦 23:25 断电/休眠错过了，开机后任务会「补跑」，大白天地把机器再休眠一次。
+        #   所以休眠任务必须 false；提醒与开机任务补跑无害，保持 true。
+        [bool]$StartWhenAvailable = $true
     )
     $wake = 'false'; if ($WakeToRun) { $wake = 'true' }
+    $swa = 'false'; if ($StartWhenAvailable) { $swa = 'true' }
     $logon = ''
     if ($WithLogonTrigger) {
         $logon = @"
@@ -184,7 +209,7 @@ function New-TaskXml {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
+    <StartWhenAvailable>$swa</StartWhenAvailable>
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings>
       <StopOnIdleEnd>false</StopOnIdleEnd>
@@ -211,26 +236,72 @@ function New-TaskXml {
 $script:sid = $sid
 $script:account = $account
 
+# 2026-12-23：任务参数一律在这里显式拼好再传进去。
+#   以前的写法是 -Args '/c "$QQBOT_ROOT\scripts\sleep-2325.cmd"' —— 单引号让 $QQBOT_ROOT
+#   原样留在 XML 里，任务到点执行的是字面量 "$QQBOT_ROOT\...\sleep-2325.cmd"，必然失败。
+#   现在用双引号 + 变量拼接，并在生成后逐条断言「没有残留的 $ 符号」。
+$argBoot = '/c "' + (Join-Path $QQBOT_ROOT 'scripts\boot-tasks.cmd') + '"'
+$argRemind = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $QQBOT_ROOT 'scripts\sleep-reminder.ps1') + '"'
+$argSleep = '/c "' + (Join-Path $QQBOT_ROOT 'scripts\sleep-2325.cmd') + '"'
+$workDir = Join-Path $QQBOT_ROOT 'scripts'
+
+function Assert-TaskXml {
+    # 生成后先验，再决定要不要注册。任何一条不过就抛，宁可不装也不装错。
+    param([string]$Name, [string]$Xml, [string]$ExpectExec, [string]$ExpectScript, [bool]$ExpectStartWhenAvailable)
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.LoadXml($Xml)   # XML 不合法会在这里抛
+    $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $cmd = $doc.SelectSingleNode('//t:Actions/t:Exec/t:Command', $ns).InnerText
+    $argsNode = $doc.SelectSingleNode('//t:Actions/t:Exec/t:Arguments', $ns)
+    $argText = if ($argsNode) { $argsNode.InnerText } else { '' }
+    $swa = $doc.SelectSingleNode('//t:Settings/t:StartWhenAvailable', $ns).InnerText
+    $problems = @()
+    if ($cmd -ne $ExpectExec) { $problems += "Command=$cmd 期望 $ExpectExec" }
+    if ($argText -notlike ('*' + $ExpectScript + '*')) { $problems += "Arguments 里找不到脚本 $ExpectScript" }
+    # 核心断言：不许有未展开的 PowerShell 变量残留
+    if ($argText -match '\$[A-Za-z_]') { $problems += "Arguments 里残留未展开变量: $argText" }
+    if (-not (Test-Path -LiteralPath $ExpectScript)) { $problems += "目标脚本不存在: $ExpectScript" }
+    if ($swa -ne $(if ($ExpectStartWhenAvailable) { 'true' } else { 'false' })) { $problems += "StartWhenAvailable=$swa 期望 $ExpectStartWhenAvailable" }
+    if ($problems.Count -gt 0) { throw ("任务 $Name 的 XML 校验失败: " + ($problems -join '; ')) }
+    return $true
+}
+
 # ---- 3. QQBootWake：07:30 唤醒 + AtLogOn ----
 Log '--- [3] QQBootWake (daily 07:30, WakeToRun=true, + AtLogOn) ---'
 $xmlBoot = New-TaskXml -StartBoundary '2026-11-26T07:30:00' -WakeToRun $true `
-    -Exec 'cmd.exe' -Args '/c "$QQBOT_ROOT\scripts\boot-tasks.cmd"' -WorkDir "$QQBOT_ROOT\scripts" `
-    -WithLogonTrigger $true -ExecLimit 'PT30M'
-if (-not (Set-TaskFromXml -Name 'QQBootWake' -Xml $xmlBoot)) { $fail++ }
+    -Exec 'cmd.exe' -ArgLine $argBoot -WorkDir $workDir `
+    -WithLogonTrigger $true -ExecLimit 'PT30M' -StartWhenAvailable $true
+[void](Assert-TaskXml -Name 'QQBootWake' -Xml $xmlBoot -ExpectExec 'cmd.exe' -ExpectScript (Join-Path $QQBOT_ROOT 'scripts\boot-tasks.cmd') -ExpectStartWhenAvailable $true)
+if (-not $Preview) { if (-not (Set-TaskFromXml -Name 'QQBootWake' -Xml $xmlBoot)) { $fail++ } }
 
 # ---- 4a. QQSleepReminder：23:20 ----
 Log '--- [4a] QQSleepReminder (daily 23:20 -> sleep-reminder.ps1) ---'
 $xmlRemind = New-TaskXml -StartBoundary '2026-11-25T23:20:00' -WakeToRun $false `
-    -Exec 'powershell.exe' -Args '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$QQBOT_ROOT\scripts\sleep-reminder.ps1"' -WorkDir "$QQBOT_ROOT\scripts" `
-    -WithLogonTrigger $false -ExecLimit 'PT10M'
-if (-not (Set-TaskFromXml -Name 'QQSleepReminder' -Xml $xmlRemind)) { $fail++ }
+    -Exec 'powershell.exe' -ArgLine $argRemind -WorkDir $workDir `
+    -WithLogonTrigger $false -ExecLimit 'PT10M' -StartWhenAvailable $true
+[void](Assert-TaskXml -Name 'QQSleepReminder' -Xml $xmlRemind -ExpectExec 'powershell.exe' -ExpectScript (Join-Path $QQBOT_ROOT 'scripts\sleep-reminder.ps1') -ExpectStartWhenAvailable $true)
+if (-not $Preview) { if (-not (Set-TaskFromXml -Name 'QQSleepReminder' -Xml $xmlRemind)) { $fail++ } }
 
 # ---- 4b. QQSleep2325：23:25 休眠 ----
+#   StartWhenAvailable=false：错过就错过，绝不在白天补跑一次休眠。
 Log '--- [4b] QQSleep2325 (daily 23:25 -> sleep-2325.cmd = shutdown /h /f) ---'
 $xmlSleep = New-TaskXml -StartBoundary '2026-11-25T23:25:00' -WakeToRun $false `
-    -Exec 'cmd.exe' -Args '/c "$QQBOT_ROOT\scripts\sleep-2325.cmd"' -WorkDir "$QQBOT_ROOT\scripts" `
-    -WithLogonTrigger $false -ExecLimit 'PT5M'
-if (-not (Set-TaskFromXml -Name 'QQSleep2325' -Xml $xmlSleep)) { $fail++ }
+    -Exec 'cmd.exe' -ArgLine $argSleep -WorkDir $workDir `
+    -WithLogonTrigger $false -ExecLimit 'PT5M' -StartWhenAvailable $false
+[void](Assert-TaskXml -Name 'QQSleep2325' -Xml $xmlSleep -ExpectExec 'cmd.exe' -ExpectScript (Join-Path $QQBOT_ROOT 'scripts\sleep-2325.cmd') -ExpectStartWhenAvailable $false)
+if (-not $Preview) { if (-not (Set-TaskFromXml -Name 'QQSleep2325' -Xml $xmlSleep)) { $fail++ } }
+
+if ($Preview) {
+    Write-Host ''
+    Write-Host '===== PREVIEW (no side effects: nothing registered, no powercfg) ====='
+    Write-Host ("QQBOT_ROOT = " + $QQBOT_ROOT)
+    Write-Host ("QQBootWake     StartWhenAvailable=true  Arg=" + $argBoot)
+    Write-Host ("QQSleepReminder StartWhenAvailable=true Arg=" + $argRemind)
+    Write-Host ("QQSleep2325    StartWhenAvailable=false Arg=" + $argSleep)
+    Write-Host 'all three task XMLs parsed and validated'
+    exit 0
+}
 
 # ---------------------------------------------------------------------------
 # 5. Disable 旧任务（只 Disable，不删：/s 会让 07:30 唤醒失效）

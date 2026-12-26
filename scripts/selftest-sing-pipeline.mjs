@@ -332,7 +332,8 @@ else:
     for f in (O8,):
         try:
             f.unlink()
-        except FileNotFoundError:
+        except OSError:
+            # ffmpeg 用 -y 覆盖输出；沙箱/占用导致删不掉旧成品时不必中断探针
             pass
     from types import SimpleNamespace as _NS
     a8 = _NS(profile="singing", mix_config=str(_CFG), no_profile=False,

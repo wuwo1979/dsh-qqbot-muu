@@ -3,6 +3,7 @@ export class StreamingWriter {
     fullText = '';
     session = null;
     sentChunkCount = 0;
+    lastSentText = '';
     failed = false;
     finished = false;
     aborted = false;
@@ -49,6 +50,7 @@ export class StreamingWriter {
         if (this.session) {
             try {
                 await this.session.complete();
+                return this.sentChunkCount > 0 && this.lastSentText === this.fullText;
             }
             catch (err) {
                 this.deps.logger.error(`im-qqbot: stream complete failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -98,7 +100,9 @@ export class StreamingWriter {
             }
         }
         try {
-            await this.session.update(this.fullText);
+            const submitted = this.fullText;
+            await this.session.update(submitted);
+            this.lastSentText = submitted;
             this.sentChunkCount++;
         }
         catch (err) {

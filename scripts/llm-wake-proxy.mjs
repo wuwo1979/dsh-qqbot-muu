@@ -118,6 +118,26 @@ function anchorPath(cmd) {
   return `"${join(REPO_ROOT, head)}"` + tail;
 }
 
+// For fixed-profile launchers a stale registry must not advertise more than
+// --max-context. A user-selected smaller budget still takes precedence.
+function profileContext(m) {
+  const requested = String(m.context || '32k');
+  const name = String(m.start || '').trim().replace(/^"|"$/g, '').split(/[\\/]/).pop().toLowerCase();
+  const profile = new Map([
+    ['start_strata_qwen4_ud_fast.bat', 'strata-qwen4-ud-fast.json'],
+    ['start_strata_qwen4_ud.bat', 'strata-qwen4-ud-341k.json'],
+    ['start_strata_uncensored.bat', 'strata-qwen36-uncensored.json'],
+  ]).get(name);
+  if (!profile) return requested;
+  try {
+    const { args } = JSON.parse(readFileSync(join(REPO_ROOT, 'services', 'compute', profile), 'utf8'));
+    const pos = args.indexOf('--max-context');
+    const cap = pos >= 0 ? Number(args[pos + 1]) : 0;
+    if (Number.isSafeInteger(cap) && cap > 0 && cap < ctxTokens(requested)) return String(cap);
+  } catch { log('无法读取本地上下文上限：' + profile); }
+  return requested;
+}
+
 function loadRegistry() {
   try {
     if (!existsSync(REGISTRY)) return FALLBACK;
@@ -131,7 +151,7 @@ function loadRegistry() {
       // 2026-12-20：原来是 `|| 8080`。没写 port 的条目会静默指向代理自己的端口，
       // 和 FALLBACK 是同一个坑（透传给自己 / 探到自己）。缺 port 就该用推理端口 8180。
       port: Number(m.port) || 8180,
-      context: String(m.context || '32k'),
+      context: profileContext(m),
       start: anchorPath(m.start),
       stop: anchorPath(m.stop),
       enabled: m.enabled !== false,
@@ -227,7 +247,7 @@ function probe(port, path = '/v1/models') {
   });
 }
 
-function run(cmd) {
+function run(cmd, onFailure) {
   if (!cmd) return false;
   try {
     // windowsVerbatimArguments：把整条命令原样交给 cmd /c。
@@ -241,7 +261,11 @@ function run(cmd) {
     const child = spawn('cmd.exe', ['/c', cmd], {
       stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true,
     });
-    child.on('error', (e) => log(`命令启动失败：${e instanceof Error ? e.message : String(e)} :: ${cmd}`));
+    child.on('error', (e) => {
+      onFailure?.();
+      log('命令启动失败：' + String(e?.message || e));
+    });
+    child.once('exit', (code) => { if (code !== 0) onFailure?.(); });
     child.on('exit', (code, signal) => log(`命令退出 code=${code} signal=${signal || '-'} :: ${cmd.slice(0, 120)}`));
     child.unref();
     return true;
@@ -298,13 +322,19 @@ function wake(entry) {
     }
     const cmd = entry.start.replace(/\{context\}/g, entry.context);
     log(`[${entry.id}] ${entry.port} 不在，拉起：${cmd}`);
-    if (!run(cmd)) return false;
+    let launchFailed = false;
+    if (!run(cmd, () => { launchFailed = true; })) return false;
     while (Date.now() - t0 < WAKE_TIMEOUT_MS) {
       if (await probe(entry.port)) {
         const s = Math.round((Date.now() - t0) / 1000);
         bootInfo.set(entry.id, { startedAt: t0, lastMs: Date.now() - t0, ok: true });
         log(`[${entry.id}] 就绪，用时 ${s}s（context=${entry.context}）`);
         return true;
+      }
+      if (launchFailed) {
+        bootInfo.set(entry.id, { startedAt: t0, lastMs: Date.now() - t0, ok: false });
+        log('[' + entry.id + '] 启动命令异常退出，停止等待，请检查启动日志');
+        return false;
       }
       await new Promise((r) => setTimeout(r, 4000));
     }

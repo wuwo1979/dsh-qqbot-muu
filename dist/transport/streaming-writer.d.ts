@@ -36,7 +36,7 @@ export declare class StreamingWriter {
     /** 追加增量文本，节流（throttle）后 update 全量 */
     append(delta: string): void;
     /** 结束：flush 最终文本 + complete 收尾 */
-    finish(): Promise<void>;
+    finish(): Promise<boolean | undefined>;
     /** 中止（异常/取消）：关闭已打开的流式会话，避免悬挂 */
     abort(): void;
     /** 入队一次 update（串行，保证顺序） */

@@ -6,6 +6,8 @@ import { rememberBotReply } from '../features/bot-reply-memo.js';
 import { extHookTimeoutMs, shouldSkipOutboundText } from '../features/runtime-tuning.js';
 import { softenOutbound } from '../features/style-layer.js';
 import { dataRootOf } from '../gateway/data-root.js';
+import { reviewFinalCopy, StreamingReviewBuffer } from '../features/outbound-review.js';
+import { confirmReply,confirmBatch,receiptForBatch,validDelivery } from '../features/catchup.js';
 /** 流式输出节流间隔(ms)：连续 chunk 累积后停顿该间隔才推送 */
 const STREAM_THROTTLE_MS = 200;
 /**
@@ -87,6 +89,8 @@ extHook) {
         }
     }
     // 引用消息(2026-09-13 主人定): 正文里的 [rf:短号] → 查本地台账还原完整 msg_id → 以"引用"形式发出
+    // A skipped, failed or timed-out extension must not release the raw text.
+    text = reviewFinalCopy(text,{channel:'qq',logger:extHook?.logger,dataRoot:extHook?.dataRoot}).text;
     const ref = extractRefTag(text);
     const refId = (() => {
         const idx = ref?.index;
@@ -180,7 +184,17 @@ extHook) {
                         rememberBotReply(tgt.targetId, chunk);
                 }
                 catch { /* ignore */ }
-                await bot.sendMarkdown(tgt, chunk);
+                const delivery=extHook?.delivery;
+                if(delivery) {
+                    if(tgt.scope!==delivery.scope || String(tgt.targetId)!==delivery.peer || !validDelivery(delivery)) return;
+                    let received=false;
+                    await bot.sendMarkdown({...tgt,[receiptForBatch]:id=>{ if(id) received=true; }},chunk);
+                    if (!received) delivery.missing=true;
+                    else delivery.accepted++;
+                } else if(extHook?.nonReply) {
+                    // Notices and tool progress can carry msgId but are not answers.
+                    await bot.sendMarkdown({...tgt,[receiptForBatch]:()=>{}},chunk);
+                } else await bot.sendMarkdown(tgt, chunk);
                 onBlockSent?.(chunk, tgt);
                 if (ci < chunks.length - 1)
                     await new Promise((r) => setTimeout(r, 500));
@@ -220,14 +234,21 @@ export class OutboundBuffer {
         this.onBlockSent = onBlockSent;
         this.refLookup = refLookup;
         this.config = config;
+        const ticket=record.retryCatchup?.delivery;
+        this.delivery=ticket ? {...ticket,accepted:0,missing:false} : null;
         this.writer = streamingEnabled
             ? new StreamingWriter({ bot, target: record.replyTarget, logger, throttleMs: STREAM_THROTTLE_MS })
             : null;
+        if (this.writer) this.review = new StreamingReviewBuffer({
+            channel:'qq-stream',logger,dataRoot:config ? dataRootOf(config) : undefined
+        }, piece => {
+            if(!this.delivery || validDelivery(this.delivery)) this.writer.append(piece);
+        });
     }
     /** 追加文本增量 */
     append(text) {
         this.buffer += text;
-        this.writer?.append(text);
+        this.review?.append(text);
     }
     /** 获取当前累积文本 */
     get text() {
@@ -240,10 +261,18 @@ export class OutboundBuffer {
         this.flushing = true;
         try {
             if (this.writer) {
-                await this.writer.finish();
-                // 流式成功（未降级）→ 直接返回
-                if (!this.writer.shouldFallback)
+                this.review.finish();
+                if(this.delivery && !validDelivery(this.delivery)){this.writer.abort();return}
+                const complete = await this.writer.finish();
+                // 已发部分内容时禁止自动重发全文，收尾失败单独标记。
+                if (!this.writer.shouldFallback) {
+                    const t = this.writer.deps.target;
+                    if(this.delivery) confirmBatch({...this.delivery,uncertain:!complete});
+                    else if (t?.msgId && this.config?.appId && this.config.catchup?.enabled !== false)
+                        confirmReply({dataRoot:dataRootOf(this.config),appId:this.config.appId,
+                            scope:t.scope,peerId:t.targetId,id:t.msgId,uncertain:!complete,logger:this.logger});
                     return;
+                }
             }
             // 降级：静态发送（writer 不存在 or 流式失败）→ 富媒体感知发送
             // 0.1.6：把 target / sender / phase 传给扩展链。
@@ -252,7 +281,8 @@ export class OutboundBuffer {
             // ★ 2026-12-13：流式/普通正文原来绕过了 `send()` 里的风格层（违禁词/八股），
             //   于是「禁止词又失效」—— 短句里的违禁词被上面那条“保留原文”兜底放回去，
             //   长句里则压根没走后处理。这里在**所有正文**进入扩展链/分块前统一削一遍。
-            let body = this.buffer;
+            if(this.delivery && !validDelivery(this.delivery)) return;
+            let body = this.review?.final || this.buffer;
             if (this.config?.styleLayerOn !== false && this.config?.stylePostProcessOn !== false) {
                 try {
                     body = softenOutbound(body, {
@@ -265,7 +295,9 @@ export class OutboundBuffer {
                     this.logger.debug?.('im-qqbot: style 后处理失败(用原文): ' + (err instanceof Error ? err.message : String(err)));
                 }
             }
-            await sendRichOutbound(this.bot, this.record.replyTarget, body, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, { target: this.record.replyTarget, sender: this.bot, logger: this.logger, turnId: this.record.sessionKey, phase: 'send' });
+            await sendRichOutbound(this.bot, this.record.replyTarget, body, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, { target: this.record.replyTarget, sender: this.bot, logger: this.logger, turnId: this.record.sessionKey, phase: 'send', delivery:this.delivery, dataRoot:this.config ? dataRootOf(this.config) : undefined });
+            if(this.delivery && this.delivery.accepted)
+                confirmBatch({...this.delivery,uncertain:this.delivery.missing});
         }
         catch (err) {
             this.logger.error(`im-qqbot: flush failed: ${err instanceof Error ? err.message : String(err)}`);

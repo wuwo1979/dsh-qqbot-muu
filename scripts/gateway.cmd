@@ -26,16 +26,16 @@ goto :usage
 :start
 call :probe
 if not errorlevel 1 (
-  echo [gateway] ѾУ%BASE%
+  echo [gateway] already up at %BASE%
   call :status
   exit /b 0
 )
 if not exist "%ROOT%\app.py" (
-  echo [gateway] Ҳ %ROOT%\app.py
+  echo [gateway] missing %ROOT%\app.py
   exit /b 1
 )
 if not exist "%QQBOT_ROOT%\logs" mkdir "%QQBOT_ROOT%\logs"
-echo [gateway] ...
+echo [gateway] starting ...
 start "" /b "%PY%" "%ROOT%\app.py" >>"%OUT%" 2>&1
 set /a tries=0
 :waitloop
@@ -44,20 +44,20 @@ set /a tries+=1
 call :probe
 if not errorlevel 1 goto :started
 if %tries% GEQ 20 (
-  echo [gateway] ʧܣ־
+  echo [gateway] failed to start, tail of the log:
   %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "Get-Content -Tail 25 '%OUT%'"
   exit /b 1
 )
 goto :waitloop
 :started
-echo [gateway] 
+echo [gateway] started
 call :status
 exit /b 0
 
 :stop
 call :probe
 if errorlevel 1 (
-  echo [gateway] ûС
+  echo [gateway] not running
   goto :cleanpid
 )
 if exist "%PIDFILE%" (
@@ -68,7 +68,7 @@ if exist "%PIDFILE%" (
 %SystemRoot%\System32\ping.exe -n 2 127.0.0.1 >nul
 call :probe
 if not errorlevel 1 (
-  echo [gateway]  pid ûͣİ˿ 8090 ...
+  echo [gateway] pid is gone but port 8090 is still held; killing the listener
   for /f "tokens=5" %%p in ('netstat -ano ^| findstr /c:":8090 " ^| findstr /i "LISTENING"') do (
     taskkill /F /PID %%p >nul 2>&1
   )
@@ -76,10 +76,10 @@ if not errorlevel 1 (
 %SystemRoot%\System32\ping.exe -n 2 127.0.0.1 >nul
 call :probe
 if not errorlevel 1 (
-  echo [gateway] ֹͣʧܣֶ 8090 ˿ڡ
+  echo [gateway] stop failed, another process still holds port 8090
   exit /b 1
 )
-echo [gateway] ֹͣ
+echo [gateway] stopped
 :cleanpid
 if exist "%PIDFILE%" del /q "%PIDFILE%" >nul 2>&1
 exit /b 0
@@ -92,10 +92,10 @@ goto :start
 :status
 call :probe
 if errorlevel 1 (
-  echo [gateway] ״̬δ ^(%BASE% Ӧ^)
+  echo [gateway] status down ^(no answer at %BASE%^)
   exit /b 3
 )
-echo [gateway] ״̬ %BASE%
+echo [gateway] status up %BASE%
 curl.exe -s --max-time 5 "%BASE%/healthz"
 echo.
 exit /b 0
@@ -103,18 +103,18 @@ exit /b 0
 :panel
 call :probe
 if errorlevel 1 (
-  echo [gateway] ûִУ%~nx0 start
+  echo [gateway] not running, try: %~nx0 start
   exit /b 3
 )
 start "" "%BASE%/"
-echo [gateway] Ѵ壺%BASE%/
+echo [gateway] opening %BASE%/
 exit /b 0
 
 :log
 if exist "%QQBOT_ROOT%\logs\gateway.log" (
   %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "Get-Content -Tail 30 -Encoding UTF8 '%QQBOT_ROOT%\logs\gateway.log'"
 ) else (
-  echo û־
+  echo no log yet
 )
 exit /b 0
 
@@ -123,11 +123,11 @@ curl.exe -s -o nul --max-time 2 "%BASE%/healthz"
 exit /b %errorlevel%
 
 :usage
-echo ÷%~nx0 {start^|stop^|restart^|status^|panel-url^|log}
+echo usage: %~nx0 {start^|stop^|restart^|status^|panel-url^|log}
 echo   start       ^(127.0.0.1:8090^)
-echo   stop       ֹͣ
-echo   restart    
-echo   status     ״̬ ^(JSON^)
-echo   panel-url  Ĭ
-echo   log         30 ־
+echo   stop        stop the service
+echo   restart     stop, then start
+echo   status      current state ^(JSON^)
+echo   panel-url   open the control panel in the default browser
+echo   log         last 30 lines of the service log
 exit /b 1

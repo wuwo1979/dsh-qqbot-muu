@@ -26,6 +26,8 @@ export class ModelResolver {
         this.ctx = ctx;
         this.config = config;
         this.logger = logger;
+        this._brokenRoutes = new Map(); // routeKey -> { at, reason }
+        this._catalogCache = null;
         // 偏好文件跟着 dataRoot 走（{dataRoot}/.qqbot/model-prefs.json），不再孤零零丢在 C 盘家目录
         this.prefs = new PrefsStore(config.debug ? (msg) => this.logger?.debug(msg) : undefined, (() => { try {
             return join(dataRootOf(config), '.qqbot');
@@ -127,6 +129,169 @@ export class ModelResolver {
     /** 清会话 preset 覆盖 */
     clearSessionPreset(sessionKey) {
         this.prefs.clearSessionPreset(sessionKey);
+    }
+    /**
+     * 路由可用性护栏（2026-12-25 修）。
+     *
+     * 线上真实故障：宿主当前默认选择残留为 `deveco-free / ds-1017`，但该 provider
+     * 没有注册 adapter；QQ 会话新建/恢复后第一轮直接 `NO_ADAPTER`，还会出现
+     * 「刚开的新会话就报错」。新会话越容易开，坏路由就扩散得越快。
+     *
+     * 规则：
+     *   1. 新建/恢复会话前，用宿主 llm 的 provider/model 目录核对路由；
+     *   2. 目录里没有（或刚在运行时报过 NO_ADAPTER）→ 自动回退到可用模型；
+     *   3. 目录本身读不到（无宿主/测试替身）→ 不拦截，保持原路由，避免误伤离线场景；
+     *   4. 原本是会话 override 的坏路由会被修复并持久化，避免下一轮又掉回去。
+     */
+    _normRoute(route) {
+        if (!route || typeof route !== 'object')
+            return null;
+        const provider = String(route.provider || '').trim();
+        const model = String(route.model || '').trim();
+        if (!provider || !model)
+            return null;
+        return { provider, model };
+    }
+    routeKeyOf(route) {
+        const n = this._normRoute(route);
+        return n ? `${n.provider}/${n.model}` : '';
+    }
+    /** 运行期报过 NO_ADAPTER / 模型不存在的路由，短时拉黑（默认 10 分钟） */
+    markRouteBroken(route, reason = '', providerOnly = false) {
+        const n = this._normRoute(route);
+        if (!n)
+            return;
+        const key = providerOnly ? `${n.provider}/*` : `${n.provider}/${n.model}`;
+        this._brokenRoutes.set(key, { at: Date.now(), reason: String(reason || '') });
+    }
+    isRouteBroken(route) {
+        const n = this._normRoute(route);
+        if (!n)
+            return false;
+        const now = Date.now();
+        const ttl = 10 * 60 * 1000;
+        for (const k of [`${n.provider}/${n.model}`, `${n.provider}/*`]) {
+            const hit = this._brokenRoutes.get(k);
+            if (!hit)
+                continue;
+            if (now - hit.at > ttl) {
+                this._brokenRoutes.delete(k);
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+    /** 宿主/设置里的可用模型目录；读不到返回 null（调用方据此不拦截） */
+    async availableModels(force = false) {
+        if (!force && this._catalogCache && Date.now() - this._catalogCache.at < 30_000)
+            return this._catalogCache.list;
+        const out = [];
+        const seen = new Set();
+        const hostSeenSet = new Set();
+        const push = (provider, id, into = out, seenSet = seen) => {
+            const p = String(provider || '').trim();
+            const m = String(id || '').trim();
+            if (!p || !m)
+                return;
+            const k = `${p}/${m}`;
+            if (seenSet.has(k))
+                return;
+            seenSet.add(k);
+            into.push({ provider: p, id: m });
+        };
+        const hostModels = [];
+        let hostSeen = false;
+        try {
+            const llm = this.getService('llm');
+            if (llm && typeof llm.listProviders === 'function') {
+                const providers = await llm.listProviders();
+                if (Array.isArray(providers)) {
+                    hostSeen = true;
+                    for (const p of providers) {
+                        const pid = typeof p === 'string' ? p : p?.id;
+                        if (!pid || typeof llm.listModels !== 'function')
+                            continue;
+                        try {
+                            const ms = await llm.listModels(pid);
+                            if (Array.isArray(ms))
+                                for (const m of ms)
+                                    push(pid, m?.id, hostModels, hostSeenSet);
+                        }
+                        catch { /* 单个 provider 列不出 → 跳过 */ }
+                    }
+                }
+            }
+        }
+        catch { /* 宿主服务不可用 → 当作未知 */ }
+        // 没有宿主 llm 服务：目录未知（离线/测试替身），不要拿 settings.yaml 里零散 provider 当成完整目录，
+        // 否则会把本来可用的自定义路由误判成"不存在"。
+        if (!hostSeen) {
+            this._catalogCache = { at: Date.now(), list: null };
+            return null;
+        }
+        for (const m of hostModels)
+            push(m.provider, m.id);
+        // 宿主列不出任何模型时再参考 settings.yaml 的 provider（旧宿主兼容）
+        if (!out.length)
+            for (const m of this.settings.readModels())
+                push(m.provider, m.id);
+        const list = out.length ? out : null;
+        this._catalogCache = { at: Date.now(), list };
+        return list;
+    }
+    async routeSelectable(route) {
+        const n = this._normRoute(route);
+        if (!n)
+            return false;
+        if (this.isRouteBroken(n))
+            return false;
+        const catalog = await this.availableModels();
+        if (!catalog)
+            return true; // 未知目录：不拦截
+        if (!catalog.length)
+            return true; // 没装任何宿主模型服务（离线/测试）：保持原路由
+        return catalog.some((x) => x.provider === n.provider && x.id === n.model);
+    }
+    async pickFallbackRoute() {
+        const catalog = await this.availableModels();
+        const candidates = [{ provider: 'deepseek-official', model: 'deepseek-flash' }];
+        if (Array.isArray(catalog))
+            for (const m of catalog)
+                candidates.push({ provider: m.provider, model: m.id });
+        for (const c of candidates) {
+            if (this.isRouteBroken(c))
+                continue;
+            if (Array.isArray(catalog) && catalog.length > 0) {
+                if (!catalog.some((x) => x.provider === c.provider && x.id === c.model))
+                    continue;
+            }
+            return c;
+        }
+        return { provider: 'deepseek-official', model: 'deepseek-flash' };
+    }
+    /**
+     * 返回真实可用的路由。合法就原样返回；不合法就回退并修复 override。
+     * @param {string} sessionKey
+     * @param {string} sessionId
+     * @param {{provider:string,model:string}|null} [preferred]
+     */
+    async resolveUsableRoute(sessionKey, sessionId, preferred) {
+        const primary = this._normRoute(preferred) || this.resolveDefault();
+        if (await this.routeSelectable(primary))
+            return primary;
+        const fallback = await this.pickFallbackRoute();
+        try {
+            this.logger?.warn?.(`[model] 路由不可用 ${primary.provider}/${primary.model}，自动回退到 ${fallback.provider}/${fallback.model}`);
+        }
+        catch { /* ignore */ }
+        try {
+            const key = sessionKey ? this.overrideKey(sessionKey, sessionId) : '';
+            if (key && this.prefs.hasOverride(key))
+                this.prefs.setOverride(key, fallback);
+        }
+        catch { /* ignore */ }
+        return fallback;
     }
     /**
      * 解析默认模型路由（不含 per-peer 偏好）

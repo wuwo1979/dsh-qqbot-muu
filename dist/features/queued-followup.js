@@ -42,6 +42,7 @@ const DEFAULT_MAX_WAIT_MS = 90_000;
 /** 忙/失败后的重试间隔 */
 const RETRY_MS = 1200;
 /** 单条正文上限，避免把整段上下文塞进队列 */
+import { validDelivery, deferBeforeDispatch } from './catchup.js';
 const MAX_ITEM_CHARS = 4000;
 /** 合并后正文上限 */
 const MAX_MERGED_CHARS = 8000;
@@ -158,7 +159,15 @@ async function drain(key) {
       if (!text)
         continue;
       try {
-        agent.followup(await buildMessage(text, q.opts?.sourceKind, q.opts?.makeMessage));
+        const options=q.opts;
+        const retry=items.length===1 && options.sourceKind==='catchup' ? options.retryCatchup : undefined;
+        const message = await buildMessage(text, options.sourceKind, options.makeMessage);
+        if(retry?.delivery && (!validDelivery(retry.delivery) || q.items.length)){
+          deferBeforeDispatch(retry.delivery);
+          continue;
+        }
+        if (rec) rec.retryCatchup=retry;
+        agent.followup(message);
         if (rec) {
           // 与真人入站同语义：发出去即算回合开始，debounce 见忙会继续攒消息
           rec.queuedFollowupPending = false;
@@ -231,9 +240,14 @@ export function queueFollowup(opts = {}) {
   // 同一会话可能换了 agent 实例（热重载/自愈）→ 以最新一次调用为准
   q.agent = agent;
   q.record = record ?? q.record;
-  q.opts = { ...q.opts, ...opts };
+  if(opts.retryCatchup?.delivery && (q.items.length || q.sending)) return 'dup';
+  if(q.items.length && q.opts?.retryCatchup?.delivery){
+    deferBeforeDispatch(q.opts.retryCatchup.delivery);
+    q.items.length=0;
+  }
+  q.opts = { ...q.opts, ...opts, retryCatchup:opts.retryCatchup };
   pruneSeen(q, now);
-  const dedupeMs = Number(q.opts?.dedupeMs ?? DEFAULT_DEDUPE_MS);
+  const dedupeMs = opts.retryCatchup?.delivery ? 0 : Number(q.opts?.dedupeMs ?? DEFAULT_DEDUPE_MS);
   if (dedupeMs > 0) {
     const hit = q.seen.get(text);
     if (typeof hit === 'number' && now - hit < dedupeMs) {

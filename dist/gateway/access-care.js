@@ -7,6 +7,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { hasOperatorGrant } from '../features/operator-grants.js';
 
 const CARE_CACHE_TTL = 5000;
 // 2026-12-17（P0 级鉴权）：缓存原来只按时间、不区分 dataRoot——同进程多账号时，
@@ -46,7 +47,7 @@ export function resetCareCache() {
  *            闭包内现读名单，天然支持"改名单不重启"。
  * 其余模式 → 原样透传（allowlist 空名单 = 拒绝所有人，绝不回落 ['*']）。
  */
-export function accessScopeOf(kind, mode, cfgAllow, dataRoot, extraAllow = []) {
+export function accessScopeOf(kind, mode, cfgAllow, dataRoot, extraAllow = [], grantConfig) {
     if (mode === 'care') {
         return { mode: 'allowlist', allow: [...extraAllow, (ctx) => {
             const m = ctx?.message || {};
@@ -55,7 +56,8 @@ export function accessScopeOf(kind, mode, cfgAllow, dataRoot, extraAllow = []) {
             if (cfgAllow.includes(id) || cfgAllow.includes('*') || extraAllow.includes('*')) return true;
             const lists = readCareLists(dataRoot);
             const list = kind === 'group' ? lists.groups : lists.people;
-            return list.includes(id) || list.includes('*');
+            return list.includes(id) || list.includes('*') || (kind === 'c2c' && !!grantConfig &&
+                hasOperatorGrant({appId:grantConfig.appId,dataRoot,owners:grantConfig.groupAdmin?.owners},id,'c2c.access'));
         }] };
     }
     return { mode, allow: cfgAllow };

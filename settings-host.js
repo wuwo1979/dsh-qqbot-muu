@@ -42,13 +42,35 @@ import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getStickerStore } from 'dsh-qqbot-muu/sticker-store';
 import { getScheduleStore } from 'dsh-qqbot-muu/schedule-store';
+import { listOperatorGrants } from 'dsh-qqbot-muu/operator-grants';
+import { reviewRelationships } from 'dsh-qqbot-muu/relationship-review';
+import { listPendingReview, resolvePendingReview } from 'dsh-qqbot-muu/catchup';
+import { recoveryStatus } from 'dsh-qqbot-muu/model-recovery';
 
 export const name = 'qqbot-settings';
-/** 浮窗右上角版本戳：每次请求现读包内 package.json，别在客户端写死构建号。 */
+/**
+ * 浮窗右上角版本戳：每次请求现读包内 package.json，别在客户端写死构建号。
+ * ⚠️ 注意这读的是**磁盘**版本，不等于内存里正在跑的代码版本 ——
+ *   pnpm 把 file: 依赖复制进 node_modules，磁盘改成 0.1.33 之后，
+ *   即便进程还跑着 0.1.30 的代码，这里也会显示 0.1.33（"假升级"）。
+ *   运行中版本由该模块**被加载那一刻**记下的 LOADED_VERSION 提供，两者分开报。
+ */
 function readPluginVersion() {
   try { return String(JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')).version || 'unknown'); }
   catch { return 'unknown'; }
 }
+/**
+ * 本模块被宿主 import 那一刻读到的版本 = 进程内真正在跑的版本。
+ * 之后磁盘再变它也不变，正好用来识别"改了没重启"。
+ */
+const LOADED_VERSION = (() => {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    return String(JSON.parse(readFileSync(join(here, 'package.json'), 'utf8')).version || '');
+  } catch { return ''; }
+})();
+const LOADED_AT = Date.now();
+
 function localPythonCandidates() {
   const out = [];
   for (const root of [__repoRoot(), process.cwd()]) {
@@ -661,7 +683,19 @@ export function apply(ctx) {
   } catch { /* 断言失败不影响装载 */ }
   // ── 临时诊断(排查"设置读取失败"): settings 服务可用性 + 已注册命名空间 ──
   route(ctx, 'GET', '/api/qqbot-settings/version', async (_req, res) => {
-    writeJson(res, 200, { ok: true, version: readPluginVersion() });
+    const disk = readPluginVersion();
+    const running = LOADED_VERSION;
+    const same = !!running && running === disk;
+    writeJson(res, 200, {
+      ok: true,
+      version: disk,
+      // 三态分开报：磁盘 / 运行中 —— 混成一个就是"假升级"的根源
+      running,
+      loadedAt: new Date(LOADED_AT).toISOString(),
+      inSync: same,
+      needRestart: !same,
+      summary: !running ? 'unknown' : (same ? 'running-current' : 'restart-needed'),
+    });
   });
   route(ctx, 'GET', '/api/qqbot-settings/_debug', async (_req, res) => {
     try {
@@ -999,11 +1033,36 @@ export function apply(ctx) {
   route(ctx, 'GET', '/api/qqbot-settings/known-chats', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
-      const store = dirOf(u, 'dataDir') ? getStickerStore(dirOf(u, 'dataDir')) : getStickerStore();
-      const dataDir = store.dataDir;
+      // 2026-12-23 P0-B：多账号串数据的直接源头。
+      //   以前只看 dataDir（客户端传什么就用什么）。前端拿的是 state.accts 里当前账号的 dataDir，
+      //   切号瞬间若还是旧账号的值，就会把 A 的私聊对象吐给 B 的界面。
+      //   修法分两层，各管各的：
+      //   ① 台账文件按 dataDir 读（显式传来的目录就是权威位置）；
+      //   ② 归属按 ns 判 —— 若该 dataDir 推出来的账号根与 ns 指向的账号根对不上，说明这份台账
+      //      不属于当前账号，一律不读。这样即使 dataDir 传错了，也只会读到空，不会读到别人的。
+      const reqNs = String(u.searchParams.get('ns') || '').trim();
+      let dataDir = getStickerStore(dirOf(u, 'dataDir')).dataDir;
+      let ownerMismatch = false;
+      if (reqNs) {
+        try {
+          const nb = nsBot(reqNs);
+          const nsRoot = nb && typeof resolveMemoryRoot === 'function' ? resolveMemoryRoot(nb) : '';
+          if (nsRoot) {
+            const dir = dataDir;
+            const root = nsRoot;
+            // 同根或同目录都算同一账号；两者都能解析出来、却互不包含 → 判为不属于本账号
+            const inside = dir === root || dir.startsWith(root + sep) || root.startsWith(dir + sep);
+            if (!inside) ownerMismatch = true;
+          }
+        } catch { /* ns 推不出来就不判归属，退回纯 dataDir 行为 */ }
+      }
+      const store = { dataDir };
       const lines = [];
       try {
-        const raw = readFileSync(join(dataDir, 'known-chats.jsonl'), 'utf8');
+        // 归属不符（dataDir 不属于 ns 指向的账号）→ 这份台账是别人的，一个字都不读。
+        //   静默返回空表，前端表现为"这个账号还没有私聊对象"，不会看到别的账号的人。
+        if (!ownerMismatch) {
+          const raw = readFileSync(join(dataDir, 'known-chats.jsonl'), 'utf8');
         for (const l of raw.split('\n')) {
           const t = l.trim();
           if (!t) continue;
@@ -1013,6 +1072,7 @@ export function apply(ctx) {
               lines.push({ ts: typeof o.ts === 'number' ? o.ts : 0, scope: o.scope, id: o.id, name: typeof o.name === 'string' ? o.name : undefined });
             }
           } catch { /* 坏行跳过 */ }
+          }
         }
       } catch { /* 台账文件尚不存在 */ }
       const map = new Map();
@@ -5070,8 +5130,8 @@ function extCfgPath(root, which) {
     { id: 'draw', name: '画图', icon: '🎨', group: 'content', order: 10, default: true, config: 'draw-config.json', surfaces: { dock: [] }, desc: '本地出图', effect: '关掉后不加载模型、不占显存' },
     { id: 'video', name: '视频创作台', icon: '🎬', group: 'content', order: 20, default: true, config: null, surfaces: { dock: ['video'] }, desc: '文生 / 图生视频、分镜', effect: '关掉后浮窗不显示创作台' },
     { id: 'voice', name: '语音合成', icon: '🔊', group: 'content', order: 30, default: true, config: 'voice-config.json', surfaces: { dock: [] }, desc: 'TTS 念回复', effect: '关掉后只发文字' },
-    { id: 'pet', name: '桌宠与外观', icon: '🐋', group: 'companion', order: 10, default: true, config: null, surfaces: { dock: ['games'] }, desc: '桌宠多形态 / 动作 / 衣服', effect: '关掉后桌宠卡片消失' },
-    { id: 'games', name: '小游戏陪玩', icon: '🎮', group: 'companion', order: 20, default: false, config: null, surfaces: { dock: ['games'] }, desc: '猜数字 / 成语接龙 / 海龟汤', effect: '默认关，关掉后不开局' },
+    { id: 'pet', name: '桌宠陪伴', icon: '🐋', group: 'companion', order: 10, default: true, config: null, surfaces: { dock: ['games'] }, desc: '桌宠多形态 / 动作 / 衣服', effect: '关掉后桌宠卡片消失' },
+    { id: 'games', name: '小游戏', icon: '🎮', group: 'companion', order: 20, default: false, config: null, surfaces: { dock: ['games'] }, desc: '猜数字 / 成语接龙 / 海龟汤', effect: '默认关，关掉后不开局' },
     { id: 'alive', name: '主动搭话', icon: '🫧', group: 'companion', order: 30, default: false, config: 'alive-config.json', surfaces: { dock: [] }, desc: '自己冒泡', effect: '默认关' },
     { id: 'share', name: '主动分享', icon: '📤', group: 'companion', order: 40, default: false, config: 'share-config.json', surfaces: { dock: [] }, desc: '定时分享', effect: '默认关' },
     { id: 'live', name: '直播互动', icon: '📺', group: 'ops', order: 10, default: false, config: 'live-config.json', surfaces: { dock: [] }, desc: '弹幕互动', effect: '默认关' },
@@ -7327,22 +7387,222 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
     } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }
   });
 
-  // 群发任务列表(读时推进一个目标) {ns?}
+  // ── 委托管理（执行书 v12 第一优先级 1）──────────────────────────────────
+  //   ⚠ 网页**不认定 owner**：不接收 body.owner / body.openid，一律从宿主 nsBot(ns) 的
+  //     真实 appId / dataRoot / groupAdmin.owners 推导。网页不提供批准/启用/撤销，
+  //     只能查看与提交待批准申请；实际决定由宿主策略文件或主运营者本人 QQ 私聊完成。
+  const GRANTS_DIR = (dr) => join(dr, '.qqbot', 'delegated-grants');
+  const maskOpenid = (id) => { const s = String(id || ''); return s.length >= 8 ? s.slice(0,4)+'…'+s.slice(-4) : '***'; };
+  const readGrantRequests = (dr) => {
+    try {
+      const j = JSON.parse(readFileSync(join(GRANTS_DIR(dr),'requests.json'),'utf8'));
+      return Array.isArray(j?.requests) ? j.requests : [];
+    } catch { return []; }
+  };
+  route(ctx, ['GET','POST'], '/api/qqbot-settings/operator-grants', async (req, res) => {
+    try {
+      let body = {};
+      if (req.method === 'POST') {
+        body = await readJsonBody(req);
+        if (!body || typeof body !== 'object') return writeJson(res,400,{error:'bad body'});
+      }
+      const u = new URL(req.url ?? '/', 'http://x');
+      const ns = String(body.ns || u.searchParams.get('ns') || '');
+      const bot = nsBot(ns);
+      if (!bot) return writeJson(res,400,{error:'找不到该账号实例'});
+      // 主人名单是宿主侧真实配置：自有存储优先，其次 settings 视图，最后 patch 兜底。
+      // 绝不从网页参数读取 owner。
+      const ownCfg = readOwnSettings(bot.ns);
+      let viewVal = {};
+      try { viewVal = viewOf(ctx.settings, bot.ns)?.value || {}; } catch { /* ignore */ }
+      const ownersRaw = ownCfg.groupAdmin?.owners ?? viewVal.groupAdmin?.owners ?? bot.cfg?.groupAdmin?.owners ?? [];
+      const owners = (Array.isArray(ownersRaw) ? ownersRaw : []).map(String).filter(Boolean);
+      const dataRoot = bot.cwd;
+      const gctx = {appId:bot.appId, dataRoot, owners, actorOpenid:owners[0]||'', scope:'c2c', peerId:owners[0]||''};
+      if (req.method === 'GET') {
+        let manual = {people:[], groups:[]};
+        try {
+          const j = JSON.parse(readFileSync(join(dataRoot,'.qqbot-extensions','data','group-tiers.json'),'utf8'));
+          manual.people = Array.isArray(j?.priorityPeople) ? j.priorityPeople.map(x=>String(x).replace(/^c2c:/,'')) : [];
+          manual.groups = Array.isArray(j?.priority) ? j.priority.map(x=>String(x).replace(/^group:/,'')) : [];
+        } catch { /* 无人设名单 */ }
+        let auditRows = [];
+        try {
+          auditRows = readFileSync(join(GRANTS_DIR(dataRoot),'audit.jsonl'),'utf8').split(/\r?\n/)
+            .filter(Boolean).slice(-20).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+        } catch { /* 无审计 */ }
+        return writeJson(res,200,{
+          ok:true,
+          bot:{ns:bot.ns, appId:bot.appId},
+          ownerVerified: owners.length>0, ownerCount: owners.length,
+          policyConfigured: !!process.env.QQBOT_OPERATOR_GRANTS_FILE,
+          webCanApprove:false,
+          manual:{people:manual.people.map(maskOpenid), groups:manual.groups.map(maskOpenid),
+            count:manual.people.length+manual.groups.length},
+          delegated:listOperatorGrants(gctx),
+          requests:readGrantRequests(dataRoot),
+          audit:auditRows,
+          capabilities:[
+            {id:'care.recall', label:'特别关心记忆召回', effect:'仅普通群本群记忆召回优先级提高',
+              notIncluded:'不改群档、采集、画像、摘要、私密媒体、主动分享、私聊准入'},
+            {id:'c2c.access', label:'care 模式私聊准入', effect:'仅在 care 私聊访问模式下增加独立准入依据',
+              notIncluded:'不改群聊、其他访问模式、其他机器人或既有人工授权'},
+          ],
+        });
+      }
+      // POST 仅形成待批准记录，不写启用状态、不授予权限
+      if (body.action !== 'request') return writeJson(res,403,{ok:false,error:'网页不提供批准/启用/撤销接口；请由主运营者在本人 QQ 私聊使用 operator_grant，或由宿主侧策略文件批准。'});
+      if (Object.keys(body).some(k=>!['action','ns','capability','target','contactConfirmed'].includes(k)))
+        return writeJson(res,400,{ok:false,error:'只接受申请动作与明确字段。'});
+      if (!['care.recall','c2c.access'].includes(body.capability))
+        return writeJson(res,400,{ok:false,error:'能力必须是 care.recall 或 c2c.access。'});
+      const target = String(body.target||'').trim();
+      if (!/^[a-fA-F0-9]{32}$/.test(target))
+        return writeJson(res,400,{ok:false,error:'必须填写宿主核验过的完整 32 位 openid；不能凭昵称、称呼、备注或尾号推断。'});
+      if (body.contactConfirmed !== true)
+        return writeJson(res,400,{ok:false,error:'请确认该 ID 来自宿主核验的联系人记录。'});
+      if (owners.includes(target))
+        return writeJson(res,400,{ok:false,error:'目标不能是主运营者本人。'});
+      const requests = readGrantRequests(dataRoot).slice(-49);
+      requests.push({id:'req-'+Date.now().toString(36), appId:bot.appId, capability:body.capability,
+        targetMasked:maskOpenid(target), requestedAt:Date.now(), status:'pending', hostApprovalRequired:true});
+      mkdirSync(GRANTS_DIR(dataRoot),{recursive:true});
+      writeFileSync(join(GRANTS_DIR(dataRoot),'requests.json'),JSON.stringify({version:1,requests}),{mode:0o600});
+      audit(bot.cwd,{ev:'operator-grant.request',ns:bot.ns,capability:body.capability});
+      return writeJson(res,200,{ok:true,pending:true,requests});
+    } catch (e) { writeJson(res,500,{error: String((e && e.message) || e)}); }
+  });
+
+  // ── 身份关系审查：设置页预览与误判反馈（执行书 v12 第二优先级）────────
+  //   只允许用内置规则预览与登记误判/漏判统计；普通消息不能改规则或注入正则。
+  route(ctx, ['GET','POST'], '/api/qqbot-settings/relationship-review', async (req, res) => {
+    try {
+      let body = {};
+      if (req.method === 'POST') {
+        body = await readJsonBody(req);
+        if (!body || typeof body !== 'object') return writeJson(res,400,{error:'bad body'});
+      }
+      const u = new URL(req.url ?? '/', 'http://x');
+      const ns = String(body.ns || u.searchParams.get('ns') || '');
+      const bot = nsBot(ns);
+      if (!bot) return writeJson(res,400,{error:'找不到该账号实例'});
+      const dataRoot = bot.cwd;
+      const cfgPath = join(dataRoot, '.qqbot', 'relationship-review.json');
+      let disabled = [];
+      try {
+        const j = JSON.parse(readFileSync(cfgPath,'utf8'));
+        if (Array.isArray(j.disabled)) disabled = j.disabled.filter(x => /^REL0[1-4]$/.test(String(x)));
+      } catch { /* 损坏按默认全开 */ }
+      const fbFile = join(dataRoot, '.qqbot', 'relationship-review-feedback.jsonl');
+      const stats = {falsePositive:0,falseNegative:0};
+      try {
+        for (const line of readFileSync(fbFile,'utf8').split(/\r?\n/).filter(Boolean)) {
+          const j = JSON.parse(line);
+          if (j.kind === 'false-positive') stats.falsePositive++;
+          else if (j.kind === 'false-negative') stats.falseNegative++;
+        }
+      } catch { /* 无反馈 */ }
+      if (req.method === 'GET') return writeJson(res,200,{ok:true,disabled,stats,editable:false});
+      const action = String(body.action || 'preview');
+      if (action === 'preview') {
+        const text = String(body.text || '').slice(0, 2000);
+        const r = reviewRelationships(text, new Set(disabled));
+        return writeJson(res,200,{ok:true,disabled,text:r.text,rules:r.rules,changed:r.text!==text});
+      }
+      if (action === 'feedback') {
+        if (!['preserve','rewrite'].includes(body.expected)) return writeJson(res,400,{ok:false,error:'expected 必须是 preserve 或 rewrite'});
+        const text = String(body.text || '').slice(0, 2000);
+        if (!text.trim()) return writeJson(res,400,{ok:false,error:'缺少预览文本'});
+        const r = reviewRelationships(text, new Set(disabled));
+        const changed = r.text !== text;
+        const kind = (changed && body.expected==='preserve') ? 'false-positive'
+          : (!changed && body.expected==='rewrite') ? 'false-negative' : 'confirmed';
+        // 只记规则号、类别与文本哈希，不落原文与身份
+        const hash = createHash('sha256').update(text).digest('hex').slice(0,16);
+        mkdirSync(join(dataRoot,'.qqbot'),{recursive:true});
+        appendFileSync(fbFile,JSON.stringify({ts:Date.now(),kind,rules:r.rules,hash})+'\n',{mode:0o600});
+        return writeJson(res,200,{ok:true,kind,stats});
+      }
+      return writeJson(res,400,{ok:false,error:'仅支持 preview 与 feedback；规则不可由消息修改'});
+    } catch (e) { writeJson(res,500,{error: String((e && e.message) || e)}); }
+  });
+
+  // ── 待核对投递（执行书 v14 P0-A.5）────────────────────────────────────
+  //   仅运营者可见、只给脱敏批次；确认/取消/明确重试都校验版本，重复点击幂等。
+  //   不接收网页自报 owner，总是从宿主配置推导。
+  route(ctx, ['GET','POST'], '/api/qqbot-settings/catchup-review', async (req, res) => {
+    try {
+      let body = {};
+      if (req.method === 'POST') {
+        body = await readJsonBody(req);
+        if (!body || typeof body !== 'object') return writeJson(res,400,{error:'bad body'});
+      }
+      const u = new URL(req.url ?? '/', 'http://x');
+      const ns = String(body.ns || u.searchParams.get('ns') || '');
+      const bot = nsBot(ns);
+      if (!bot) return writeJson(res,400,{error:'找不到该账号实例'});
+      const ownCfg = readOwnSettings(bot.ns);
+      let viewVal = {};
+      try { viewVal = viewOf(ctx.settings, bot.ns)?.value || {}; } catch {}
+      const ownersRaw = ownCfg.groupAdmin?.owners ?? viewVal.groupAdmin?.owners ?? bot.cfg?.groupAdmin?.owners ?? [];
+      const owners = (Array.isArray(ownersRaw) ? ownersRaw : []).map(String).filter(Boolean);
+      if (!owners.length) return writeJson(res,403,{ok:false,error:'宿主未配置主运营者，不能查看或处置待核对投递。'});
+      const dataRoot = bot.cwd, appId = bot.appId;
+      if (req.method === 'GET') {
+        return writeJson(res,200,{ok:true,
+          batches:listPendingReview({dataRoot,appId}),
+          recovery:recoveryStatus(dataRoot),
+          note:'队列提交不等于平台送达；结果未知时重试存在重复发送风险，请先核对原通道。'});
+      }
+      const r = resolvePendingReview({dataRoot,appId,batch:String(body.batch||''),
+        action:String(body.action||''),version:body.version});
+      if (!r.ok) return writeJson(res,409,{ok:false,...r});
+      audit(bot.cwd,{ev:'catchup-review.'+String(body.action),ns:bot.ns,batch:String(body.batch||'').slice(0,24)});
+      return writeJson(res,200,{ok:true,...r,batches:listPendingReview({dataRoot,appId})});
+    } catch (e) { writeJson(res,500,{error: String((e && e.message) || e)}); }
+  });
+
+  // 群发任务列表 {ns?}
+  //
+  // 2026-12-23 P0-C：以前这个**只读 GET 会推进群发任务**（只要 gc 拿得到就无条件 advanceTask）。
+  //   后果：浮窗每刷新一次列表、或设置页每次轮询，就真的往群里发一条 —— 用户什么都没点，
+  //   消息却一条条出去了，撤都来不及。GET 必须没有副作用。
+  //   现在只有显式 advance=1 才推进；那个参数只由 POST /group/broadcast/tick 传，
+  //   前端在「用户点了开始」之后才调。
   route(ctx, 'GET', '/api/qqbot-settings/group/broadcast/list', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
       const bot = nsBot(NSQ(u));
       if (!bot) return writeJson(res, 400, { error: '找不到该账号实例' });
       const bm = await broadcastMod();
-      // 推进一步: 找第一个 queued/sending 的任务推进(串行限频)
-      const gc = await groupClientOf(NSQ(u));
-      if (gc) {
-        const tasks = bm.listTasks(bot.cwd);
-        const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
-        if (active) await bm.advanceTask(bot.cwd, active.task_id, gc.client);
+      // 只有明确要求推进时才推进，且必须能用 POST 才会走到这里
+      const wantsAdvance = u.searchParams.get('advance') === '1';
+      if (wantsAdvance) {
+        return writeJson(res, 405, { error: 'GET 不允许推进群发；请用 POST /group/broadcast/tick' });
       }
       const after = bm.listTasks(bot.cwd);
-      writeJson(res, 200, { ok: true, tasks: after });
+      writeJson(res, 200, { ok: true, tasks: after, readOnly: true });
+    } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }
+  });
+
+  // 推进群发一步 {ns?} —— 唯一的推进入口，POST，前端在用户操作后调用
+  route(ctx, 'POST', '/api/qqbot-settings/group/broadcast/tick', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'bad body' });
+    try {
+      const ns = String(body.ns || '');
+      const bot = nsBot(ns);
+      if (!bot) return writeJson(res, 400, { error: '找不到该账号实例' });
+      const bm = await broadcastMod();
+      const gc = await groupClientOf(ns);
+      if (!gc) return writeJson(res, 400, { error: '群客户端未就绪' });
+      const tasks = bm.listTasks(bot.cwd);
+      const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
+      if (!active) return writeJson(res, 200, { ok: true, advanced: false, reason: 'no-active-task', tasks });
+      // 只推进这个任务一次；advanceTask 内部自己做串行限频
+      await bm.advanceTask(bot.cwd, active.task_id, gc.client);
+      const after = bm.listTasks(bot.cwd);
+      writeJson(res, 200, { ok: true, advanced: true, task_id: active.task_id, tasks: after });
     } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }
   });
 
@@ -7370,13 +7630,18 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
     const taskId = String(body.task_id || '');
     const peerId = String(body.peerId || '');
     if (!taskId || !peerId) return writeJson(res, 400, { error: 'task_id 与 peerId 必填' });
+    // 2026-12-23：群和私聊是两套 id 域，同一个字符串可以同时是"某个群"和"某个人的私聊"。
+    //   任务结果按 scope:peerId 存（老任务只有 peerId，由 broadcast 模块兼容读），
+    //   所以撤回也把 scope 带上；前端没带时按"该 id 在这份任务里唯一"兼容。
+    const reqScope = String(body.scope || '');
+    const scope = reqScope === 'c2c' || reqScope === 'group' ? reqScope : undefined;
     try {
       const bot = nsBot(String(body.ns || ''));
       const gc = await groupClientOf(String(body.ns || ''));
       if (!bot || !gc) return writeJson(res, 400, { error: '找不到该账号实例' });
       const bm = await broadcastMod();
-      const r = await bm.recallTaskMessage(bot.cwd, taskId, peerId, gc.client);
-      audit(bot.cwd, { ev: 'group.broadcast.recall', ns: bot.id, task_id: taskId, peerId, ok: r.ok });
+      const r = await bm.recallTaskMessage(bot.cwd, taskId, peerId, gc.client, scope);
+      audit(bot.cwd, { ev: 'group.broadcast.recall', ns: bot.id, task_id: taskId, peerId, scope, ok: r.ok });
       writeJson(res, 200, r);
     } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }
   });
@@ -7400,11 +7665,20 @@ route(ctx, 'GET', '/api/qqbot-settings/affinity', async (req, res) => {
       for (const t of targets) {
         const peerId = String((t && t.peerId) || '');
         if (!peerId) { out.push({ peerId: '', ok: false, err: '缺少 peerId' }); continue; }
-        const hit = tasks.find((x) => x.results && x.results[peerId] && x.results[peerId].ok && x.results[peerId].message_id);
+        // 2026-12-23：结果格子是 scope:peerId。前端勾选来自群列表或私聊列表，会带 scope；
+        //   不带时（老前端）只有当该 id 在这份任务里唯一对应一个目标才认，否则报歧义不猜。
+        const tScope = t && (t.scope === 'c2c' || t.scope === 'group') ? t.scope : '';
+        const cand = tasks.filter((x) => Array.isArray(x.targets) && x.targets.some((tg) => tg.peerId === peerId && (!tScope || tg.scope === tScope)));
+        if (!tScope && cand.some((x) => new Set(x.targets.filter((tg) => tg.peerId === peerId).map((tg) => tg.scope)).size > 1)) {
+          out.push({ peerId, ok: false, err: '该 id 同时是群和私聊, 请指定 scope' });
+          continue;
+        }
+        const scopeOf = (x) => (tScope || (x.targets.find((tg) => tg.peerId === peerId)?.scope) || 'group');
+        const hit = cand.find((x) => { const r = bm.targetResult(x, { scope: scopeOf(x), peerId }); return !!(r && r.ok && r.message_id); });
         if (!hit) { out.push({ peerId, ok: false, err: '该目标没有可撤回的广播消息(不是广播发的或没有 message_id)' }); continue; }
-        const r = await bm.recallTaskMessage(bot.cwd, hit.task_id, peerId, gc.client);
-        out.push({ peerId, ok: r.ok, err: r.err, message_id: r.message_id, task_id: hit.task_id });
-        audit(bot.cwd, { ev: 'group.broadcast.recall-last', ns: bot.id, peerId, task_id: hit.task_id, ok: r.ok });
+        const r = await bm.recallTaskMessage(bot.cwd, hit.task_id, peerId, gc.client, scopeOf(hit));
+        out.push({ peerId, scope: scopeOf(hit), ok: r.ok, err: r.err, message_id: r.message_id, task_id: hit.task_id });
+        audit(bot.cwd, { ev: 'group.broadcast.recall-last', ns: bot.id, peerId, scope: scopeOf(hit), task_id: hit.task_id, ok: r.ok });
       }
       writeJson(res, 200, { ok: true, results: out });
     } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }

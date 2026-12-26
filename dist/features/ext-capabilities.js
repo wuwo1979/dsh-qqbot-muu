@@ -40,6 +40,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { registerExtToolCard } from './ext-tool-cards.js';
+import { hasOperatorGrant, manageOperatorGrant } from './operator-grants.js';
 import { dirname, join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
@@ -88,6 +89,10 @@ export function makeExtCaps(deps) {
     const appId = String(deps.appId ?? '');
     const appSecret = String(deps.appSecret ?? '');
     const actorOpenid = String(deps.actorOpenid ?? '');
+    const grantContext = {appId, owners, dataRoot: deps.dataRoot, actorOpenid,
+        scope:deps.scope, peerId:deps.peerId, logger,
+        // 宿主侧写入守卫（仅用于并发/异步晚到时验证 CAS，不由工具参数提供）
+        grantWriteGuard: deps.grantWriteGuard};
     const storeDir = deps.dataRoot ? join(deps.dataRoot, '.qqbot-extensions', kind, 'data') : '';
     const storeFile = storeDir ? join(storeDir, `${self.replace(/\.(mjs?|cjs|js)$/i, '')}.json`) : '';
     const warn = (what, err) => {
@@ -109,6 +114,12 @@ export function makeExtCaps(deps) {
     return {
         appId,
         appSecret,
+        ...(kind==='tools' && self==='operator_grant' ? {
+            operatorGrant: args => manageOperatorGrant(grantContext,args),
+        } : {}),
+        ...(kind==='inbound' && deps.scope==='group' && process.env.QQBOT_OPERATOR_GRANTS_FILE ? {
+            hasPriorityRecall: () => hasOperatorGrant(grantContext,actorOpenid,'care.recall'),
+        } : {}),
         // ★ 2026-10-16：把**数据根**也暴露出来。
         //   原因：`store` 是"每个扩展自己一份"（storeFile 按 selfName 分），
         //   而扩展之间要**共享一小份状态**时（例：`sticker_auto` 工具写开关、

@@ -92,25 +92,44 @@ export function readRegistryDetailed(opts = {}) {
   //   不能悄悄退回真实仓库的 config/modules.json（那会让"注册表缺失"这条测试假绿 /
   //   也会让指向别处的部署读到不相关的注册表）。2026-12-20 自检第 8 条抓出来的。
   const explicit = String(opts.registryPath || '').trim()
+  // 注意：显式 dataRoot **必须**仍然允许回落到代码自带的仓库清单 —— 真机 dataRoot 是
+  //   %APPDATA%\dsh-desktop\harness，它和它的上一级都没有 config/modules.json，
+  //   挡住回落 = 所有模块永远 registry-missing。唯一要守死的是上面那条：显式 registryPath 只认它。
+  // 目录层级（本文件在 <仓库根>/dshqqbot/.qqbot-extensions/lib/）：
+  //   SELF_DIR = .../.qqbot-extensions/lib
+  //   extRoot  = .../.qqbot-extensions        ← 扩展根
+  //   pkgRoot  = .../dshqqbot                 ← 包目录
+  //   repoRoot = <仓库根>                     ← config/modules.json 在这里
+  // 旧代码只往上两层（拼成 dshqqbot/config/modules.json，不存在），于是自检**永远**报
+  // registry-missing，凡是走这个闸门的模块都被当成"来源不明"保守拒绝。2026-12-24 修。
+  const extRoot = dirname(SELF_DIR)
+  const pkgRoot = dirname(extRoot)
+  const repoRoot = dirname(pkgRoot)
   const cands = explicit
     ? [explicit]
     : [
         join(dataRoot, 'config', 'modules.json'),
         join(dirname(dataRoot), 'config', 'modules.json'),
-        join(dirname(dirname(SELF_DIR)), 'config', 'modules.json'),
+        join(repoRoot, 'config', 'modules.json'),
+        // 兜底：直装到 node_modules/<包>/dshqqbot/.qqbot-extensions 时层数可能不同，各试一次。
+        join(pkgRoot, 'config', 'modules.json'),
+        join(extRoot, 'config', 'modules.json'),
       ]
 
   let sawCorrupt = false;
   let sawVersion = false;
+  // ★ 「文件在、但坏了 / 版本不认识」要**当场停下并报故障**，不能 continue 去翻下一个候选：
+  //   否则 dataRoot 下的坏清单会被仓库那份好清单顶掉，故障彻底隐身
+  //   （selftest-store 1.6/1.7/1.16/1.17 就是这条）。只有 missing 才允许往后找。
   for (const p of cands) {
     const r = readJsonStrict(p);
     if (r.missing) continue;
-    if (r.corrupt) { sawCorrupt = true; continue }
+    if (r.corrupt) { sawCorrupt = true; break }
     const j = r.value;
-    if (!j || !Array.isArray(j.modules) || !j.modules.length) { sawCorrupt = true; continue }
+    if (!j || !Array.isArray(j.modules) || !j.modules.length) { sawCorrupt = true; break }
     // 版本闸：只认认识的版本，更高版本说明注册表比代码新，字段语义不可信
     const v = Number(j.version) || 1;
-    if (v > KNOWN_REGISTRY_VERSION) { sawVersion = true; continue }
+    if (v > KNOWN_REGISTRY_VERSION) { sawVersion = true; break }
     return { reg: j, reason: '' };
   }
   return {

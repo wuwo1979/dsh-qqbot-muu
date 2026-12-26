@@ -48,7 +48,9 @@ const QQBOT_ROOT = (() => {
  *  与 config.js / features/local-models.js 共用同一套语义，避免三处各算一遍。 */
 const QQBOT_SCRIPTS_ROOT = SCRIPTS_ROOT;
 import { SCRIPTS_ROOT } from '../shared/paths.js';
-import { readCareLists } from './access-care.js';
+import { readCareLists, accessScopeOf } from './access-care.js';
+import { reviewFinalCopy } from '../features/outbound-review.js';
+import { confirmReply, receiptForBatch, originalMessage, catchupEnabled } from '../features/catchup.js';
 
 /** 允许出站的本地媒体根目录（P0-4）：[MEDIA]/send_media 只能引用这些目录内的文件
  *  2026-11-28 加 'out'：统一产出目录（图/视频/音频/文本）在 out/ 下，不再走 media/。
@@ -698,6 +700,13 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             return;
         // 本实例自己的出站 messageId：入站回声只按它精确过滤（不能把所有 bot 都当自己）。
         rememberOwnMessage(id);
+        const replyId = target.msgId || target[originalMessage];
+        if (text && !String(text).includes('本轮异常结束') && config.catchup?.enabled !== false) {
+            // Only the exact outbound turn may collect this receipt.
+            if (target[receiptForBatch]) target[receiptForBatch](id);
+            else if (replyId) confirmReply({dataRoot:dataRootOf(config),appId:config.appId,scope:target.scope,
+                peerId:target.targetId,id:replyId,logger});
+        }
         const k = keyOf(target);
         let arr = sentByPeer.get(k);
         if (!arr) {
@@ -748,6 +757,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     };
     const sender = {
         sendMarkdown: async (target, content) => {
+            // Protect direct tools and all fallback sends, including the original Markdown branch.
+            content = reviewFinalCopy(content,{channel:'qq-sender',logger,dataRoot:dataRootOf(config)}).text;
             try {
                 let rawText = String(content || '');
                 // 2026-10-21: markdown 通道也要自动传本地图 ——
@@ -811,7 +822,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     try {
                         const act = { scope: target.scope, targetId: target.targetId };
                         const r0 = (await bot.sendMarkdown(act, content));
-                        pushSent(act, r0?.id);
+                        pushSent(target, r0?.id, content);
                         logger.warn(`被动回复被拒(msgId 失效) → 已去掉 msgId 转主动发送成功: ${firstErr}`);
                         diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
                         return r0;
@@ -839,7 +850,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     if (plain) {
                         try {
                             const r2 = (await bot.sendText(target, plain));
-                            pushSent(target, r2?.id);
+                            pushSent(target, r2?.id, plain);
                             logger.warn(`主动推送 markdown 被拒, 已降级纯文本发送: ${firstErr}`);
                             return r2;
                         }
@@ -847,7 +858,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                             if (target.scope === 'c2c') {
                                 try {
                                     const r3 = (await bot.sendWakeup(target, plain));
-                                    pushSent(target, r3?.id);
+                                    pushSent(target, r3?.id, plain);
                                     logger.warn(`主动纯文本被拒, 已降级 is_wakeup 召回通道: ${err2 instanceof Error ? err2.message : String(err2)}`);
                                     return r3;
                                 }
@@ -865,6 +876,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             }
         },
         sendMarkdownWithKeyboard: async (target, content, keyboard) => {
+            content = reviewFinalCopy(content,{channel:'qq-card',logger,dataRoot:dataRootOf(config)}).text;
             // 卡片按钮(审批/提问): bot.send 显式 msg_type=2 + keyboard。
             // 失败直接抛(不静默降级)——由调用方决定文本兜底, 避免"卡片+文本码"双发。
             const resp = (await bot.send({ target, msgType: 2, markdown: { content }, keyboard: keyboard }));
@@ -1544,7 +1556,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         })();
         // 积压消息补回(2026-11-13): 重启/掉线期间没人回的消息，合成一条注入会话让 agent 自己接话。
         // 只处理 QQ 的 c2c:/group: scope；微信/小天才由各自插件负责。全流程 fail-soft。
-        // 2026-11-14 改：不只启动时补一次 —— 每 10 分钟巡检一次，中途积压/上次注入失败也能补上。
+        // 每两分钟巡检。补答不能绕过当前访问策略或被动回复限制。
         let _catchupBusy = false;
         const runQqCatchup = async () => {
             if (_catchupBusy) return;
@@ -1553,6 +1565,18 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 const { catchupUnrepliedMessages } = await import('../features/catchup.js');
                 await catchupUnrepliedMessages({
                     dataRoot: dataRootOf(config),
+                    appId: config.appId,
+                    enabled: catchupEnabled(config),
+                    stopped: () => botStopped || !catchupEnabled(config),
+                    legacyPrivate: config.catchup?.legacyPrivate === true,
+                    allowed: (kind, peer) => {
+                        const mode = config.access?.[kind+'Mode'] ?? 'care';
+                        if (mode === 'open') return true;
+                        if (mode !== 'allowlist' && mode !== 'care') return false;
+                        const rule = accessScopeOf(kind, mode, config.access?.[kind+'Allow'] ?? [], dataRootOf(config), [], config);
+                        return rule.allow.some(v => typeof v === 'function'
+                            ? v({message:{senderId:peer,groupOpenid:peer}}) : v === peer || v === '*');
+                    },
                     manager,
                     logger,
                     maxAgeMs: Number(config?.catchup?.maxAgeHours || 24) * 3600_000,

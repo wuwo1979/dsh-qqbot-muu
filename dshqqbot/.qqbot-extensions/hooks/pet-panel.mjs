@@ -1,5 +1,5 @@
 /**
- * hooks/pet-panel.mjs — 浮窗「🐋 陪玩」页的桌宠接口（2026-10-31 v2 双形态版）
+ * hooks/pet-panel.mjs — 浮窗「🐋 陪伴」页的桌宠接口（2026-10-31 v2 双形态版）
  *
  *   GET  /api/qqbot-settings/pet-anim
  *        → 当前形态 + 两形态清单 + 当前形态动作表（浮窗渲染用）
@@ -18,6 +18,8 @@ import { summary as outfitSummary, setOutfit, outfitInfo, previewPath as outfitP
 import { listBackgrounds, setBackground, addDir, removeDir, resolveImage, contentTypeOf } from '../lib/pet-backgrounds.mjs';
 import { topFamiliarity } from '../lib/profile-core.mjs';
 import { createModuleGate } from '../lib/module-gate.mjs';
+import { animSourcePath } from '../lib/pet-anim.mjs';
+import { readFile as readAnimation } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +30,8 @@ const DATA_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
 // 2026-12-20 U1-PET：本 hook 自己持有的东西，卸载时要还回去（不叠加、不残留）。
 let _disposed = false;
+let _attached = false; // 路由是否已挂到宿主（inject/webServer 两条路径并行时的幂等标记）
+let _remoteOnly = false; // 2026-12-25：远程陪伴服务借本面板的路由处理页面/接口时不启动菜单轮询与自校正
 let _selfCorrectTimer = null;
 const _disposers = [];
 // 仅供自检用：把闸门判定钉成关/开，好让关闭态分支在**不碰生产配置**的前提下被真实执行。
@@ -103,8 +107,8 @@ function sendJson(res, code, obj) {
 // ── P3 网页实时桌宠：任意设备浏览器可看（手机/平板/别的电脑，同局域网） ──
 // 页面本身不带任何 token：动画素材经 /pet-media 服务端代理（token 只在宿主内存里）。
 const PET_PAGE = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>🐋 桌宠·实时</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>🐋 陪伴 · 桌宠</title>
 <style>
  body{margin:0;font-family:system-ui,"Microsoft YaHei",sans-serif;background:#eef4ff;color:#333;display:flex;flex-direction:column;align-items:center;min-height:100vh}
  h1{font-size:17px;margin:14px 0 4px} .pill{font-size:11px;color:#4a7;border:1px solid #9dc;padding:1px 8px;border-radius:99px;background:#eafff2}
@@ -136,20 +140,28 @@ const PET_PAGE = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
  button.on{background:#3a7;font-weight:700;color:#fff;border-color:#3a7}
  button:active{transform:scale(.96)} #st{font-size:12px;color:#889;margin:8px 12px;text-align:center;line-height:1.6;min-height:38px}
  footer{font-size:11px;color:#aab;margin:10px 16px 18px;text-align:center;line-height:1.7}
+ #stage{cursor:pointer;touch-action:manipulation}
+ #stage:focus-visible{outline:3px solid #21819b;outline-offset:4px}
+ @media(max-width:600px){button{min-height:42px}body{padding-bottom:env(safe-area-inset-bottom)}#tideRow{flex-wrap:wrap}}
+ @media(prefers-reduced-motion:reduce){#petWrap,.layer,#stage{transition:none!important;transform:none!important}}
 </style></head><body>
-<h1 id="title">🐋 桌宠·实时</h1><span class="pill" id="pill">零模型 · 纯动作</span> <span class="pill unk" id="botpill">QQ状态 查询中…</span>
+<h1 id="title">🐋 陪伴 · 桌宠</h1><span class="pill" id="pill">零模型 · 纯动作</span> <span class="pill unk" id="botpill">QQ状态 查询中…</span>
 <div id="stage"><div id="bg"></div><div id="petWrap"><video id="v0" class="layer" autoplay muted playsinline></video><video id="v1" class="layer" autoplay muted playsinline></video><div id="fx"></div></div></div>
 <div id="stateLabel">待机中</div>
 <div class="row" id="states"></div><div class="row" id="forms"></div>
 <div class="row" id="backgrounds"></div>
 <div class="row" id="outfits"></div>
 <img id="opv" alt="皮肤预览">
-<div class="row"><button id="rnd">🎲 逗逗TA</button></div>
+<div class="row"><button id="rnd">🎲 逗逗TA</button><button id="ivw" style="font-weight:700">🎓 面试练习</button></div>
+<div class="row" id="tideRow" style="gap:6px;margin-top:2px">
+  <button id="tide-face">💬 面对面聊</button><button id="tide-daily">🗂 日常</button><button id="tide-live">📺 直播预演</button>
+</div>
+<div id="tideHint" style="font-size:11px;color:#889;margin:0 12px 2px;text-align:center;line-height:1.6">🌊 潮汐：面试练习 / 面对面闲聊 / 直播预演共用同一入口；近期消息默认关闭，带入草稿前确认，不自动发送。</div>
 <div id="st">连接中…</div>
 <div class="fam" id="fam" style="display:none"></div>
-<footer>同一局域网的手机/平板/电脑：直接开 <b>http://&lt;这台电脑的内网IP&gt;:43129/api/qqbot-settings/pet</b><br>
-跨外网访问需自建隧道（默认不开，注意隐私）；按钮控制的是这台电脑桌面上的桌宠本体。<br>
-<a href="/api/qqbot-settings/interview" target="_blank" style="color:#3a7;font-weight:700;text-decoration:none">教师面试陪练 · 小蓝通话页 →</a></footer>
+<footer>手机/平板/别的电脑打开：在 QQ 私聊里发 <b>/陪伴</b> 拿限时链接，或在电脑设置页浮窗「🐋 陪伴」点「📱 手机打开」（同一个 Wi-Fi 可直接开）。<br>
+按钮控制的是这台电脑桌面上的桌宠本体；远程启用时只在局域网内限时有效，不发公网。<br>
+<a href="#" id="ivw-link" style="color:#3a7;font-weight:700;text-decoration:none">教师面试陪练 · 小蓝通话页 →</a></footer>
 <script>
 var F=null,V0=document.getElementById('v0'),V1=document.getElementById('v1'),act=0,timer=null;
 var FX={pet:'💗',talk:'💬',wave:'✨',point:'👉',pickup:'😵',idle:''};
@@ -208,9 +220,11 @@ function play(name,loop,fx){
  var nxt=(act?V0:V1),cur=(act?V1:V0);
  nxt.loop=!!loop;nxt.muted=true;
  // 同一个动画不重设 src（旧版每次都换源 → 浏览器重载 → 闪）
- if(nxt.dataset.n!==name||!nxt.getAttribute('src')){nxt.dataset.n=name;nxt.src=media(dirId(),name)}
+ var form=dirId();
+ if(nxt.dataset.n!==name||nxt.dataset.form!==form||!nxt.getAttribute('src')){nxt.dataset.n=name;nxt.dataset.form=form;nxt.src=media(form,name)}
  nxt.classList.add('show');cur.classList.remove('show');act=1-act;
- try{nxt.play()}catch(e){}
+ cur.pause();
+ if(!document.hidden) nxt.play().catch(function(){if(nxt.classList.contains('show'))st('请点一下桌宠开始播放')});
  var f=document.getElementById('fx');f.textContent=fx||'';f.classList.remove('show');void f.offsetWidth;if(fx)f.classList.add('show');
 }
 function idleSoon(ms){if(timer)clearTimeout(timer);timer=setTimeout(function(){var i=idleOf();if(i){play(i.anim,true,'');var l=document.getElementById('stateLabel');if(l)l.textContent='待机中'}},ms)}
@@ -241,10 +255,11 @@ function render(){document.getElementById('title').textContent=F.formEmoji+' 桌
 function st(t){var e=document.getElementById('st');var s=String(t==null?'':t);if(e.dataset.t===s)return;e.dataset.t=s;e.textContent=s}
 function load(force){fetch('/api/qqbot-settings/pet-anim').then(function(r){return r.json()}).then(function(j){
  if(!j.ok)return st('桌宠接口没就绪');
- var same=!!F&&F.rev===j.rev;
+ var previous=F&&F.form.id;
+ var same=!!F&&F.rev===j.rev&&previous===j.form.id;
  F={form:j.form,formLabel:j.form.label,formEmoji:j.form.emoji,forms:j.forms,states:j.states||[],anims:j.anims||[],outfits:j.outfits||[],rev:j.rev||''};
  if(!same)render();
- if(force||(!V0.dataset.n&&!V1.dataset.n)){var i=idleOf();if(i)play(i.anim,true,'')}
+ if(force||previous!==j.form.id||(!V0.dataset.n&&!V1.dataset.n)){var i=idleOf();if(i)play(i.anim,true,'')}
  st('当前形态：'+j.form.label+' · 自动同步（待机不重载）');
 }).catch(function(){st('连不上桌宠服务（宿主没开？）')})}
 document.getElementById('rnd').onclick=function(){st('随机来一个…');post({action:'random'}).then(function(r){
@@ -281,8 +296,54 @@ function botpoll(){fetch('/api/qqbot-settings/pet-status').then(function(r){retu
     +'<span class="fl">'+esc(x.levelLabel)+' '+x.s+'</span></div>';}
   if(fe.dataset.k===h)return;
   fe.dataset.k=h;fe.style.display='';fe.innerHTML=h}).catch(function(){var p=document.getElementById('botpill');if(p)pillSet(p,'pill unk','QQ状态 未知')})}
-botpoll();setInterval(botpoll,10000);
-load();setInterval(load,5000);loadBg();
+var stage=document.getElementById('stage');
+stage.setAttribute('role','button');stage.setAttribute('aria-label','轻触桌宠，随机互动');stage.tabIndex=0;
+var tapped=0;
+stage.onclick=function(){if(Date.now()-tapped<1000)return;tapped=Date.now();document.getElementById('rnd').click()};
+stage.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();stage.click()}};
+botpoll();setInterval(function(){if(!document.hidden)botpoll()},10000);
+load();setInterval(function(){if(!document.hidden)load()},5000);loadBg();
+document.addEventListener('visibilitychange',function(){
+ if(document.hidden){V0.pause();V1.pause();return}
+ load(true);botpoll()
+});
+// ── 面试入口（2026-12-24）：浮窗上直接点开通话页。
+// 为什么用固定 window name 'qqbot-interview'：连点两下只聚焦已有窗口，不会开出第二个。
+// 为什么先查模块开关：modules.state.json 里 interview!==true 时后端页面只会回一张
+//   "模块已关闭"的说明页 —— 与其让用户开到空壳，不如当场把开关路径说清楚。
+var IVW=document.getElementById('ivw');
+if(IVW)IVW.addEventListener('click',function(){
+  var b=IVW,t0=b.textContent;b.disabled=true;b.textContent='⏳ 检查中';
+  fetch('/api/qqbot-settings/interview/status').then(function(r){return r.ok?r.json():{ok:false}}).then(function(j){
+    b.disabled=false;b.textContent=t0;
+    if(j&&j.disabled){b.title='面试官模块未开启：设置页 → 模块 → 面试官模式';alert('面试官模块还没开。请先到电脑设置页开启面试官模式。');return}
+    if(window.self!==window.top||document.getElementById('mobile-home')){location.assign('/api/qqbot-settings/interview');return}
+    var w=window.open('/api/qqbot-settings/interview','qqbot-interview','width=1000,height=780,menubar=no,toolbar=no,location=no,status=no');
+    if(w){try{w.focus()}catch(e){}}
+    else{b.title='浏览器拦了弹窗';}
+  }).catch(function(){b.disabled=false;b.textContent=t0;
+    var w=window.open('/api/qqbot-settings/interview','qqbot-interview','width=1000,height=780');
+    if(w){try{w.focus()}catch(e){}}});
+});
+// 页脚那行"通话页 →"复用同一个处理器：原来它是 target="_blank" 裸链，
+// 会另开一个新标签页，和按钮抢窗口，也绕过了模块开关检查。
+var IVL=document.getElementById('ivw-link');
+if(IVL&&IVW)IVL.addEventListener('click',function(e){e.preventDefault();IVW.click();});
+// ── 潮汐入口（2026-12-25）：面对面 / 日常 / 直播预演；都走命名窗口避免开一堆重复页 ──
+function tideCheckAndOpen(path,name,opts){
+  if(window.self!==window.top||document.getElementById('mobile-home')){location.assign(path);return}
+  fetch('/api/qqbot-settings/interview/status').then(function(r){return r.ok?r.json():{ok:false}}).then(function(j){
+    if(j&&j.disabled){alert('潮汐还没开：到设置页 → ⑬ 模块中心 → 工具 → 面试官模式 打开即可。');return}
+    var w=window.open(path,name,opts||'width=1000,height=780,menubar=no,toolbar=no,location=no,status=no');
+    if(w){try{w.focus()}catch(e){}}
+  }).catch(function(){
+    var w=window.open(path,name,opts||'width=1000,height=780');
+    if(w){try{w.focus()}catch(e){}}
+  });
+}
+var TIF=document.getElementById('tide-face');if(TIF)TIF.addEventListener('click',function(){tideCheckAndOpen('/api/qqbot-settings/interview/face','qqbot-face')});
+var TID=document.getElementById('tide-daily');if(TID)TID.addEventListener('click',function(){tideCheckAndOpen('/api/qqbot-settings/interview/face?panel=recent','qqbot-face')});
+var TIL=document.getElementById('tide-live');if(TIL)TIL.addEventListener('click',function(){tideCheckAndOpen('/api/qqbot-settings/interview#rehearsal','qqbot-interview')});
 
 </script></body></html>`;
 
@@ -321,11 +382,18 @@ async function cloudAdmin(sec, path, bodyObj) {
 
 function attach(serverCtx) {
   try {
+    // 2026-12-24：run() 里 ctx.inject 与 ctx.webServer 是两条**并行**路径，宿主多数情况下
+    // 两条都会命中 —— 以前就挂两套路由（8 个变 16 个）、还多调一次 ensurePetMenu()，
+    // 菜单长轮询也被启动了两次。这里做幂等：一次模块生命周期内只挂一次。
+    if (_attached) return;
+    // 已卸载后迟到的 inject 回调不许再挂（否则插件卸了，路由还活着）
+    if (_disposed) return;
     const realWs = serverCtx && serverCtx.webServer;
     if (!realWs || typeof realWs.register !== 'function') {
-      console.warn('[pet-panel] 宿主没有 webServer，浮窗陪玩页不可用');
+      console.warn('[pet-panel] 宿主没有 webServer，陪伴桌宠页不可用');
       return;
     }
+    _attached = true;
     // 2026-12-20 U1-PET：把本 hook 的每一次 ws.register 的返回值都收起来，
     // dispose 时逐个还回去 —— 否则重载一次就多一套 8 个路由。
     const ws = {
@@ -449,7 +517,8 @@ function attach(serverCtx) {
         path: '/api/qqbot-settings/pet',
         handler: async (req, res) => {
           try {
-            const buf = Buffer.from(PET_PAGE, 'utf8');
+            const html=req.companionRemote ? PET_PAGE.replace('<body>', '<body><a id="mobile-home" style="display:inline-block;padding:12px;color:#386cb0" href="/hub">‹ 陪伴首页</a>') : PET_PAGE;
+            const buf = Buffer.from(html, 'utf8');
             res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-length': buf.length });
             res.end(buf);
           } catch { /* 客户端断开等，忽略 */ }
@@ -472,8 +541,19 @@ function attach(serverCtx) {
             const form0 = u.searchParams.get('form') || 'xiaolan';
             const form = form0 === 'main' ? 'muu' : form0; // 兼容：旧页面把大肥鱼的 petId(main) 当 form 传
             const name = (u.searchParams.get('name') || '').trim();
-            const petId = PET_MEDIA_PETIDS[form];
+            const petId = Object.hasOwn(PET_MEDIA_PETIDS, form) && PET_MEDIA_PETIDS[form];
             if (!petId || !name || name.length > 80) return notFound('需要 form(xiaolan|classic|de|muu) 与 name');
+            // 本机预览只读已登记动作。禁止把请求里的任意路径交给素材查找器。
+            if (!_remoteOnly && (form === 'xiaolan' || form === 'muu')) {
+              const anim = FORMS[form].anims.find(a => a.name === name);
+              const file = anim && animSourcePath(anim.name);
+              const bytes = file && await readAnimation(file).catch(() => null);
+              if (bytes?.length && bytes.subarray(0, 4).toString('hex') === '1a45dfa3') {
+                res.writeHead(200, { 'content-type': 'video/webm', 'cache-control': 'private, max-age=60', 'content-length': bytes.length });
+                res.end(bytes);
+                return;
+              }
+            }
             let ep = webEndpoint();
             if (!ep) return notFound('桌宿没启动');
             const call = (e2) => fetch(`http://127.0.0.1:${e2.port}/dsh-pet-7340/thumb/${encodeURIComponent(petId)}/${encodeURIComponent(name)}.webm?token=${encodeURIComponent(e2.token)}`, { signal: AbortSignal.timeout(10000) });
@@ -645,10 +725,13 @@ function attach(serverCtx) {
 
     // 这里不用再 _disposers.push(dispose)：attach 开头的 ws 包装器已经把 pet-anim 的
     // register 返回值收进去了，再推一次会重复摘除。
-    console.log('[pet-panel] /api/qqbot-settings/pet-anim + /pet + /pet-media + /pet-status + /pet-share 已挂载（v6：邀请共享+四形态）');
+    console.log('[pet-panel] /api/qqbot-settings/pet-anim + /pet + /pet-media + /pet-status + /pet-share 已挂载（v7：陪伴入口+远程共享）');
     // 桌宠右键菜单「更多」里挂「变小蓝/变大肥鱼」（dsh-pet 官方第三方菜单扩展点，长轮询消费点击）
-    ensurePetMenu();
+    // 模块总闸关着时不注册（= 不向宿主新增菜单）；卸载后也不许再拉起。
+    // 远程陪伴服务只是借用同一批路由处理手机页面，绝不能再起第二套菜单轮询。
+    if (!_remoteOnly) ensurePetMenu(() => !_disposed && gateOpen());
   } catch (e) {
+    _attached = false; // 挂载中途失败：允许下一次重试，不要卡成"永远没挂上"
     console.warn('[pet-panel] 挂载失败:', String((e && e.message) || e));
   }
 }
@@ -658,6 +741,8 @@ export async function run(env = {}) {
   if (!ctx) return;
   // 2026-12-20 U1-PET：重新挂载要把"已卸载"标记复位，否则卸载后再加载会一直是死的。
   _disposed = false;
+  _attached = false; // run 重新挂载时允许 attach 跑一次（dispose 已把路由还回去了）
+  _remoteOnly = env?.remoteOnly === true;
   // 首选：等宿主的 webServer 服务就绪再挂（与 llm-panel 同款纪律）
   try {
     ctx.inject(['webServer'], (serverCtx) => attach(serverCtx));
@@ -668,6 +753,7 @@ export async function run(env = {}) {
   } catch { /* ignore */ }
   // 启动自校正：重启 harness 后配置层可能漂移（两形态都在/都不在），等 dsh-pet 起稳后
   // 按用户最后选的形态（偏好落盘）修正一次 —— 同一时刻桌面只显示一只的纪律不因重启而破。
+  if (_remoteOnly) return;
   //
   // ★ 2026-12-20 U1-PET：这个定时器必须能被 dispose 取消，否则重载会叠加出多个，
   //   而且插件卸掉 8 秒后还会去拉一次 dsh-pet、甚至切形态（关不掉的旧工作）。
@@ -694,6 +780,8 @@ export async function run(env = {}) {
 export async function dispose() {
   // 2026-12-20 U1-PET：原来这里是空实现，重载会叠加注册与 8 秒自校正定时器。
   _disposed = true;
+  _attached = false;
+  _remoteOnly = false;
   clearTimeout(_selfCorrectTimer);
   _selfCorrectTimer = null;
   // 右键菜单的长轮询循环也要停，否则卸载后它还会继续去连 dsh-pet

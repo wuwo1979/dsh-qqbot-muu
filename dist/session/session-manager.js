@@ -795,7 +795,13 @@ export class SessionManager {
         }
         // 2026-09-11: 先定 sessionId, 再按「会话级」查模型路由 —— 新会话(sessionId 无 override)回落全局默认
         const sessionId = SessionId(this.currentSessionId(key));
-        const route = this.modelResolver.getEffectiveRoute(key, sessionId);
+        // 2026-12-25：路由必须真实存在于宿主模型目录，否则自动回退（修 NO_ADAPTER 新建即坏）
+        let route = this.modelResolver.getEffectiveRoute(key, sessionId);
+        try {
+            if (typeof this.modelResolver.resolveUsableRoute === 'function')
+                route = await this.modelResolver.resolveUsableRoute(key, sessionId, route);
+        }
+        catch { /* 校验失败不阻塞：退回原路由 */ }
         this.logger.info(`getOrCreate: key=${key} route=${route ? `${route.provider}/${route.model}` : 'host-default'} sessionId=${sessionId}`);
         let agent;
         let handle;
@@ -813,6 +819,20 @@ export class SessionManager {
             if (this.modelResolver.hasOverride(key, sessionId)) {
                 this.applyModelRoute(agent, route, 'live-override');
             }
+            else {
+                // 没有 QQ override，但 live agent 自己带着一个已经不存在的路由（例如
+                // deveco-free/ds-1017）→ 修成校验过的可用路由，别等下一轮 NO_ADAPTER。
+                try {
+                    const lo = agent.options;
+                    const liveRoute = lo?.provider && lo?.model ? { provider: lo.provider, model: lo.model } : null;
+                    if (liveRoute && typeof this.modelResolver.resolveUsableRoute === 'function') {
+                        const fixed = await this.modelResolver.resolveUsableRoute(key, sessionId, liveRoute);
+                        if (fixed && (fixed.provider !== liveRoute.provider || fixed.model !== liveRoute.model))
+                            this.applyModelRoute(agent, fixed, 'live-route-repair');
+                    }
+                }
+                catch { /* fail-soft */ }
+            }
         }
         else {
             // preset 只解析一次：resume/create 共用同一组合(会话当前挂着 > 会话覆盖 > config), 避免重复 resolve/mount 目录
@@ -820,7 +840,12 @@ export class SessionManager {
             const composed = await this.composePreset(this.sessions.get(key)?.agentPreset || this.effectivePreset(key));
             agentPreset = composed.agentPreset;
             try {
-                const resumeRoute = this.modelResolver.getResumeRoute(key, sessionId);
+                let resumeRoute = this.modelResolver.getResumeRoute(key, sessionId);
+                try {
+                    if (typeof this.modelResolver.resolveUsableRoute === 'function')
+                        resumeRoute = await this.modelResolver.resolveUsableRoute(key, sessionId, resumeRoute);
+                }
+                catch { /* fail-soft */ }
                 const resumed = await this.agents.resume({
                     resumeSessionId: sessionId,
                     ...(resumeRoute ? { agentOptions: resumeRoute } : {}),
@@ -854,7 +879,12 @@ export class SessionManager {
                         break;
                     }
                     try {
-                        const rRoute = this.modelResolver.getResumeRoute(key, sessionId);
+                        let rRoute = this.modelResolver.getResumeRoute(key, sessionId);
+                        try {
+                            if (typeof this.modelResolver.resolveUsableRoute === 'function')
+                                rRoute = await this.modelResolver.resolveUsableRoute(key, sessionId, rRoute);
+                        }
+                        catch { /* fail-soft */ }
                         const retried = await this.agents.resume({
                             resumeSessionId: sessionId,
                             ...(rRoute ? { agentOptions: rRoute } : {}),
@@ -962,6 +992,54 @@ export class SessionManager {
         // 防刷新后落 Ungrouped。幂等 + fail-soft(内部全吞), fire-and-forget 不阻塞主链。
         void attachSessionToWorkspaceWithRetry(this.ctx, this.config.cwd, sessionId, this.logger);
         return record;
+    }
+    /**
+     * 运行期模型故障回填（2026-12-25）：出站收到 NO_ADAPTER / 模型不存在时，
+     * 拉黑本轮路由、修好该会话的 override 与 live agent，下一条消息直接走可用模型。
+     * @returns {Promise<boolean>} 是否有处理到路由
+     */
+    async reportModelFailure(scope, peerId, failure) {
+        try {
+            const key = this.sessionKey(scope, peerId);
+            const rec = this.sessions.get(key);
+            const text = String((failure && (failure.message || failure.code)) || '');
+            const pm = /provider\s+["']?([A-Za-z0-9._-]+)/i.exec(text);
+            const lo = rec?.agent?.options;
+            let bad = null;
+            let providerOnly = false;
+            if (pm) {
+                const prov = pm[1];
+                if (lo && lo.provider === prov && lo.model)
+                    bad = { provider: prov, model: lo.model };
+                else {
+                    bad = { provider: prov, model: '*' };
+                    providerOnly = true;
+                }
+            }
+            else if (lo?.provider && lo?.model) {
+                bad = { provider: lo.provider, model: lo.model };
+            }
+            if (!bad || !this.modelResolver || typeof this.modelResolver.markRouteBroken !== 'function')
+                return false;
+            this.modelResolver.markRouteBroken(providerOnly ? { provider: bad.provider, model: 'x' } : bad, text.slice(0, 120), providerOnly);
+            const sid = rec?.sessionId || '';
+            if (!rec)
+                return true;
+            try { this.modelResolver.clearOverride(key, sid); } catch { /* ignore */ }
+            let fixed = null;
+            try {
+                if (typeof this.modelResolver.resolveUsableRoute === 'function')
+                    fixed = await this.modelResolver.resolveUsableRoute(key, sid, null);
+            }
+            catch { /* ignore */ }
+            if (fixed) {
+                try { this.applyModelRoute(rec.agent, fixed, 'route-repair'); } catch { /* ignore */ }
+                try { this.modelResolver.setOverride(key, sid, fixed); } catch { /* ignore */ }
+            }
+            this.logger?.warn?.(`[model-repair] 模型路由不可用 ${bad.provider}/${bad.model} → ${fixed ? `${fixed.provider}/${fixed.model}` : '未找到替代'}`);
+            return true;
+        }
+        catch { return false; }
     }
     /**
      * 2026-09-11: 把 QQ 侧 override 路由应用到 agent.options。
@@ -1669,7 +1747,7 @@ export class SessionManager {
      * 定时/主动注入: 向某会话塞一条新消息(像收到新消息, AI 带上下文处理并回复到 QQ)。
      * 会话当前不在(被回收/未建立)→ 返回 false, 由调用方决定(计数/跳过)。
      */
-    async injectToPeer(scope, peerId, text, sourceKind) {
+    async injectToPeer(scope, peerId, text, sourceKind, retryCatchup) {
         const key = this.sessionKey(scope, peerId);
         const record = this.sessions.get(key);
         if (!record)
@@ -1683,12 +1761,13 @@ export class SessionManager {
                 key: record.sessionId || key,
                 text,
                 sourceKind,
+                retryCatchup,
                 makeMessage: createUserMessage,
                 logger: this.logger,
                 // 跨会话/定时消息去重窗口稍长：同一句提醒 2 分钟内不重复触发
                 dedupeMs: 120_000,
             });
-            if (r === 'no-followup')
+            if (r === 'no-followup' || r === 'no-key' || (sourceKind === 'catchup' && r === 'dup'))
                 return false;
             record.lastActivity = Date.now();
             this.logger.info(`injectToPeer: ${key} ${r === 'dup' ? '重复已忽略' : '已入合并队列'}`);

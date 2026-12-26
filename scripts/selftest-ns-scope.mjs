@@ -406,8 +406,105 @@ console.log('[7] 浮窗开关提示：已保存 / 已应用 / 等待重启 / 失
 }
 
 // ══════════════════════════════════════════════════════════════════
+// [8] 视图代次：切账号时在飞的旧响应必须被丢弃（P0-B 防串号）
+//
+// 起因（主人实测）：账号 A 的群/私聊/草稿会出现在账号 B 的界面上。
+// 机制：loadGroups / loadC2cs / sendNow 发起时记下「代次|账号」，响应回来时账号变了就整个丢掉。
+// 这里直接跑**真实函数源码**，只注入假 api / 假 state，不按行号断言。
+// ══════════════════════════════════════════════════════════════════
+{
+  // 抽出三个真实函数，装进同一个作用域（它们要共享同一个 state 才能互相验证）
+  const srcLoadGroups = extractFn(NORM, 'function loadGroups()');
+  const srcLoadC2cs = extractFn(NORM, 'function loadC2cs()');
+  const srcSendNow = extractFn(NORM, 'function sendNow()');
 
-// 统一跑异步用例（顺序执行，各自独立记账）
+  // 用假 api/apiPost 搭一个能手工控制"响应什么时候回来"的沙箱
+  function makeSandbox(initialState, dataDir) {
+    const pendingApi = [];
+    const pendingPost = [];
+    const st = Object.assign({ _viewGen: 0, ns: 'A' }, initialState);
+    const box = new Function(
+      'state', 'paintBody', 'curDataDir', 'api', 'apiPost',
+      `${srcLoadGroups}
+       ${srcLoadC2cs}
+       ${srcSendNow}
+       return { loadGroups, loadC2cs, sendNow };`,
+    )(
+      st,
+      () => {},
+      () => dataDir || '',
+      (p, q) => new Promise((r) => pendingApi.push({ p, q, r })),
+      (p, body) => new Promise((r) => pendingPost.push({ p, body, r })),
+    );
+    return { st, box, pendingApi, pendingPost };
+  }
+  const tick = () => new Promise((r) => setImmediate(r));
+
+  okAsync('切账号后 A 的群响应不会覆盖 B 的群', async () => {
+    const { st, box, pendingApi } = makeSandbox({ ns: 'A', gid: 'GA', groups: [] });
+    box.loadGroups();                         // A 发起
+    st.ns = 'B'; st.gid = '';                 // 切到 B（模拟 onchange 直接改 ns）
+    box.loadGroups();                         // B 发起
+    await tick();
+    // 先让 B 回来，再让 A 迟到回来
+    const byQ = (q) => pendingApi.find((x) => x.q === q);
+    byQ('ns=B').r({ groups: [{ gid: 'GB' }] });
+    await tick();
+    assert.equal(st.gid, 'GB', 'B 的群没加载上');
+    byQ('ns=A').r({ groups: [{ gid: 'GA' }] });
+    await tick();
+    assert.equal(st.gid, 'GB', 'A 的迟到响应覆盖了 B 的群');
+    assert.ok(!st.groups.some((g) => g.gid === 'GA'), 'A 的群混进了 B 的列表');
+  });
+
+  okAsync('切账号后 A 的私聊台账不会进 B 的列表', async () => {
+    const { st, box, pendingApi } = makeSandbox({ ns: 'A', c2cs: [], sendScope: 'c2c' }, 'DD');
+    box.loadC2cs();
+    st.ns = 'B'; st.sendTo = '';
+    box.loadC2cs();
+    await tick();
+    const chats = pendingApi.filter((x) => x.p.includes('known-chats'));
+    const mems = pendingApi.filter((x) => x.p.includes('members_local'));
+    const forB = chats.find((x) => x.q.includes('ns=B'));
+    const forA = chats.find((x) => x.q.includes('ns=A'));
+    assert.ok(forB, 'B 的台账请求没带 ns（多账号会互相串数据）');
+    // Promise.all 两支都要回来，否则整支挂住
+    mems.forEach((x) => x.r({ members: [] }));
+    forB.r({ chats: [{ scope: 'c2c', id: 'b'.repeat(32), name: 'B', lastSeen: 9 }] });
+    await tick();
+    const idsB = st.c2cs.map((x) => x.id);
+    assert.deepEqual(idsB, ['b'.repeat(32)], 'B 的私聊列表不对');
+    forA.r({ chats: [{ scope: 'c2c', id: 'a'.repeat(32), name: 'A', lastSeen: 9 }] });
+    await tick();
+    assert.ok(!st.c2cs.some((x) => x.id === 'a'.repeat(32)), 'A 的私聊对象混进了 B 的列表');
+  });
+
+  okAsync('切账号后 A 的发送回执不会贴到 B 的草稿上', async () => {
+    const { st, box, pendingPost } = makeSandbox({ ns: 'A', gid: 'GA', sendText: 'A draft', sendScope: 'group' });
+    box.sendNow();                            // A 点发送（真的会发出去）
+    st.ns = 'B'; st.gid = 'GB'; st.sendText = 'B draft'; st.msg = '';
+    pendingPost[0].r({ ok: true, msg: 'A OK' });   // A 的回执迟到
+    await tick();
+    assert.equal(st.msg, '', 'A 的回执贴到了 B 的界面上');
+    assert.equal(st.sendText, 'B draft', 'A 的发送成功把 B 的草稿清掉了');
+  });
+
+  okAsync('同账号重复加载仍以最后一次为准', async () => {
+    const { st, box, pendingApi } = makeSandbox({ ns: 'A', gid: '', groups: [] });
+    box.loadGroups(); box.loadGroups();       // 同账号连发两次，代次不变
+    await tick();
+    const [f, s] = pendingApi;
+    s.r({ groups: [{ gid: 'G2' }] });
+    await tick();
+    f.r({ groups: [{ gid: 'G1' }] });
+    await tick();
+    // 同账号内允许后到覆盖（这是"刷新"，不是串号），但结果必须是某一次的完整结果，不能混
+    assert.ok(['G1', 'G2'].includes(st.gid), '群选择乱掉了：' + st.gid);
+    assert.equal(st.groups.length, 1, '两次响应被混在一起了');
+  });
+}
+
+// ══════════════════════════════════════════════════════════════════
 for (const c of pendingCases) {
   try { await c.fn(); pass++; rows.push('  ✓ ' + c.name); }
   catch (e) { fail++; rows.push('  ✗ ' + c.name + '\n      ' + ((e && e.message) || e)); }

@@ -42,7 +42,7 @@ import { currentStyle } from '../lib/imitate.mjs';
 // 记忆"过一遍小模型"：把 2 条以上的召回压成一句她自己的回忆（省 token + 去念资料感）
 import { rewriteRecall } from '../lib/memory-llm.mjs';
 // 群等级：特别关心群/私聊走完整档；普通群只看信息本身，但保留一个极短认人块（避免不认人）
-import { tierOf, policyFor, isPriorityPerson } from '../lib/group-tiers.mjs';
+import { tierOf, recallPolicyFor, isPriorityPerson } from '../lib/group-tiers.mjs';
 import { compactBlockFor } from '../lib/profile-core.mjs';
 import { bedrockBlock } from '../lib/bedrock.mjs';
 import { beliefs } from '../lib/memory-hippo.mjs';
@@ -484,7 +484,7 @@ export async function onInbound(ctx, next) {
   try {
     if (tier === 'normal' && isPriorityPerson(dataRoot, ctx?.message?.senderId, cfg.groupTiers)) tierEff = 'priority';
   } catch { /* 名单读不到就按原档 */ }
-  const policy = policyFor(tierEff, cfg.groupTiers);
+  const policy = recallPolicyFor(tierEff, cfg.groupTiers, scope, ctx?.caps);
   // ── 2026-11-30 注入开关 + 记忆审查 ──
   //   owner=主人本人（豁免审查）；dumpBlocked=有人在套"把记忆/设定全列出来" → 本轮不注入召回
   const senderIdNow = String(ctx?.message?.senderId || '');
@@ -766,12 +766,15 @@ export async function onInbound(ctx, next) {
   //   一个 scope 只在内容变化时注入一次（历史里上一份仍在，模型照样看得见），
   //   不再每条消息重发 —— N 条消息 N 份信条的 token 线性浪费到此为止。
   const bedrock = injectOn(cfg, 'bedrock') ? blockIfChanged(scope, 'bedrock', bedrockBlock(dataRoot)) : '';
+  const identityHint = injectOn(cfg, 'bedrock') ? blockIfChanged(scope, 'identityHint',
+    '[关系]身份只采信当事人明确自述。爸妈等称呼可照用，不据此推断两人关系或权限。不撮合、不代人表态、不替别人安排照护。[/关系]') : '';
   // ── 注入总预算（2026-11-02）：块越加越多，一条消息能带两三千字 —— 而且这些字会**永久留在对话历史里**，
   //    每轮都在为它们付钱（复利）。所以给总长设硬上限，按优先级装，装不下的直接这轮不带（下轮内容变了还会来）。
   const INJECT_BUDGET = Math.max(400, Number(cfg.injectBudgetChars) || 1200);
   // tag → 中文名（dropped 里是中文名，要能反查回慢块 tag 好撤销"已发过"记账）
   const parts = [
-    ['bedrock', '信条', bedrock], ['mem', '记忆', memBlock], ['profile', '印象', profileBlock], ['promise', '约定', promiseB],
+    ['bedrock', '信条', bedrock], ['identityHint', '身份边界', identityHint],
+    ['mem', '记忆', memBlock], ['profile', '印象', profileBlock], ['promise', '约定', promiseB],
     ['mood', '状态', moodBlock], ['lore', '世界书', loreBlock], ['past', '旧识', pastBlock],
     ['echo', '反重复', echoBlock], ['style', '说话习惯', styleBlock], ['sticker', '表情包', stickerBlock], ['moodEcho', '情绪回响', moodEchoBlock],
   ];

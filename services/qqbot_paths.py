@@ -118,7 +118,7 @@ def rebase_json_paths(d) -> "object":
 
 
 def strata_component_dir(kind: str) -> str:
-    """本机已装的 Strata 组件目录里**版本号最大**的那个（找不到返回 ""）。
+    """优先使用 Strata 激活的组件，缺少激活记录时按数字版本回退。
 
     为什么要有：strata-*.json 的 cwd 写的是打包当时的版本
     （components/control/0.1.68），Strata 升级后那个目录就没了。
@@ -128,9 +128,19 @@ def strata_component_dir(kind: str) -> str:
     """
     base = local_appdata("Strata", "components", kind)
     try:
-        names = [d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))]
+        names = [d for d in os.listdir(base)
+                 if re.fullmatch(r"\d+(?:\.\d+)*(?:-[A-Za-z0-9_.-]+)?", d)
+                 and os.path.isdir(os.path.join(base, d))]
     except Exception:
         return ""
+
+    try:
+        with open(os.path.join(base, "active.json"), encoding="utf-8-sig") as fh:
+            active = json.load(fh).get("folder")
+        if active in names:
+            return os.path.join(base, active).replace("\\", "/")
+    except (OSError, ValueError, AttributeError):
+        pass
 
     def _key(s: str):
         return [int(x) if x.isdigit() else -1 for x in re.split(r"[.\-]", s)]

@@ -176,7 +176,7 @@ pluginCtx) {
         if (hint) logger.warn(`[访问控制] ${label} ${hint}`);
     }
     bot.use(accessPolicy({
-        c2c: accessScopeOf('c2c', config.access.c2cMode, config.access.c2cAllow, dataRoot),
+        c2c: accessScopeOf('c2c', config.access.c2cMode, config.access.c2cAllow, dataRoot, [], config),
         group: accessScopeOf('group', config.access.groupMode, config.access.groupAllow, dataRoot),
         onBlock: (_mCtx, reason) => {
             if (config.debug) {

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * selftest-roster-sel-ns.mjs — U2-GROUP 剩项：群组管理勾选集合（rosterSel）要不要分账号。
  *
  * 现象（未修版）：
@@ -282,9 +282,18 @@ function makeUiSandbox() {
   void switchFn
   // 真正的切号入口：先摆好模拟的事件，再跑真处理器
   function doSwitch(ns) {
+    // 产品代码里 bumpViewGen / resetAccountScopedState 与切号处理器同作用域。
+    // 其中 resetAccountScopedState **必须从产品源码里抽**，不能手写桩：
+    // 手写桩里自己就有 `state.rosterSel = {}`，删掉产品代码那一行也测不出来（已用 revert-roster 反向验证证实是假绿）。
+    const bumpViewGen = () => { state._viewGen = (state._viewGen || 0) + 1; return state._viewGen }
+    // 把闭包里的 state 改成形参，否则函数体里的 state 在新作用域里不存在
+    const _rasSrc = extractFn(NORM, 'function resetAccountScopedState(')
+      .replace('function resetAccountScopedState(', 'function resetAccountScopedState(state, ')
+    const resetAccountScopedState = new Function(_rasSrc + '\n;return resetAccountScopedState;')()
+    if (typeof resetAccountScopedState !== 'function') throw new Error('resetAccountScopedState 抽失败')
     const e = { target: { value: ns } }
-    const fn2 = new Function('e', 'state', 'localStorage', 'refreshAll', 'paintHead', 'rosterSelKey', body)
-    fn2(e, state, fakeLocalStorage, () => {}, () => {}, (n) => 'qqs-roster-sel:' + (n || '~'))
+    const fn2 = new Function('e', 'state', 'localStorage', 'refreshAll', 'paintHead', 'rosterSelKey', 'bumpViewGen', 'resetAccountScopedState', body)
+    fn2(e, state, fakeLocalStorage, () => {}, () => {}, (n) => 'qqs-roster-sel:' + (n || ''), bumpViewGen, () => resetAccountScopedState(state))
   }
 
   // 持久化的**行为**：从真源码里找出 rosterSelKey 的真身，再找出所有 setItem 用的键表达式

@@ -23,7 +23,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 
 const KEEP = process.argv.includes('--keep')
 const repo = process.cwd()
@@ -80,8 +80,12 @@ writeFileSync(join(consumer, 'package.json'), JSON.stringify({
 console.log(`[解包] ${tgz} → ${pkgRoot}`)
 let installed = false
 try {
-  execFileSync('tar', ['-xzf', tgz, '-C', pkgRoot, '--strip-components=1'],
-    { stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000, shell: SH })
+  // GNU tar 会把 Windows 盘符 `C:` 当成远程主机名（Cannot connect to C:），
+  // 因此统一转成相对 POSIX 路径再解包，断言内容一字不放松。
+  const relTgz = relative(root, tgz).split('\\').join('/')
+  const relPkg = relative(root, pkgRoot).split('\\').join('/')
+  execFileSync('tar', ['-xzf', relTgz, '-C', relPkg, '--strip-components=1'],
+    { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000, shell: SH })
   installed = true
 } catch (e) {
   console.log(`  ✗ 解包失败：${e instanceof Error ? e.message : String(e)}`)

@@ -19,9 +19,10 @@
  * 硬约束：零模型调用、不碰 LLM、失败也不抛异常，只返回 {ok:false}。
  */
 
-import { openSync, readSync, closeSync, statSync, readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { openSync, readSync, closeSync, statSync, readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { repoRoot } from './repo-root.mjs';
 
 // ── 形态注册表 ─────────────────────────────────────────────────────────
@@ -159,7 +160,15 @@ async function registerPetMenu() {
 
 /** 菜单点击消费循环：长轮询（waitMs=10s）→ 命中 label 就 switchForm。
  *  失败退避 30s；桌宿重启导致 unknown-owner 会自动重注册。绝不抛异常、不烧 token。 */
-async function petMenuLoop() {
+async function petMenuLoop(enabled = null) {
+  // 模块关着就不注册菜单（这是"拉起动作"）。之后用户打开模块，重载/重挂会再来一次。
+  if (typeof enabled === 'function') {
+    let on = true;
+    try { on = enabled() !== false; } catch { on = true; }
+    if (!on) { _menuLoopStarted = false; return; }
+  }
+  // 第一次进循环前再确认一次：init 的 await 期间可能已经被卸载/关模块了。
+  if (_menuLoopStopped) return;
   let registered = false;
   for (;;) {
     let waitMs = 1500;
@@ -193,67 +202,197 @@ async function petMenuLoop() {
   }
 }
 
-/** 挂载时调用（幂等）：启动菜单注册+点击消费后台循环 */
-export function ensurePetMenu() {
+/** 挂载时调用（幂等）：启动菜单注册+点击消费后台循环。
+ *  `enabled` 是宿主的模块总闸判定（pet 模块关着时不该往 dsh-pet 里塞菜单）。 */
+export function ensurePetMenu(enabled = null) {
   if (_menuLoopStarted) return;
   _menuLoopStarted = true;
   _menuLoopStopped = false;
-  petMenuLoop().catch(() => { _menuLoopStarted = false; });
+  petMenuLoop(enabled).catch(() => { _menuLoopStarted = false; });
 }
 
-/** harness.log 位置：DSH_HOME/../logs/harness.log */
-function harnessLogPath() {
-  const home = (process.env.DSH_HOME && process.env.DSH_HOME.trim())
-    || join(homedir(), 'AppData', 'Roaming', 'dsh-desktop', 'harness');
-  return join(home, '..', 'logs', 'harness.log');
+// ── 端点发现（2026-12-24 重写：旧实现读死端口导致桌宠全挂） ────────────────
+//
+// 为什么会坏：以前只读 `%APPDATA%/dsh-desktop/logs/harness.log` 尾部，抓
+// `dsh web: http://127.0.0.1:<port>/?token=<t>`。两个前提都失效了：
+//   1. 宿主的 web 端口是 `port: 0`（随机），每次启动都变（实测 1986→13762→8483）；
+//   2. DSH NEXT 现在把 token 落盘时打成 `****`，真实 token 根本不在磁盘上。
+// 于是读到 12 月 10 日的死端口 1986 → ECONNREFUSED → 显隐/切换/动画全部报失败。
+//
+// 现在的真源是 dsh-pet helper 自己的日志 `DSH_HOME/dsh-pet/logs.txt`：
+//   `[info] dsh-pet desktop helper started (config: http://127.0.0.1:8483/dsh-pet-7340/config)`
+// 它给出 host+port+路由前缀（前缀不写死，从 URL 解析）。token 仍然只能在
+// harness.log 里捡到就捡，捡不到就如实标 no-auth —— 绝不伪造、绝不猜。
+//
+// 失败时必须能说清是哪一段坏了，所以端点是「带原因的结论」而不是 null。
+
+const DEFAULT_HOME = () => (process.env.DSH_HOME && process.env.DSH_HOME.trim())
+  || join(homedir(), 'AppData', 'Roaming', 'dsh-desktop', 'harness');
+
+// 本文件所在目录。**不要用 import.meta.dirname**：带查询串的 URL（测试夹具用
+// `?fixture=N` 拿独立模块实例）会让它是 null/抛错，于是日志路径拼成相对路径、
+// 端点发现静默失败 —— 这正是 "pet 启动有问题" 的一类根因，必须彻底规避。
+const SELF_DIR = (() => {
+  try { return fileURLToPath(new URL('.', import.meta.url)).replace(/[\\/]$/, ''); }
+  catch { return process.cwd(); }
+})();
+
+/** 宿主 web 日志候选（按优先级）；token 可能被打码 */
+function harnessLogPaths() {
+  const home = DEFAULT_HOME();
+  return [
+    join(home, '..', 'logs', 'harness.log'),        // 旧布局（2026-12-10 前后）
+    join(home, 'logs', 'desktop-next.log'),          // DSH NEXT 现布局（token=****）
+  ];
 }
 
-let _ep = null; // {port, token, mtimeMs, at}
+/** dsh-pet helper 日志：端点权威来源 */
+function petHelperLogPath() {
+  return join(DEFAULT_HOME(), 'dsh-pet', 'logs.txt');
+}
 
-/** 从日志尾部惰性解析最新一次启动的端口+token；force=true 无视 mtime 缓存 */
-export function readWebEndpoint(force = false) {
+/** 日志新鲜度上限：helper 超过这么久没写过，就当它没活着 */
+const ENDPOINT_STALE_MS = 24 * 3600 * 1000;
+
+function tailText(path, bytes) {
+  const st = statSync(path);
+  const start = Math.max(0, st.size - bytes);
+  const buf = Buffer.alloc(st.size - start);
+  const fd = openSync(path, 'r');
+  try { readSync(fd, buf, 0, buf.length, start); } finally { closeSync(fd); }
+  return { text: buf.toString('utf8'), mtimeMs: Math.floor(st.mtimeMs) };
+}
+
+/** 从 helper 日志取最后一次 started 的 URL（含路由前缀）。返回 {url, base, prefix, port, mtimeMs} */
+function parseHelperEndpoint(force) {
   try {
-    const p = harnessLogPath();
-    let st;
-    try { st = statSync(p); } catch { return null; }
-    const mtimeMs = Math.floor(st.mtimeMs);
-    if (!force && _ep && _ep.mtimeMs === mtimeMs) return _ep;
-    const len = st.size;
-    const start = Math.max(0, len - 256 * 1024); // 尾部 256KB 足够覆盖最近几次启动行
-    const buf = Buffer.alloc(len - start);
-    const fd = openSync(p, 'r');
-    try { readSync(fd, buf, 0, buf.length, start); } finally { closeSync(fd); }
-    const re = /dsh web: http:\/\/127\.0\.0\.1:(\d+)\/\?token=(\S+)/g;
+    const p = petHelperLogPath();
+    const { text, mtimeMs } = tailText(p, 128 * 1024);
+    // 注意：_ep 初始为 null，直接读 _ep.fileMtime 会抛 TypeError 并被外层 catch 吞掉，
+    // 结果就是「不带 force 的调用永远 no-endpoint，只有 force 才行」—— 这是真实故障根因。
+    if (!force && _ep?.fileMtime === mtimeMs && _ep.at && Date.now() - _ep.at < 30000) return _ep;
+    const re = /dsh-pet desktop helper started \(config: (http:\/\/127\.0\.0\.1:(\d+)(\/[^/\s]*)?\/config)\)/g;
     let m, hit = null;
-    while ((m = re.exec(buf.toString('utf8')))) hit = { port: m[1], token: m[2] };
+    while ((m = re.exec(text))) hit = { url: m[1], port: m[2], prefix: m[3] || '' };
     if (!hit) return null;
-    _ep = { ...hit, mtimeMs, at: Date.now() };
+    const fresh = Date.now() - mtimeMs < ENDPOINT_STALE_MS;
+    _ep = { ...hit, base: `http://127.0.0.1:${hit.port}${hit.prefix}`, fileMtime: mtimeMs, at: Date.now(), stale: !fresh };
     return _ep;
   } catch { return null; }
 }
 
-async function dshFetch(pathname, { method = 'GET', body = null, ep } = {}) {
-  const url = `http://127.0.0.1:${ep.port}/dsh-pet-7340/${pathname}${pathname.includes('?') ? '&' : '?'}token=${encodeURIComponent(ep.token)}`;
+/** 从宿主 web 日志捡 token（捡不到返回 null；`****` 视为没有） */
+function parseHarnessToken(port) {
+  for (const p of harnessLogPaths()) {
+    try {
+      const { text } = tailText(p, 256 * 1024);
+      const re = new RegExp(`dsh web: http://127\\.0\\.0\\.1:${port}/\\?token=(\\S+)`, 'g');
+      let m, hit = null;
+      while ((m = re.exec(text))) if (m[1] !== '****') hit = m[1];
+      if (hit) return hit;
+    } catch { /* 下一个候选 */ }
+  }
+  return null;
+}
+
+let _ep = null; // {url, base, prefix, port, token, fileMtime, at, stale, authSource}
+
+/**
+ * 解析当前 web 端点。**不联网、不猜 token**。
+ * @returns {{ok:true, base:string, prefix:string, port:string, token:string|null,
+ *            authSource:'log'|'none', stale:boolean, url:string}
+ *          |{ok:false, reason:'no-helper-log'|'no-endpoint'|'endpoint-stale'|'no-auth', message:string}}
+ */
+export function resolveEndpoint(force = false) {
+  const h = parseHelperEndpoint(force);
+  if (!h) {
+    let exists = false;
+    try { exists = statSync(petHelperLogPath()).isFile(); } catch { exists = false; }
+    return exists
+      ? { ok: false, reason: 'no-endpoint', message: 'dsh-pet 日志里还没有 helper 启动记录（桌宠 helper 没起来）' }
+      : { ok: false, reason: 'no-helper-log', message: `找不到 dsh-pet 日志：${petHelperLogPath()}` };
+  }
+  if (h.stale) {
+    return { ok: false, reason: 'endpoint-stale', port: h.port, base: h.base,
+      message: `dsh-pet helper 日志已超过 24 小时没更新（最后端口 ${h.port}），桌宠 helper 可能没在跑` };
+  }
+  const token = parseHarnessToken(h.port);
+  return {
+    ok: true, url: h.url, base: h.base, prefix: h.prefix, port: h.port,
+    token, authSource: token ? 'log' : 'none', stale: false,
+  };
+}
+
+/** 兼容旧调用：拿到可用的端点信息，拿不到 null（只给需要 port/token 的老地方用） */
+export function readWebEndpoint(force = false) {
+  const r = resolveEndpoint(force);
+  return r.ok ? r : null;
+}
+
+/** 每种用途各自的超时：长轮询不能被 8s 一刀切砍掉 */
+const TIMEOUT_MS = { default: 5000, longPoll: 20000 };
+
+async function dshFetch(pathname, { method = 'GET', body = null, ep, timeoutMs } = {}) {
+  const sep = pathname.includes('?') ? '&' : '?';
+  const url = `${ep.base}/${pathname}${ep.token ? `${sep}token=${encodeURIComponent(ep.token)}` : ''}`;
   const r = await fetch(url, {
     method,
     headers: body ? { 'content-type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(timeoutMs || TIMEOUT_MS.default),
   });
   let json = null;
-  try { json = await r.json(); } catch { /* ignore */ }
+  try { json = await r.json(); } catch { /* 非 JSON 也照实返回状态码 */ }
   return { status: r.status, json };
 }
 
-/** 带一次 token 轮换重试的请求 */
+/** 把底层异常翻成人能看懂、能判定的 reason（ECONNREFUSED / 超时 / DNS…） */
+function classifyError(e) {
+  const name = (e && e.name) || '';
+  const msg = String((e && e.message) || e || '');
+  if (name === 'TimeoutError' || /timed? ?out/i.test(msg)) return { reason: 'timeout', message: '请求宿主超时' };
+  if (/ECONNREFUSED/i.test(msg)) return { reason: 'conn-refused', message: '宿主 web 端口拒绝连接（端口已变或服务没起）' };
+  if (/ENOTFOUND|EAI_AGAIN/i.test(msg)) return { reason: 'dns', message: '解析 127.0.0.1 失败' };
+  if (/ECONNRESET|socket hang up/i.test(msg)) return { reason: 'conn-reset', message: '连接被重置（宿主正在重启？）' };
+  return { reason: 'fetch-failed', message: msg.slice(0, 200) };
+}
+
+let _refreshing = null;
+/** 并发重连合并：同一时刻只做一次端点刷新，其余等同一个 promise */
+function refreshEndpoint() {
+  if (_refreshing) return _refreshing;
+  _refreshing = Promise.resolve().then(() => resolveEndpoint(true)).finally(() => { _refreshing = null; });
+  return _refreshing;
+}
+
+/**
+ * 带鉴权与重连的请求。返回 {status, json} 或 {status:0, reason, message}。
+ * 连接类失败会强制重读端点后重试一次（端口/前缀可能已变）。
+ */
 async function dshFetchRetry(pathname, opts = {}) {
-  let ep = readWebEndpoint();
-  if (!ep) return { status: 0, json: null, reason: 'no-endpoint', message: 'harness.log 里没找到 dsh web 端点（桌宿没启动？）' };
-  let res = await dshFetch(pathname, { ...opts, ep });
-  if (res.status === 401 || res.status === 403) {
-    ep = readWebEndpoint(true);
-    if (!ep) return { status: 0, json: null, reason: 'no-endpoint', message: 'token 刷新失败' };
+  const r0 = resolveEndpoint();
+  if (!r0.ok) return { status: 0, json: null, reason: r0.reason, message: r0.message };
+  if (!r0.token) {
+    return { status: 0, json: null, reason: 'no-auth', authSource: r0.authSource, port: r0.port,
+      message: '拿到了宿主端口，但日志里的 web token 被打码（DSH NEXT 不落盘真实 token），无法鉴权' };
+  }
+  let ep = r0;
+  let res;
+  try {
     res = await dshFetch(pathname, { ...opts, ep });
+  } catch (e) {
+    const c = classifyError(e);
+    const ep2 = await refreshEndpoint();
+    if (!ep2.ok) return { status: 0, json: null, ...c, endpoint: ep2.reason, message: `${c.message}；刷新端点也失败：${ep2.message}` };
+    try { res = await dshFetch(pathname, { ...opts, ep: ep2 }); } catch (e2) { return { status: 0, json: null, ...classifyError(e2) }; }
+    ep = ep2;
+  }
+  if (res.status === 401 || res.status === 403) {
+    const ep2 = await refreshEndpoint();
+    if (!ep2.ok || !ep2.token) {
+      return { status: res.status, json: res.json, reason: 'no-auth', message: '宿主拒绝鉴权（401/403），且拿不到新 token' };
+    }
+    try { res = await dshFetch(pathname, { ...opts, ep: ep2 }); } catch (e) { return { status: 0, json: null, ...classifyError(e) }; }
   }
   return res;
 }
@@ -284,10 +423,9 @@ export async function currentForm({ force = false, ignorePending = false } = {})
     ? Object.values(j).flatMap((e) => (e && Array.isArray(e.pets)) ? e.pets : [])
     : null;
   if (!pets || !pets.length) {
-    // 探不到就保留上次结论（启动默认小蓝）
-    const fb = _formCache.form || _lastForm || 'xiaolan';
-    _formCache = { at: now, form: fb };
-    return fb;
+    // 2026-12-24：探不到就是探不到。以前这里回落 'xiaolan'，会让「无权限」看起来像
+    // 「小蓝正在显示」，上层据此报成功 —— 用户看到的是"点了开但什么都没出现"。
+    return null;
   }
   const shown = FORM_IDS.filter((fid) =>
     pets.some((p) => p && p.id === FORMS[fid].id && isDisplayed(String(p.display)))
@@ -295,8 +433,8 @@ export async function currentForm({ force = false, ignorePending = false } = {})
   let form;
   if (shown.length > 1) form = 'mixed';       // 异常态：多只都在
   else if (shown.length === 1) form = shown[0];
-  else form = _formCache.form || _lastForm || 'xiaolan';      // 都隐藏 → 维持上次
-  _formCache = { at: now, form };
+  else form = _lastForm || null;              // 都隐藏 → 维持上次（没有上次就是 null）
+  if (form) _formCache = { at: now, form };
   if (FORMS[form]) _lastForm = form;
   return form;
 }
@@ -306,19 +444,58 @@ function formOf(formId) {
 }
 
 // ── 形态偏好持久化（重启 harness 后自动回归用户最后选的形态） ──────────
-const PREF_PATH = () => join(import.meta.dirname, '.pet-form.json');
+// 2026-12-24：以前写在插件安装目录（import.meta.dirname/.pet-form.json），
+// 升级/同步副本会把用户选择覆盖掉，打包也会把它带出去。现在分两条：
+//   · 读：先读旧安装目录那份（迁移兼容，**只读不写**），再读写设置目录；
+//   · 写：只写设置目录（QQBOT_DATA_ROOT 或 DSH_HOME 下的 .qqbot/），并按设备 + profile 隔离。
+const PREF_PATH_LEGACY = () => join(SELF_DIR, '.pet-form.json');
 
-/** 记下用户最后选的形态（switchForm 成功时自动写） */
-export function saveFormPreference(formId) {
-  try {
-    if (FORMS[formId]) writeFileSync(PREF_PATH(), JSON.stringify({ form: formId, at: Date.now() }), 'utf8');
-  } catch { /* 写不掉就下次再问 dsh-pet 真源 */ }
+/** 设置目录：优先 QQBOT_DATA_ROOT（宿主注入），否则 DSH_HOME/.qqbot */
+function settingsDir() {
+  const r = process.env.QQBOT_DATA_ROOT && process.env.QQBOT_DATA_ROOT.trim();
+  if (r) return r;
+  return join(DEFAULT_HOME(), '.qqbot');
 }
 
-/** 读形态偏好；没有则 null */
-export function loadFormPreference() {
+/** 偏好文件：设置目录/pet-form-<profile>.json（不带 profile 就 pet-form.json） */
+export function formPreferencePath() {
+  const profile = (process.env.DSH_PROFILE || process.env.QQBOT_PROFILE || '').trim().replace(/[^\w.-]/g, '');
+  return join(settingsDir(), profile ? `pet-form-${profile}.json` : 'pet-form.json');
+}
+
+/** 记下用户最后选的形态（switchForm 成功时自动写）。只写设置目录。 */
+export function saveFormPreference(formId) {
   try {
-    const j = JSON.parse(readFileSync(PREF_PATH(), 'utf8'));
+    if (!FORMS[formId]) return { ok: false, reason: 'unknown-form' };
+    const p = formPreferencePath();
+    mkdirSync(settingsDir(), { recursive: true });
+    writeFileSync(p, JSON.stringify({ form: formId, at: Date.now() }), 'utf8');
+    // 读回一次：写完读不到（目录被清、权限不足、被别的进程覆盖）就不能算存住
+    const back = JSON.parse(readFileSync(p, 'utf8'));
+    if (back.form !== formId) return { ok: false, reason: 'verify-failed', path: p, got: back.form };
+    return { ok: true, path: p };
+  } catch (e) {
+    return { ok: false, reason: 'write-failed', path: safePrefPath(), message: String((e && e.message) || e).slice(0, 200) };
+  }
+}
+
+function safePrefPath() { try { return formPreferencePath(); } catch { return null; } }
+
+/** 读形态偏好：设置目录优先，其次旧安装目录（只读迁移）。没有则 null */
+export function loadFormPreference() {
+  for (const p of [formPreferencePath(), PREF_PATH_LEGACY()]) {
+    try {
+      const j = JSON.parse(readFileSync(p, 'utf8'));
+      if (FORMS[j.form]) return j.form;
+    } catch { /* 下一处 */ }
+  }
+  return null;
+}
+
+/** 旧安装目录里的偏好（面板显示"需要迁移"用；不写回） */
+export function legacyFormPreference() {
+  try {
+    const j = JSON.parse(readFileSync(PREF_PATH_LEGACY(), 'utf8'));
     return FORMS[j.form] ? j.form : null;
   } catch { return null; }
 }
@@ -330,6 +507,29 @@ export async function currentAnims() {
 }
 
 // ── 形态切换（display 互斥 + 关掉肥鱼的碎碎念保零 token） ───────────────
+//
+// 2026-12-24：所有改「谁在桌上」的操作（切换形态 / 全部关闭 / 重新开启）都过同一条
+// 串行队列，后到者赢（用户连点两次，最后点的说了算）。以前并发切换会让两只同时
+// visible；以前 hideAllPets 关掉一部分也报 ok:true，于是界面显示"已关闭"但鱼还在。
+let _opChain = Promise.resolve();
+let _opSeq = 0;
+let _lastAppliedOp = 0;
+
+/** 把一次显隐/切换操作排进队列；只有最新一次操作会真正改写状态 */
+function enqueueOp(fn) {
+  const my = ++_opSeq;
+  const p = _opChain.then(() => {
+    _lastAppliedOp = my;
+    return fn(my);
+  });
+  // 队列本身不能因为一次失败断掉
+  _opChain = p.then(() => {}, () => {});
+  return p;
+}
+
+/** 是否已被更新的操作顶替（顶替者自己会写最终状态，本次不要再落盘/改缓存） */
+function superseded(my) { return my !== _lastAppliedOp; }
+
 const MAIN_CONFIG = () => {
   const home = (process.env.DSH_HOME && process.env.DSH_HOME.trim())
     || join(homedir(), 'AppData', 'Roaming', 'dsh-desktop', 'harness');
@@ -348,66 +548,79 @@ function silenceMuuWhisper() {
 }
 
 /**
- * 切换形态：目标→both、当前→none（display 互斥，杜绝两形态混用/抖动）。
+ * 切换形态：目标→both、其余全部→none（display 互斥，杜绝两形态混用/抖动）。
  * dsh-pet 的 /pet-display 会把改动写回配置层文件并 syncDesktop（helper 自动重启换角）。
+ * 排进串行队列，后到者赢。
  * @returns {Promise<{ok:true, form:string, label:string, changed:string[]}
  *                  |{ok:false, reason:string, message:string}>}
  */
-// 单飞：同一目标的并发切换合并成一次（前端切换按钮/轮询同时打进来的状态竞争）
-let _switchInFlight = null;
-
 export async function switchForm(target) {
   const t = String(target || '').trim();
   if (!FORMS[t]) {
     return { ok: false, reason: 'unknown-form', message: `不认识的形态: ${t}（可选：${FORM_IDS.join('/')}）` };
   }
-  if (_switchInFlight && _switchInFlight.target === t) return _switchInFlight.promise;
-  const p = doSwitchForm(t).finally(() => {
-    if (_switchInFlight && _switchInFlight.promise === p) _switchInFlight = null;
-  });
-  _switchInFlight = { target: t, promise: p };
-  return p;
+  return enqueueOp((my) => doSwitchForm(t, my));
 }
 
-async function doSwitchForm(t) {
+/** 把某只 pet 设成 display=both，返回是否确认成功 */
+async function setDisplay(fid, display) {
+  const r = await dshFetchRetry('pet-display', { method: 'POST', body: { id: FORMS[fid].id, display } });
+  const ok = r.status === 200 && r.json && r.json.ok !== false;
+  return { ok, r };
+}
+
+async function doSwitchForm(t, my) {
   // 先读真实当前形态（ignorePending：避免上一次切换的乐观态把这次误判成「已经切好了」）
-  const cur = (await currentForm({ force: true, ignorePending: true })) || _lastForm || 'xiaolan';
-  if (cur === t) {
+  const cur = await currentForm({ force: true, ignorePending: true });
+  const changed = [];
+  // 1) 目标上场（先上后下，保证任一时刻至少逻辑上有一只在）
+  const up = await setDisplay(t, 'both');
+  if (!up.ok) {
+    const reason = (up.r.json && up.r.json.reason) || up.r.reason || `http-${up.r.status}`;
+    const message = (up.r.json && up.r.json.message) || up.r.message || `${FORMS[t].label} 上场失败`;
+    return { ok: false, reason, message };
+  }
+  changed.push(`${FORMS[t].id}:both`);
+  // 2) 除目标外全部下场（不再只关"探测到的当前形态"：探测失败、mixed、陈旧缓存都会漏）
+  for (const fid of FORM_IDS) {
+    if (fid === t) continue;
+    if (cur && cur !== 'mixed' && fid !== cur) continue; // 本来就不该在台上的，别白打一轮
+    const down = await setDisplay(fid, 'none');
+    if (!down.ok) {
+      return {
+        ok: false, partial: true, reason: (down.r.json && down.r.json.reason) || down.r.reason || `http-${down.r.status}`,
+        message: `${FORMS[t].label} 已上场，但${FORMS[fid].label}关不掉，现在会有两只同时在`,
+        changed, form: t,
+      };
+    }
+    changed.push(`${FORMS[fid].id}:none`);
+  }
+  // 3) 核验：真的只剩目标一只才算切换成功。
+  // **必须 ignorePending**：第 1 步 setDisplay 之后配置里已经可能有上一次切换
+  // 留下的乐观态，带 pending 的读法会直接把 pending 当成结果返回，于是
+  // 「上一轮点了 de、这一轮点 classic」会被误判成 verify-failed。
+  const after = await currentForm({ force: true, ignorePending: true });
+  if (after !== t) {
+    return {
+      ok: false, reason: 'verify-failed', form: after || null, changed,
+      message: after === 'mixed'
+        ? `切换后有多只同时可见（探测到 mixed），请再点一次`
+        : `切换后核验没看到${FORMS[t].label}（探测到 ${after || '未知'}）`,
+    };
+  }
+  // 4) 零 token 纪律：肥鱼条目的碎碎念必须关（写在 main-config.jsonc）
+  if (t === 'muu') silenceMuuWhisper();
+  let saved = null;
+  if (!superseded(my)) {
     _pendingForm = { form: t, until: Date.now() + 6000 };
     _formCache = { at: Date.now(), form: t };
     _lastForm = t;
     _hidden = false;
-    return { ok: true, form: t, label: FORMS[t].label, changed: [], message: `当前已经是${FORMS[t].label}形态` };
+    // 偏好落盘：重启 harness 后 hooks 启动自校正用。
+    // 存不住不算切换失败（桌面上确实换过去了），但要如实告诉调用方，不能假装存好了。
+    saved = saveFormPreference(t);
   }
-  // 乐观态：先对外宣布目标，6 秒窗口内 currentForm 不再吐 mixed，避免前端把中间态当形态变化
-  _pendingForm = { form: t, until: Date.now() + 6000 };
-  const changed = [];
-  // 1) 目标上场（先上后下，保证任一时刻至少逻辑上有一只在）
-  const up = await dshFetchRetry('pet-display', { method: 'POST', body: { id: FORMS[t].id, display: 'both' } });
-  if (up.status !== 200 || !up.json || up.json.ok === false) {
-    _pendingForm = { form: null, until: 0 };
-    return { ok: false, reason: (up.json && up.json.reason) || `http-${up.status}`, message: (up.json && up.json.message) || `${FORMS[t].label} 上场失败` };
-  }
-  changed.push(`${FORMS[t].id}:both`);
-  // 2) 旧形态下场（mixed 修正 / 常规切换都覆盖；已是 none 也没关系，幂等）
-  if (cur !== 'mixed' && FORMS[cur]) {
-    const down = await dshFetchRetry('pet-display', { method: 'POST', body: { id: FORMS[cur].id, display: 'none' } });
-    if (down.status === 200 && down.json && down.json.ok !== false) changed.push(`${FORMS[cur].id}:none`);
-  } else if (cur === 'mixed') {
-    // 两只都可见的异常态：把除目标外的全部下场
-    for (const fid of FORM_IDS) {
-      if (fid === t) continue;
-      const down = await dshFetchRetry('pet-display', { method: 'POST', body: { id: FORMS[fid].id, display: 'none' } });
-      if (down.status === 200 && down.json && down.json.ok !== false) changed.push(`${FORMS[fid].id}:none`);
-    }
-  }
-  // 3) 零 token 纪律：肥鱼条目的碎碎念必须关（写在 main-config.jsonc）
-  if (t === 'muu') silenceMuuWhisper();
-  _formCache = { at: Date.now(), form: t };
-  _lastForm = t;
-  _hidden = false;
-  saveFormPreference(t); // 偏好落盘：重启 harness 后 hooks 启动自校正用
-  return { ok: true, form: t, label: FORMS[t].label, changed };
+  return { ok: true, form: t, label: FORMS[t].label, changed, ...(saved && !saved.ok ? { preference: saved } : {}) };
 }
 
 // ── 动作触发（跟随当前形态） ───────────────────────────────────────────
@@ -425,36 +638,22 @@ export async function petAnim(name, { form = null, surface = 'any' } = {}) {
   if (!known.has(name)) {
     return { ok: false, reason: 'unknown-anim', message: `${f.label}不会这个动作: ${name}` };
   }
-  let ep = readWebEndpoint();
-  if (!ep) return { ok: false, reason: 'no-endpoint', message: 'harness.log 里没找到 dsh web 端点（桌宿没启动？）' };
-  const call = async (ep2) => {
-    const url = `http://127.0.0.1:${ep2.port}/dsh-pet-7340/anim?pet=${encodeURIComponent(f.id)}&surface=${encodeURIComponent(surface)}&token=${encodeURIComponent(ep2.token)}`;
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name }),
-      signal: AbortSignal.timeout(5000),
-    });
-    let body = null;
-    try { body = await r.json(); } catch { /* ignore */ }
-    return { status: r.status, body };
-  };
-  let res = await call(ep);
-  if (res.status === 401 || res.status === 403) {
-    ep = readWebEndpoint(true); // token 轮换过 → 强刷重试一次
-    if (!ep) return { ok: false, reason: 'no-endpoint', message: 'token 刷新失败' };
-    res = await call(ep);
-  }
-  if (res.status === 200 && res.body && res.body.ok) {
+  // 走统一的带鉴权/重连通道（旧实现自己拼 URL，端点和 token 都过期时没人重读）
+  const res = await dshFetchRetry(
+    `anim?pet=${encodeURIComponent(f.id)}&surface=${encodeURIComponent(surface)}`,
+    { method: 'POST', body: { name } },
+  );
+  const body = res.json;
+  if (res.status === 200 && body && body.ok) {
     // 顺手把语义 cue 推给 2D 表情层（前端 /ll2d-pose 用）；失败不影响原动作。
     // petId 用当前真实形态（切形态有过渡期，不能拿目标形态的 id 冒充）。
     pushCue(name, _lastForm || f.id);
-    return { ok: true, playbackId: res.body.playbackId };
+    return { ok: true, playbackId: body.playbackId };
   }
   return {
     ok: false,
-    reason: (res.body && res.body.reason) || `http-${res.status}`,
-    message: (res.body && res.body.message) || String(res.status),
+    reason: res.reason || (body && body.reason) || `http-${res.status}`,
+    message: res.message || (body && body.message) || String(res.status),
   };
 }
 
@@ -533,42 +732,139 @@ export async function animByLabel(label, form = null) {
 }
 
 // ── 桌宠显隐总开关（2026-11-01 主人要求：浮窗陪玩页加「开启/关闭」按钮）──────
+/**
+ * 读 /config 得到实际显示的形态清单。
+ * 成功 → {ok:true, shown:[...]}；**「一只都没配置 pets」也算成功**（shown 为空 =
+ * 确实全关着）。只有请求层面失败才 ok:false。以前把「没 pets」当成失败，
+ * 于是桌宠全关着的状态下 hide/show 一律报「看不到状态」—— 关掉以后就再也打不开了。
+ */
+async function visibleForms() {
+  let res;
+  try {
+    res = await dshFetchRetry('config');
+  } catch (e) {
+    return { ok: false, reason: 'threw', message: String((e && e.message) || e).slice(0, 200), shown: null };
+  }
+  if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
+    return { ok: false, reason: (res && res.reason) || `http-${res && res.status}`, message: res && res.message, shown: null };
+  }
+  const j = res.json;
+  const pets = Object.values(j).flatMap((e) => (e && Array.isArray(e.pets)) ? e.pets : []);
+  const shown = FORM_IDS.filter((fid) =>
+    pets.some((p) => p && p.id === FORMS[fid].id && isDisplayed(String(p.display)))
+  );
+  return { ok: true, shown, pets };
+}
+
 /** 探测桌宠当前是否可见（任一已知形态 display 含桌面/网页 = 开）。探不到回 null。 */
 export async function petVisibility() {
   try {
-    const res = await dshFetchRetry('config');
-    const j = res?.json;
-    const pets = j && typeof j === 'object'
-      ? Object.values(j).flatMap((e) => (e && Array.isArray(e.pets)) ? e.pets : [])
-      : null;
-    if (!pets || !pets.length) return null;
-    const known = new Set(Object.values(FORMS).map((f) => f.id));
-    return pets.some((p) => p && known.has(p.id) && isDisplayed(String(p.display)));
+    const r = await visibleForms();
+    if (!r.ok) return null;
+    return r.shown.length > 0;
   } catch { return null; }
 }
 
-/** 关闭桌宠：所有已知形态全部隐藏（display:none）。 */
-export async function hideAllPets() {
-  const off = [];
-  for (const fid of FORM_IDS) {
-    try {
-      const r = await dshFetchRetry('pet-display', { method: 'POST', body: { id: FORMS[fid].id, display: 'none' } });
-      if (r.status === 200 && r.json && r.json.ok !== false) off.push(FORMS[fid].id);
-    } catch { /* 单个失败继续关下一个 */ }
-  }
-  // 不再把形态写成 'hidden'（FORMS 里没有它，会让前端回落小蓝、并反复触发刷新）。
-  // 只记开关状态，形态继续沿用 _lastForm；下次开启直接用偏好或上次形态。
-  _hidden = true;
-  _pendingForm = { form: null, until: 0 };
-  _formCache = { at: Date.now(), form: _lastForm || 'xiaolan' };
-  return { ok: off.length > 0, off };
+/** 详细可见性（面板显示"为什么关不掉"用）：{ok, shown, reason?, message?} */
+export async function petVisibilityDetail() {
+  try {
+    const r = await visibleForms();
+    if (!r.ok) {
+      const ep = resolveEndpoint();
+      return {
+        ok: false, shown: null, reason: r.reason,
+        message: r.reason === 'no-auth' ? '宿主端口拿到了，但 web token 不在磁盘上（DSH NEXT 打码落盘），插件无法鉴权'
+          : (ep.ok ? `读宿主配置失败：${r.reason}` : ep.message),
+      };
+    }
+    return { ok: true, shown: r.shown };
+  } catch (e) { return { ok: false, shown: null, reason: 'threw', message: String(e && e.message).slice(0, 200) }; }
 }
 
-/** 开启桌宠：回归用户最后选的形态（偏好落盘），没有偏好默认小蓝。 */
+/**
+ * 关闭桌宠：所有已知形态全部隐藏（display:none）。
+ * **只有核验到一只都不剩**才 ok:true 且才把 _hidden 置真 —— 否则如实报还有谁在。
+ */
+export async function hideAllPets() {
+  return enqueueOp(async (my) => {
+    const before = await visibleForms();
+    if (!before.ok) {
+      return { ok: false, reason: before.reason, message: '看不到桌宠状态，不敢报已关闭', off: [] };
+    }
+    const off = [], failed = [];
+    for (const fid of FORM_IDS) {
+      if (!before.shown.includes(fid)) continue; // 本来就不在，别白打一轮
+      const r = await setDisplay(fid, 'none');
+      if (r.ok) off.push(FORMS[fid].id);
+      else failed.push({ id: FORMS[fid].id, reason: (r.r.json && r.r.json.reason) || r.r.reason || `http-${r.r.status}` });
+    }
+    // 核验：真的一只都不剩才算关掉
+    const after = await visibleForms();
+    const stillShown = after.ok ? after.shown : before.shown;
+    if (!after.ok || stillShown.length) {
+      if (!superseded(my)) _hidden = false; // 没关干净就别自称关闭
+      return {
+        ok: false, reason: after.ok ? 'still-visible' : after.reason, off, failed,
+        shown: stillShown,
+        message: after.ok
+          ? `还有 ${stillShown.map((f) => FORMS[f].label).join('、')} 在桌上，没关掉`
+          : `关闭后无法核验（${after.reason}），按未关闭处理`,
+      };
+    }
+    // 不再把形态写成 'hidden'（FORMS 里没有它，会让前端回落小蓝、并反复触发刷新）。
+    // 只记开关状态，形态继续沿用 _lastForm；下次开启直接用偏好或上次形态。
+    if (!superseded(my)) {
+      _hidden = true;
+      _pendingForm = { form: null, until: 0 };
+      _formCache = { at: 0, form: null };
+    }
+    return { ok: true, off, shown: [] };
+  });
+}
+
+/**
+ * 开启桌宠：回归用户偏好 / 上次形态。**必须核验真的出现在桌上**才报成功。
+ * 读不到配置（如 401）时直接返回 no-auth，且一次 pet-display 都不发 ——
+ * 以前这里会乐观地"显示默认小蓝"并报成功，用户看到的是"点了开但没出现"。
+ */
 export async function showPet() {
   const pref = loadFormPreference() || _lastForm || 'xiaolan';
-  _hidden = false;
-  return switchForm(pref);
+  return enqueueOp(async (my) => {
+    const vis = await visibleForms();
+    if (!vis.ok) {
+      const ep = resolveEndpoint();
+      return {
+        ok: false, reason: vis.reason || (ep.ok ? 'read-failed' : ep.reason),
+        message: vis.reason === 'no-auth'
+          ? '宿主需要鉴权但插件拿不到 web token，无法确认真实显示状态'
+          : (ep.ok ? '读不到桌宠当前状态' : ep.message),
+        form: pref,
+      };
+    }
+    if (vis.shown.length === 1 && vis.shown[0] === pref) {
+      if (!superseded(my)) { _hidden = false; _lastForm = pref; }
+      return { ok: true, form: pref, label: FORMS[pref].label, changed: [], message: '已经在显示' };
+    }
+    if (!superseded(my)) _hidden = false;
+    // 走同一条切换路径（它自带"只留一只 + 核验"）
+    const sw = await doSwitchForm(pref, my);
+    if (sw.ok) return { ...sw, changed: sw.changed };
+    // 切换失败时交代现在到底是什么状态，别只说一句失败
+    const now = await visibleForms();
+    return { ...sw, shown: now.ok ? now.shown : null };
+  });
+}
+
+/** 显隐总开关的推荐入口：现在可见就关，现在不可见就开。返回带 action 的结果。 */
+export async function togglePet() {
+  const vis = await petVisibilityDetail();
+  if (!vis.ok) return { ok: false, action: 'none', reason: vis.reason, message: vis.message };
+  if (vis.shown && vis.shown.length) {
+    const r = await hideAllPets();
+    return { ...r, action: 'hide' };
+  }
+  const r = await showPet();
+  return { ...r, action: 'show' };
 }
 
 /** 桌宠总开关是否关闭（前端显示状态用；配置探不到时按进程内记录） */
@@ -616,7 +912,10 @@ export function _testReset() {
   _ep = null;
   _formCache = { at: 0, form: null };
   _pendingForm = { form: null, until: 0 };
-  _switchInFlight = null;
+  _opChain = Promise.resolve();
+  _opSeq = 0;
+  _lastAppliedOp = 0;
+  _refreshing = null;
   _lastForm = 'xiaolan';
   _hidden = false;
 }

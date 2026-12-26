@@ -18,12 +18,19 @@ export interface BroadcastTask {
     };
     targets: BroadcastTarget[];
     state: BroadcastState;
-    /** 逐目标结果: peerId → { ok, message_id?, err? } */
+    /**
+     * 逐目标结果: targetKey(scope, peerId) → { ok, message_id?, err? }。
+     * 2026-12-23 起 key 是 "group:xxx" / "c2c:xxx"（群和私聊是两套 id 域，同一个 id 可以同时出现）。
+     * 改造前落盘的老任务 key 只有 peerId，用 targetResult() 读，别直接下标。
+     */
     results: Record<string, {
         ok: boolean;
         message_id?: string;
         err?: string;
+        /** 这条消息真正的发送时刻（毫秒）。撤回窗口按它算，不能用整批 done_at 代替。 */
+        sent_at?: number;
     }>;
+    /** 逐目标重试次数: 同上，key 是 targetKey(scope, peerId) */
     retries: Record<string, number>;
     created_at: number;
     created_by: 'dock' | 'agent';
@@ -34,17 +41,41 @@ export interface BroadcastTask {
 export interface BroadcastStore {
     tasks: BroadcastTask[];
 }
+/**
+ * 读任务库的三态结果：区分「首次没有」和「文件坏了」。
+ * 以前两者都被 catch 成空库，下一次写就把已确认的队列整批覆盖掉。
+ */
+export type LoadStoreResult = {
+    ok: true;
+    reason: 'ok' | 'missing';
+    store: BroadcastStore;
+} | {
+    ok: false;
+    reason: 'corrupt' | 'read_error';
+    error: string;
+};
+export declare function loadStoreSafe(dataRoot: string): LoadStoreResult;
 export declare function createTask(dataRoot: string, input: {
     type: 'text' | 'markdown' | 'card';
     content: string;
     keyboard?: Record<string, unknown>;
     targets: BroadcastTarget[];
     created_by: 'dock' | 'agent';
-}): BroadcastTask;
+}): BroadcastTask | undefined;
 export declare function confirmTask(dataRoot: string, taskId: string): BroadcastTask | undefined;
 export declare function cancelTask(dataRoot: string, taskId: string, by?: string): BroadcastTask | undefined;
 export declare function listTasks(dataRoot: string): BroadcastTask[];
 export declare function getTask(dataRoot: string, taskId: string): BroadcastTask | undefined;
+/** 目标唯一键: 'group:<peerId>' / 'c2c:<peerId>' */
+export declare function targetKey(scope: BroadcastTarget['scope'], peerId: string): string;
+/** 读某目标的结果（兼容任务里 targets 唯一的老格式；有歧义时视为未发） */
+export declare function targetResult(t: BroadcastTask | undefined, tg: BroadcastTarget | undefined): {
+    ok: boolean;
+    message_id?: string;
+    err?: string;
+} | undefined;
+/** 读某目标已用重试次数（口径同 targetResult） */
+export declare function targetRetries(t: BroadcastTask | undefined, tg: BroadcastTarget | undefined): number;
 /**
  * 推进一个 queued/sending 任务(串行逐目标 + 失败退避重试)—— 带并发保护的外层入口。
  * 注意: 本函数是"单步推进"——由调用方(settings-host 定时器或每次请求)驱动,
@@ -55,7 +86,7 @@ export declare function advanceTask(dataRoot: string, taskId: string, client: Gr
     isCancelled?: () => boolean;
 }): Promise<BroadcastTask | undefined>;
 /** 撤回某任务发给指定目标的某条消息(2 分钟窗口, 由调用方做权限判断) */
-export declare function recallTaskMessage(dataRoot: string, taskId: string, peerId: string, client: GroupAdminClient): Promise<{
+export declare function recallTaskMessage(dataRoot: string, taskId: string, peerId: string, client: GroupAdminClient, scope?: BroadcastTarget['scope']): Promise<{
     ok: boolean;
     err?: string;
     message_id?: string;

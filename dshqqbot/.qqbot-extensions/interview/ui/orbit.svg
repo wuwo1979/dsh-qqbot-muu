@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="studio-orbit" viewBox="-260 -260 520 520" aria-hidden="true" fill="none" stroke="currentColor">
+  <circle r="247" opacity=".15"/>
+  <circle r="234" stroke-width="9" stroke-dasharray="1 5.126" opacity=".42"/>
+  <circle r="216" opacity=".27"/>
+  <circle r="190" stroke-dasharray="2 7" opacity=".38"/>
+  <g class="studio-placeholder" stroke-width="8" stroke-linecap="round">
+    <circle r="110" stroke-width="1" opacity=".5"/>
+    <path d="M-74-8v16m18-36v56m18-76v96m19-70v44M0-68V68m19-109v82m19-64v46m18-57v68m18-43v18"/>
+  </g>
+  <g stroke-width="3" stroke-linecap="round">
+    <path d="M-216 0a216 216 0 0 1 71-160M216 0a216 216 0 0 1-71 160"/>
+    <path d="M-80 204a219 219 0 0 1-105-87M80-204a219 219 0 0 1 105 87" opacity=".52"/>
+  </g>
+  <path d="M-260 0h64m392 0h64M0-260v66m0 388v66M-173-182v18h-18m364 346v-18h18"/>
+  <g fill="currentColor">
+    <circle cx="-145" cy="-160" r="4"/><circle cx="145" cy="160" r="4"/>
+    <path d="M-6-222h12L0-211zM-6 222h12L0 211z"/>
+  </g>
+</svg>

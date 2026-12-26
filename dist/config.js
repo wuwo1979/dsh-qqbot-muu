@@ -517,6 +517,11 @@ const ConfigSchemaRaw = Schema.object({
     stylePunctEllipsisMax: Schema.number().min(1).default(1)
         .description('省略号最多保留几组(默认 1; 「……」计 1 组, ... 和 。。。归一为 …… )'),
 
+    catchup: Schema.object({
+        enabled: Schema.boolean().default(true).description('QQ 补答已派发但缺少回复回执的文本'),
+        maxAgeHours: Schema.number().min(1).max(24).default(24).description('积压补答时效（小时）'),
+        legacyPrivate: Schema.boolean().default(false).description('仅限已确认单机器人数据根：一次导入旧 QQ 私聊未答尾段'),
+    }).default({enabled:true,maxAgeHours:24,legacyPrivate:false}),
     access: Schema.object({
         c2cMode: Schema.union(['care', 'open', 'allowlist', 'disabled']).default('care').description('C2C访问模式（默认 care：只允许「特别关心的人」私聊，名单同人格体系的 group-tiers.json）'),
         c2cAllow: Schema.array(Schema.string()).default([]).description('C2C额外白名单（用户 openid；"*"=全部；care/allowlist 模式下叠加生效）'),
