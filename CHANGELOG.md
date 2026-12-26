@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.1.36 — 2026-12-26
+
+### 修：Linux CI 假红
+- `selftest-power` 在非 Windows 平台把仅 Windows 可验证的 B/C/D/E 组改为显式 `SKIP`（保留 A 编码规则与 F decision 契约两组照常执行），Linux CI 不再误判失败；Windows 上仍全量 78 项通过。
+
 ## 0.1.35 — 2026-12-26
 
 ### 修：非 Windows 平台兼容性

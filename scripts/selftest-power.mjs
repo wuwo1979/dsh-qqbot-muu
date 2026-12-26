@@ -38,10 +38,15 @@ const PS51 = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsP
 
 let pass = 0
 const fails = []
+const skips = []
 function ok(name, cond, detail) {
   if (cond) { pass++; return true }
   fails.push(name + (detail ? '  ← ' + detail : ''))
   return false
+}
+function skip(name, detail) {
+  skips.push(name + (detail ? '  ← ' + detail : ''))
+  return true
 }
 function eq(name, actual, expected) {
   return ok(name, actual === expected, 'actual=' + JSON.stringify(actual) + ' expected=' + JSON.stringify(expected))
@@ -110,7 +115,7 @@ function parseErrors(psPath) {
 
 function testParse() {
   if (!IS_WIN || !existsSync(PS51)) {
-    ok('B 需要 Windows + powershell.exe 5.1', false, '非 Windows 环境无法验证 PS5.1 解析语义')
+    skip('B 需要 Windows + powershell.exe 5.1', '非 Windows 环境无法验证 PS5.1 解析语义')
     return
   }
   for (const rel of ['scripts/sleep-reminder.ps1', 'scripts/sleep-choice.ps1', 'scripts/install-schedule-tasks.ps1']) {
@@ -189,8 +194,9 @@ function todayStr(d = new Date()) {
 const isWeekend = (() => { const d = new Date().getDay(); return d === 5 || d === 6 })()
 const late = isWeekend ? 'skip-weekend' : 'act-hibernate'
 
-function testDecision() {  if (!IS_WIN || !existsSync(PS51)) {
-    ok('C 需要 Windows + powershell.exe', false, '非 Windows 环境无法跑 sleep-choice.ps1')
+function testDecision() {
+  if (!IS_WIN || !existsSync(PS51)) {
+    skip('C 需要 Windows + powershell.exe', '非 Windows 环境无法跑 sleep-choice.ps1')
     return
   }
   const sb = makeSandbox()
@@ -285,7 +291,7 @@ function testDecision() {  if (!IS_WIN || !existsSync(PS51)) {
 
 // ── D. 端到端执行器（真跑 cmd，替身 shutdown）─────────────────────────────
 function testExecutor() {
-  if (!IS_WIN) { ok('D 需要 Windows 才能跑 sleep-2325.cmd', false); return }
+  if (!IS_WIN) { skip('D 需要 Windows 才能跑 sleep-2325.cmd'); return }
   const sb = makeSandbox()
   try {
     const { root, fake, counter } = sb
@@ -363,7 +369,7 @@ function testExecutor() {
 
 // ── E. 计划任务 XML 无副作用预览 ──────────────────────────────────────────
 function testTaskXml() {
-  if (!IS_WIN || !existsSync(PS51)) { ok('E 需要 Windows', false); return }
+  if (!IS_WIN || !existsSync(PS51)) { skip('E 需要 Windows'); return }
   const ps1 = join(ROOT, 'scripts', 'install-schedule-tasks.ps1')
   if (!ok('E install-schedule-tasks.ps1 存在', existsSync(ps1))) return
   const r = spawnSync(PS51, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1, '-Preview'], {
@@ -407,5 +413,7 @@ if (fails.length) {
   for (const f of fails) console.log('  ✗ ' + f)
   process.exit(1)
 }
-console.log('\nPASS ' + pass + '/' + total)
+const skipNote = skips.length ? '（SKIP ' + skips.length + ' 组：仅 Windows 可验证）' : ''
+for (const s of skips) console.log('  ○ ' + s)
+console.log('\nPASS ' + pass + '/' + total + skipNote)
 process.exit(0)
