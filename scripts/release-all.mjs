@@ -41,8 +41,11 @@ const MARKET_PR = 0   // 0 = 每次新开 PR；>0 表示复用该 PR 号
 const MARKET_FILE = 'data/plugins/wuwo1979__dsh-qqbot-muu.yml'
 const LOCAL_MARKET = 'submission/data/plugins/wuwo1979__dsh-qqbot-muu.yml'
 
+// --resume-market 只继续已发布且 GitHub/npm/本地三份完整性校验一致的版本。
+const RESUME = process.argv.includes('--resume-market')
 const CHECK_ONLY = process.argv.includes('--check')
 const DRY = process.argv.includes('--dry-run')
+if (RESUME && (DRY || CHECK_ONLY)) throw Error('续跑与检查参数互斥')
 const IS_WIN = process.platform === 'win32'
 
 const c = { ok: '\x1b[32m✓\x1b[0m', bad: '\x1b[31m✗\x1b[0m', dim: '\x1b[90m', end: '\x1b[0m' }
@@ -91,7 +94,7 @@ const checks = [
   ['安全与隐私审计', () => run(process.execPath, ['scripts/security-check.mjs'])],
   ['发版闸门（strict）', () => run(process.execPath, ['scripts/release-check.mjs', '--strict'])]
 ]
-for (const [name, fn] of checks) {
+for (const [name, fn] of (RESUME ? checks.slice(0,3) : checks)) {
   try { fn(); ok(name) } catch (e) { die(`${name} 失败`, e.detail || e.message) }
 }
 
@@ -127,6 +130,7 @@ console.log(`  ${c.dim}版本 ${VERSION}${c.end}`)
   }
 
   // 版本必须比 npm latest 新
+  if (!RESUME) {
   const view = tryRun('npm', ['view', 'dsh-qqbot-muu', 'version', '--silent'])
   const latest = String(view.out || '').trim()
   if (view.ok && latest) {
@@ -151,6 +155,7 @@ console.log(`  ${c.dim}版本 ${VERSION}${c.end}`)
     die(`CHANGELOG.md 里没有 ${VERSION} 这一节 —— 每次发布都要写清这次改了什么`)
   }
   if (!CHECK_ONLY) ok('发布闸门：无并发、版本号是新的、CHANGELOG 有内容')
+  }
 }
 
 if (CHECK_ONLY) {
@@ -244,9 +249,17 @@ async function api(path, init = {}) {
  *
  * 旧流程只 PUT 文件、分支历史一直攒着；上游 main 一动，长命分支就变成 dirty，
  * 但发布验收只看「PR 是 open」——于是出现「脚本说全过、市场 PR 其实合不进去」。
- * 这里每次都以 upstream main 为父提交重建分支（force），PR 永远只有 1 个 commit。
+ * 按版本建分支。重试遇到完全一致的条目时复用，禁止强推覆盖已有分支。
  */
 async function rebuildMarketBranch(ymlText) {
+  const existing = await api(`/repos/${FORK}/git/ref/heads/${MARKET_BRANCH}`)
+  if (existing.ok) {
+    const head = existing.j.object.sha
+    const file = await api(`/repos/${FORK}/contents/${MARKET_FILE}?ref=${head}`)
+    if (file.ok && Buffer.from(file.j.content,'base64').equals(Buffer.from(ymlText))) return head
+    throw new Error('同版本市场分支内容不同，停止覆盖')
+  }
+  if (existing.status !== 404) throw new Error('无法核对市场分支')
   const baseRef = await api(`/repos/${UPSTREAM}/git/ref/heads/main`)
   if (!baseRef.ok) throw new Error(`读不到 upstream main（HTTP ${baseRef.status}）`)
   const baseSha = baseRef.j.object.sha
@@ -325,6 +338,19 @@ async function registryVersion(v) {
 
 
 // ── 3) 提交（有改动才提交）──────────────────────────────────────────────
+function runWithNpmAuth(args) {
+  const nt=npmToken()
+  if (!nt) die('未配置 npm 令牌')
+  const authFile = join(TMP, 'qqbot-publish-'+process.pid+'.npmrc')
+  writeFileSync(authFile, '//registry.npmjs.org/:' + '_auth' + 'Token=${QQBOT_RELEASE_TOKEN}\n', {mode:0o600,flag:'wx'})
+  try {
+    return spawnSync('npm', [...args, '--registry=https://registry.npmjs.org'], {
+      encoding:'utf8',shell:IS_WIN,stdio:'pipe',env:{...process.env,NPM_CONFIG_USERCONFIG:authFile,QQBOT_RELEASE_TOKEN:nt}
+    })
+  } finally { rmSync(authFile,{force:true}) }
+}
+
+if (!RESUME) {
 step('3/8 本地提交')
 const dirty = tryRun('git', ['status', '--porcelain']).out.trim()
 if (dirty) {
@@ -446,18 +472,8 @@ const published = !!(await registryVersion(VERSION))
 if (published) ok(`${VERSION} 已在 npm，跳过`)
 else if (DRY) ok(`（dry-run）将发布 ${VERSION}`)
 else {
-  const nt = npmToken()
-  // 拼出来，避免被发版闸门的 token 字样规则误判
-  const authFile = join(TMP, 'qqbot-publish-'+process.pid+'.npmrc')
-  if (!nt) die('没有 npm 令牌', '设置 NPM_TOKEN，或把令牌写进 secrets/npm.txt')
   if (!existsSync(TGZ)) die('缺少已上传的发布包')
-  let r
-  writeFileSync(authFile, '//registry.npmjs.org/:' + '_auth' + 'Token=${QQBOT_RELEASE_TOKEN}\n', {mode:0o600,flag:'wx'})
-  try {
-    r = spawnSync('npm', ['publish', TGZ, '--registry=https://registry.npmjs.org', '--ignore-scripts', '--access', 'public', '--provenance=false'], {
-      encoding:'utf8',shell:IS_WIN,stdio:'pipe',env:{...process.env,NPM_CONFIG_USERCONFIG:authFile,QQBOT_RELEASE_TOKEN:nt}
-    })
-  } finally { rmSync(authFile,{force:true}) }
+  const r=runWithNpmAuth(['publish',TGZ,'--ignore-scripts','--access','public','--provenance=false'])
   // npm 11 起发布是「异步接收」：PUT 会回 202 + “Your package is being processed”，
   // 注册表里要过几分钟才查得到；这期间重发一定撞 409「Cannot publish over previously staged version」。
   // 2026-12-04 实测：0.1.21/0.1.22 都是 202 之后约 3~4 分钟才出现，脚本原来只等 3 分钟 → 误报失败。
@@ -504,7 +520,7 @@ else {
     if (want && got && want === got) {
       ok('已发布 dsh-qqbot-muu@' + VERSION + '（注册表已核到，tarball 完全一致）')
     } else {
-      const same = compareRegistryTarball(AUTH_FLAG)
+      const same = compareRegistryTarball()
       if (same === true) ok('已发布 dsh-qqbot-muu@' + VERSION + '（sha1 不同但文件清单一致，属 npm 重打包）')
       else {
         NPM_PENDING = 'npm 上 ' + VERSION + ' 的产物与本地产物不一致（' + (same || '无法核对') + '）：注册表里可能是旧构建，请升一个版本重发。'
@@ -513,22 +529,31 @@ else {
     }
   }
 
-  // 202/staged 路径不会自动挪 latest：显式把 latest 指到本版本，否则用户 npm i 还拿旧版。
-  // 2026-12-02：只在确认已上线后动 dist-tag —— 版本还没进注册表时这条会失败，
-  //   但旧代码无论成败都打「latest → x.y.z」，把"没发布"汇报成"已发布"（0.1.20 就这么被误报）。
-  if (isLive) {
-    const tag = spawnSync('npm', ['dist-tag', 'add', `dsh-qqbot-muu@${VERSION}`, 'latest', AUTH_FLAG], { encoding: 'utf8', shell: IS_WIN })
-    if (tag.status === 0) ok(`latest → ${VERSION}`)
-    else warn('dist-tag 未更新（latest 可能还指着旧版）')
-  }
 }
-
+}
+if (!DRY && !NPM_PENDING) {
+  const meta=await registryVersion(VERSION)
+  const rel=await api(`/repos/${REPO}/releases/tags/${TAG}`)
+  const asset=rel.j?.assets?.find(a=>a.name===TGZ)
+  const bytes=readFileSync(TGZ)
+  if (asset?.digest!=='sha256:'+createHash('sha256').update(bytes).digest('hex') ||
+      meta?.dist?.integrity!=='sha512-'+createHash('sha512').update(bytes).digest('base64'))
+    die('发布包校验失败，禁止切换 latest 和市场')
+  ok('GitHub / npm / 本地 tarball 完整性验证通过')
+  const tags=await fetch('https://registry.npmjs.org/-/package/dsh-qqbot-muu/dist-tags?ts='+Date.now())
+  if (!tags.ok) die('无法读取 latest')
+  const latest=(await tags.json()).latest
+  if (latest!==VERSION) {
+    if (!/^\d+\.\d+\.\d+$/.test(latest) || latest.localeCompare(VERSION,'en',{numeric:true})>0)
+      die('拒绝回退 latest')
+    const tag=runWithNpmAuth(['dist-tag','add',`dsh-qqbot-muu@${VERSION}`,'latest'])
+    if (tag.status!==0) die('latest 更新失败')
+  }
+  ok(`latest → ${VERSION}`)
+}
 // 比对「本地 TGZ」与「npm 上该版本真实 tarball」的文件清单（名称 + 字节数）。
 // 返回 true=内容一致；false=不一致；字符串=无法核对的原因。
-// authFlag：第 6 步的 AUTH_FLAG 只在那个 else 块里，函数里拿不到（原来直接引用 =
-//   ReferenceError「AUTH_FLAG is not defined」，又被 catch 吞成"比对异常"）。改成参数传入；
-//   验收阶段（第 8 步）传空也能跑 —— 公开包 npm pack 不需要令牌。
-function compareRegistryTarball(authFlag = '') {
+function compareRegistryTarball() {
   try {
     const dir = join(TMP, 'verify-npm')
     try { mkdirSync(dir, { recursive: true }) } catch { /* noop */ }
@@ -538,7 +563,6 @@ function compareRegistryTarball(authFlag = '') {
       }
     } catch { /* noop */ }
     const packArgs = ['pack', 'dsh-qqbot-muu@' + VERSION, '--pack-destination', dir]
-    if (authFlag) packArgs.push(authFlag)
     const r = spawnSync('npm', packArgs, { encoding: 'utf8', shell: IS_WIN })
     if (r.status !== 0) return '拉取注册表 tarball 失败'
     const files = readdirSync(dir).filter((f) => f.endsWith('.tgz'))
