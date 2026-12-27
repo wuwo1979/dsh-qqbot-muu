@@ -621,10 +621,24 @@ window.__ModuleLoader__.load({
           { k: 'custom-delegation', t: 'custom', label: '委托管理', render: function (ctx) { return h(OperatorGrantsPanel, { key: 'og-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
         ],
       },
+      {
+        id: 'guard', icon: '⑱', kw: '并发 保护 卡死 自愈 重启 低配 2核2g 过载 内存 崩溃 看门狗 限制 波动',
+        title: '⑱ 低配服务器保护（默认开启）',
+        desc: '2 核 2 GB 这类小服务器上，多条消息同时进来时限制同时运行的模型回合数（按 CPU/物理内存自动定档：2核2GB/2核4GB 为 1 个，4核8GB 为 2 个，8核16GB 为 4 个，16核32GB 为 6 个）。'
+          + '压力升高时先暂停派发，持续异常再取消回合。独立 Node 服务可由外部守护重启，桌面端只做软救援。'
+          + '两项默认开启，保存后生效。多个账号共用进程时，只要有一个账号开启，进程保护就会保留。',
+        fields: [
+          { k: 'resourceGuard', kw: '并发 限制 保护 低配 2核2g 过载 卡死 波动', t: 'bool', label: '开启并发保护（默认开；取消勾选=不限制同时处理的模型回合）', def: true,
+            hint: '开启后多机器人、群聊、私聊、定时任务和补答共享进程级并发上限；等待期间继续合并消息。' },
+          { k: 'selfHeal', kw: '自愈 自重启 卡死 内存 看门狗 重启 救活', t: 'bool', label: '开启卡死自愈（默认开）', def: true,
+            hint: '关闭后不再自动取消回合、不再自重启，也不再启动进程外守护进程。' },
+          { k: 'custom-guard', t: 'custom', label: '运行状态', render: function (ctx) { return h(ResourceGuardPanel, { key: 'rg-' + (ctx.ns || 'main'), ns: ctx.ns || undefined }) } },
+        ],
+      },
     ]
 
     // 分区导航的短名(完整标题太长)
-    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', rotate: '⑩ 换档记忆', style: '⑪ 风格与梗', local: '⑫ 本地模型', features: '⑬ 模块中心', inject: '⑭ 注入/清理', delegation: '⑮ 委托管理', relreview: '⑯ 关系审查', catchup: '⑰ 待核对投递' }
+    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', rotate: '⑩ 换档记忆', style: '⑪ 风格与梗', local: '⑫ 本地模型', features: '⑬ 模块中心', inject: '⑭ 注入/清理', delegation: '⑮ 委托管理', relreview: '⑯ 关系审查', catchup: '⑰ 待核对投递', guard: '⑱ 低配保护' }
 
     // ── 搜索（2026-10-10 主人定）：上栏=精确(字面)，下栏=模糊/语义 ───────────────
     // 语义侧**程序算**、零依赖、离线即时：字符 bigram ＋ IDF 加权余弦；
@@ -1372,6 +1386,56 @@ window.__ModuleLoader__.load({
             (d.issues || []).slice(0, 6).map(function (it, i) {
               return h('div', { key: 'i' + i, style: { fontSize: 11, lineHeight: 1.7, color: it.level === 'warn' ? T.warn : T.text3 } }, '· ' + it.msg)
             })) : h('div', { style: { fontSize: 11, color: T.success, marginTop: 6 } }, '没发现身份分裂。')) : null)
+    }
+
+    // ── 低配服务器保护（并发限制 / 卡死自愈）实时状态卡 ──────────────────
+    function ResourceGuardPanel(props) {
+      var nsq = props && props.ns ? '?ns=' + encodeURIComponent(props.ns) : ''
+      var [data, setData] = useState(null)
+      var [err, setErr] = useState('')
+      var [busy, setBusy] = useState(false)
+      function load() {
+        setBusy(true)
+        fetch('/api/qqbot-settings/resource-guard' + nsq, { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (d) { setBusy(false); if (!d || !d.ok) { setErr((d && d.error) || '读取失败'); return } setErr(''); setData(d) })
+          .catch(function (e) { setBusy(false); setErr('读取失败: ' + e.message) })
+      }
+      useEffect(function () {
+        load()
+        var timer = setInterval(function () { if (!document.hidden) load() }, 5000)
+        return function () { clearInterval(timer) }
+      }, [props && props.ns])
+      var st = (data && data.status) || null
+      var gd = (data && data.guard) || null
+      function mb(n) { return n ? Math.round(Number(n) / 1048576) + ' MB' : '-' }
+      function line(k, v) {
+        return h('div', { style: { display: 'flex', gap: 8, fontSize: 12, lineHeight: 1.8 } },
+          h('span', { style: { color: T.text3, minWidth: 88 } }, k),
+          h('span', { style: { color: T.text2, flex: 1 } }, v))
+      }
+      function badge(on, yes, no) {
+        return on ? yes : no
+      }
+      return h('div', { style: { ...boxStyle, fontSize: 12 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 } },
+          h('div', { style: { fontWeight: 600, flex: 1 } }, '运行状态（本机实时）'),
+          h(SButton, { variant: 'ghost', size: 'sm', disabled: busy, onClick: load }, busy ? '读取中…' : '刷新')),
+        err ? h('div', { style: { color: T.danger, marginBottom: 4 } }, err) : null,
+        !data ? h('div', { style: { color: T.text3 } }, '还没读取') : h('div', null,
+          line('并发保护', (st ? badge(st.enabled, '已开启', '已关闭') : '未取得运行状态')
+            + (st && st.enabled ? ' · 并发上限 ' + (st.limits ? st.limits.turns : '-') + ' · 小规格档 ' + (st.limits && st.limits.small ? '是' : '否') : '')),
+          st && st.pausedUntil > Date.now() ? line('压力保护', '暂缓派发，等待恢复') : null,
+          st && (data.enabled!==st.enabled || (gd && gd.enabled!==data.selfHeal)) ? line('配置提示','当前账号与进程状态不同，请检查其他账号或环境变量') : null,
+          st ? line('实时队列', '进行中回合 ' + st.state.active + ' · 等待回合 ' + st.state.waiting + ' · 入站处理 ' + st.state.preparing + ' · 待处理入站 ' + st.state.pending + ' · 已取消回合 ' + (st.shed || 0)) : null,
+          st ? line('硬件自动档', '模型回合 ' + st.auto.turns + ' · 入站准备 ' + st.auto.prep + ' · 积压上限 ' + st.auto.backlog) : null,
+          line('卡死自愈', (gd ? badge(gd.enabled, '已开启', '已关闭') : '未取得运行状态')
+            + (gd ? ' · ' + (gd.running ? '监控中' : '未运行') + ' · 救援 ' + gd.rescues + ' 次 · 重启 ' + gd.restarts + ' 次' : '')),
+          gd ? line('事件循环', '最近卡顿 ' + gd.lagMs + ' ms（阈值 ' + gd.stallMs + ' ms）· 连续吃紧 ' + gd.criticalTicks + ' / ' + gd.hardTicks) : null,
+          gd ? line('内存', 'RSS ' + mb(gd.rss) + ' / 上限 ' + mb(gd.memLimit) + ' · 堆 ' + mb(gd.heapUsed) + ' / ' + mb(gd.heapLimit)) : null,
+          gd ? line('外部守护', gd.externalAlive ? ('运行中（pid ' + gd.externalPid + '，心跳超时自动重启宿主）') : (gd.enabled ? '未运行（可能尚未启动或已禁用）' : '未启用')) : null,
+          gd && gd.lastAction ? line('最近动作', gd.lastAction + (gd.lastActionAt ? ' · ' + new Date(gd.lastActionAt).toLocaleString() : '')) : null,
+          gd && gd.cooldownUntil > Date.now() ? line('重启冷却', '至 ' + new Date(gd.cooldownUntil).toLocaleString() + '（重启次数过多，暂不再自动重启）') : null))
     }
 
     function SettingsPage(props) {
@@ -4842,29 +4906,7 @@ try { ensureDockCss10() } catch (e) {}
         }
       }
 
-      var extEdgeVoices = [
-        { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 女 · 温柔' },
-        { id: 'zh-CN-XiaoyiNeural', label: '小艺 · 女 · 活泼' },
-        { id: 'zh-CN-XiaochenNeural', label: '晓辰 · 女 · 慵懒' },
-        { id: 'zh-CN-YunjianNeural', label: '云健 · 男 · 沉稳' },
-      ]
-      function extVoiceOptions(v) {
-        // 本地档优先用适配层 /voices 探到的音色；探不到就给一组已知值
-        // [qqbot-mod] voice-labels 2026-10-27：localVoices 现在是 {id,label}（带人话标注+引擎名），
-        //   兼容旧的纯字符串数组
-        var local = (v.localVoices && v.localVoices.length)
-          ? v.localVoices.map(function (n) {
-              if (typeof n === 'string') return { id: n, label: n + '（本地）' }
-              return { id: n.id, label: n.label || n.id }
-            })
-          : [
-            { id: 'xiaolan', label: 'xiaolan · 小蓝音（GSV 克隆）' },
-            { id: 'breeze', label: 'breeze · 参考音克隆' },
-            { id: 'breeze_design', label: 'breeze_design · 描述生成音色' },
-            { id: 'gentle', label: 'gentle · 温柔参考音' },
-          ]
-        return String(v.provider || 'edge') === 'http' ? local : extEdgeVoices
-      }
+      function extVoiceOptions() { return [{id:'xiaolan_vox', label:'小蓝 · 群聊默认'}] }
       function extFillVoice() {
         var v = state.extVoice || {}
         var onEl = panel ? panel.querySelector('#dk-vc-on') : null
@@ -4873,22 +4915,14 @@ try { ensureDockCss10() } catch (e) {}
         var stEl = panel ? panel.querySelector('#dk-vc-state') : null
         if (onEl) onEl.checked = v.mode !== 'off'
         if (prEl) prEl.value = (v.prob === 0 || v.prob) ? v.prob : 0.35
-        var isLocal = String(v.provider || 'edge') === 'http'
         if (stEl) {
           var up = !!(v.localTts && v.localTts.up)
-          if (isLocal) {
-            stEl.textContent = up ? ('● 本地语音在线（引擎 ' + (v.model || 'gsv') + '）· ' + ((v.localTts.voices || []).length) + ' 个音色') : '○ 本地服务离线（合成会失败，建议先切 edge）'
-            stEl.style.color = up ? '#2f9e44' : '#e8590c'
-          } else {
-            stEl.textContent = up ? '（本地服务在线，可随时切换）' : 'edge 在线合成 · 零占显存'
-            stEl.style.color = '#999'
-          }
+          stEl.textContent = up ? '● 小蓝 · VoxCPM2 适配器在线' : '○ 小蓝语音不可用时保留文字'
+          stEl.style.color = up ? '#2f9e44' : '#e8590c'
         }
         if (vcEl) {
           var list = extVoiceOptions(v)
-          // [qqbot-mod] 2026-10-28 主人定：默认音色=xiaolan_cute（没设过时的兜底值）
-          var cur = String(v.voice || (isLocal ? 'xiaolan_cute' : 'zh-CN-XiaoxiaoNeural'))
-          if (!list.some(function (x) { return x.id === cur })) list = [{ id: cur, label: cur }].concat(list)
+          var cur = 'xiaolan_vox'
           vcEl.innerHTML = list.map(function (x) { return '<option value="' + esc(x.id) + '"' + (x.id === cur ? ' selected' : '') + '>' + esc(x.label || x.id) + '</option>' }).join('')
         }
       }
@@ -4925,7 +4959,7 @@ try { ensureDockCss10() } catch (e) {}
               provider: c.provider || 'edge',
               model: c.model || '',
               endpoint: c.endpoint || '',
-              voice: c.voice || (String(c.provider || 'edge') === 'http' ? 'xiaolan_cute' : 'zh-CN-XiaoxiaoNeural'),
+              voice: 'xiaolan_vox',
               voices: d.voices || [],
               localVoices: (d.localTts && (d.localTts.labeled || d.localTts.voices)) || [],
               localTts: d.localTts || { up: false },
@@ -4999,7 +5033,7 @@ try { ensureDockCss10() } catch (e) {}
         var vcEl = panel ? panel.querySelector('#dk-vc-voice') : null
         // 2026-11-29：后端不再单独选（那正是"冗余"的来源）。引擎由上面那排小卡片决定，
         //   统一走 /tts-engines（它一次写 provider + model + voice + mode + prob，不会互相打回）。
-        var eng = (state.ttsEngines && state.ttsEngines.current && state.ttsEngines.current.engine) || 'edge'
+        var eng = (state.ttsEngines && state.ttsEngines.current && state.ttsEngines.current.engine) || 'voxcpm'
         if (h) h.textContent = '保存中…'
         var payload = {
           engine: eng,
@@ -5181,13 +5215,13 @@ try { ensureDockCss10() } catch (e) {}
         })
       }
 
-      // 🎧 音色试听：四个主力音色，点一下真合成并播放（不是占位图）
+      // 🎧 音色试听：群聊默认音色，点一下真合成并播放（不是占位图）
       function auditionHtml() {
         var vs = (state.voices && state.voices.curated) || []
         var cur = (state.extVoice && state.extVoice.voice) || ''
         var eng = (state.extVoice && state.extVoice.model) || ''
         var h = '<div class="dk-row" style="font-weight:700;font-size:13px;margin:12px 0 2px;gap:8px;align-items:center">'
-          + '<span>🎧 音色试听（四种主力音色）</span>'
+          + '<span>🎧 音色试听（群聊默认）</span>'
           + '<button class="dk-btn" id="dk-voice-audition-refresh" style="font-size:11px;padding:1px 8px">🔄 重新读</button>'
           + '<span class="dk-msg" style="font-size:10px;color:#999">当前：' + esc(eng || '未设引擎') + ' / ' + esc(cur || '未设音色')
           + ' · <span id="dk-voice-audition-hint"></span></span></div>'
@@ -5284,11 +5318,9 @@ try { ensureDockCss10() } catch (e) {}
         Array.prototype.forEach.call(panel.querySelectorAll('[data-usevoice]'), function (btn) {
           btn.onclick = function () {
             var v = btn.getAttribute('data-usevoice')
-            // [qqbot-mod] 2026-10-28: model 留空 = 每个音色用它自己的原生引擎（适配层梯队降级兜底）；
-            //   之前写死 'gsv'，emo 系(index)/breeze 系音色会被硬拽到 gsv。
-            apiPost('ext-config', { ns: state.ns || undefined, which: 'voice', patch: { provider: 'http', voice: v, model: '', endpoint: 'http://127.0.0.1:9881/v1/audio/speech' } }).then(function (d) {
+            apiPost('ext-config', { ns: state.ns || undefined, which: 'voice', patch: { provider: 'http', voice: v, model: 'voxcpm' } }).then(function (d) {
               if (d && d.ok) {
-                state.extVoice = Object.assign({}, state.extVoice || {}, { provider: 'http', voice: v, model: '', loaded: true })
+                state.extVoice = Object.assign({}, state.extVoice || {}, { provider: 'http', voice: v, model: 'voxcpm', loaded: true })
                 state.msg = '已切到音色「' + v + '」（下一条回复生效）'
               } else {
                 state.msg = '切换失败：' + ((d && (d.error || d.reason)) || '?')
@@ -5609,10 +5641,19 @@ try { ensureDockCss10() } catch (e) {}
           + (d.gameModel && d.gameModel !== d.model ? '<option value="' + esc(d.gameModel) + '">' + esc(d.gameModel) + '</option>' : '')
           + '</select>'
           + '<button class="dk-btn" id="dk-llm-extend">⏱ 延长 30 分钟</button>'
-          + '<button class="dk-btn no" id="dk-llm-unload">⏏ 立即卸载</button>'
-          + '<button class="dk-btn no" id="dk-llm-reset">↺ 复位（回按需自动）</button>'
+          + '<button class="dk-btn no" id="dk-llm-unload">⏏ 立即卸载 Ollama</button>'
+          + '<button class="dk-btn no" id="dk-llm-reset">↺ 复位 Ollama</button>'
           + '</div>'
         html += '<div class="dk-msg">闲置计数：' + (d.idleSec != null ? d.idleSec + ' 秒前有调用（' + esc(d.lastUseKind || '-') + '）' : '本进程还没调用过') + '；看门狗累计卸载 ' + (d.unloads || 0) + ' 次</div>'
+        if (d.strata) {
+          var st = d.strata
+          html += '<div class="dk-row" style="flex-wrap:wrap;gap:8px"><b>Strata</b> ' +
+            (st.live === true ? '运行中' : st.live === false ? '服务已停止' : '状态未知') +
+            (st.paused ? ' · 唤醒已暂停' : ' · 允许按需唤醒') +
+            '<button class="dk-btn no" id="dk-strata-pause">卸载并暂停唤醒</button>' +
+            (st.paused ? '<button class="dk-btn" id="dk-strata-resume">恢复按需唤醒</button>' : '') + '</div>'
+        }
+        if (state.llmNotice) html += '<div class="dk-msg">' + esc(state.llmNotice) + '</div>'
         // [qqbot-mod] models-manage 2026-10-27：判定模型管理卡（下载/卸载，来自自家 Releases）
         html += modelsCardHtml()
         return html
@@ -5685,7 +5726,9 @@ try { ensureDockCss10() } catch (e) {}
         if (state.tab === 'llm') refreshLlmCard()
       }
       async function llmControl(action, minutes) {
-        var d = await apiPost('llm-control', { action: action, minutes: minutes, model: (panel && panel.querySelector('#dk-wake-model') || {}).value || '' })
+        var d = await apiPost('llm-control', { action: action, minutes: minutes, model: (panel && panel.querySelector('#dk-wake-model') || {}).value || '' }, 40000)
+        state.llmNotice = !d || !d.ok ? '操作失败：' + ((d && d.error) || '请检查服务状态') :
+          action === 'strata-resume' ? '已恢复按需唤醒，未主动加载' : '操作完成，请核对下方状态'
         if (d && d.ok === false && d.error) state.msg = '操作失败：' + d.error
         await loadLlm()
       }
@@ -6276,6 +6319,10 @@ try { ensureDockCss10() } catch (e) {}
         var ex = panel && panel.querySelector('#dk-llm-extend')
         if (ex) ex.onclick = function () { llmControl('extend', 30) }
         var ul = panel && panel.querySelector('#dk-llm-unload')
+        ;['strata-pause','strata-resume'].forEach(function (action) {
+          var btn = panel && panel.querySelector('#dk-' + action)
+          if (btn) btn.onclick = function () { btn.disabled = true; llmControl(action).finally(function () { btn.disabled = false }) }
+        })
         if (ul) ul.onclick = function () { llmControl('unload') }
         var rs = panel && panel.querySelector('#dk-llm-reset')
         if (rs) rs.onclick = function () { llmControl('reset') }
@@ -7401,7 +7448,7 @@ try { ensureDockCss10() } catch (e) {}
           return '<button class="dk-btn" data-ctab="' + tab + '" style="font-size:11.5px;padding:3px 12px;border-radius:14px 14px 0 0;border-bottom:none;'
             + (act ? 'background:#eef4ff;border-color:#1c7ed6;color:#1d4ed8;font-weight:700' : '') + '">' + label + '</button>'
         }
-        var h = '<div class="dk-row" style="font-weight:700;font-size:13px;margin:10px 0 2px">💬 评论中心<span style="font-weight:400;font-size:11px;color:#888;margin-left:8px">B站评论后台每 30 分钟自动巡检一轮；抖音不自动跑，点「巡检」才拉。B站能直发（拟人间隔）；抖音写接口被风控 → 现在改成「审批后用浏览器真发」，失败会照实报</span></div>'
+        var h = '<div class="dk-row" style="font-weight:700;font-size:13px;margin:10px 0 2px">💬 评论中心<span style="font-weight:400;font-size:11px;color:#888;margin-left:8px">自动回复在创作台分别开启。B站每30分钟巡检自有作品，抖音每45分钟巡检互动消息。手动巡检只留草稿。</span></div>'
         h += '<div class="dk-row" id="dk-vr-cw-tabs" style="gap:4px;margin:2px 0;align-items:flex-end">'
           + cwTabBtn('feed', '📬 B站收件箱')
           + cwTabBtn('list', '📺 B站视频评论')
@@ -7434,7 +7481,7 @@ try { ensureDockCss10() } catch (e) {}
           + '<button class="dk-btn ok" id="dk-vr-dy-feed">💬 互动消息</button>'
           + '<button class="dk-btn" id="dk-vr-dy-patrol">⚡ 巡检并出草稿</button>'
           + '<button class="dk-btn" id="dk-vr-dy-inbox">📬 评论收件箱</button>'
-          + '<span style="font-size:10.5px;color:#98a2b3">读不到 → 先去上方「抖音」重粘 Cookie（会话很容易过期）；巡检不自动跑，点了才拉</span>'
+          + '<span style="font-size:10.5px;color:#98a2b3">读不到 → 先去上方「抖音」重粘 Cookie（会话很容易过期）；自动巡检受创作台开关控制</span>'
           + '</div>'
         h += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin:2px 0">'
           + '<input class="qqs-txt" id="dk-vr-dy-url" placeholder="抖音视频链接/分享文本（贴过一次就进收件箱关注清单）" style="flex:1;min-width:200px;font-size:11px">'
@@ -7495,28 +7542,110 @@ try { ensureDockCss10() } catch (e) {}
         }
         rf && rf.click()
       }
-      // 统一发布卡（2026-11-16）：B站走任务卡「通过并投稿」；抖音走浏览器投稿（creator 打不开时手动）
+      // 双平台投稿卡（v24）：所有按钮走同一个 /publish-center 任务服务；默认只读，明确区分已上传/待确认/审核中/已公开。
       function publishCardHtml() {
         return '<div class="dk-card" style="padding:10px;border:1px solid #e9ecef;border-radius:10px;background:#fff;margin-top:8px">'
           + '<div style="font-weight:700;font-size:13px">📤 发布（B站 / 抖音）</div>'
-          + '<div style="font-size:11px;color:#888;margin:2px 0 6px">B站：上面任务卡里「通过并投稿」会自动投；抖音：选好成片和文案点提交，会用浏览器打开投稿页把文件塞进去，最后一下「发布」自己点。</div>'
+          + '<div style="font-size:11px;color:#888;margin:2px 0 6px">先核对母版哈希、账号、文案/封面后「准备草稿」。抖音模式由运营者选择：仅草稿、上传后确认、授权后自动；平台本人验证仍需运营者完成。接口回执不等于已公开。</div>'
           + '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center">'
           + '<select class="qqs-sel" id="dk-pub-plat" style="font-size:12px"><option value="douyin">抖音</option><option value="bili">B站</option></select>'
+          + '<select class="qqs-sel" id="dk-pub-mode" title="抖音提交模式（仅运营者）" style="font-size:12px"><option value="confirm_after_upload">抖音·上传后确认</option><option value="auto_after_authorization">抖音·授权后自动</option><option value="draft_only">抖音·仅准备草稿</option></select>'
+          + '<input class="qqs-txt" id="dk-pub-job" placeholder="B站任务 ID（只绑定，不重渲染）" style="flex:1;min-width:160px;font-size:12px">'
+          + '<input class="qqs-txt" id="dk-pub-acct" placeholder="预期创作者账号 ID（必填，防错号）" style="flex:1;min-width:170px;font-size:12px">'
+          + '</div>'
+          + '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin-top:4px">'
           + '<input class="qqs-txt" id="dk-pub-title" placeholder="标题" style="flex:1;min-width:160px;font-size:12px">'
+          + '<input class="qqs-txt" id="dk-pub-tags" placeholder="标签，逗号分隔，不带 #" style="flex:1;min-width:150px;font-size:12px">'
           + '</div>'
           + '<textarea id="dk-pub-desc" rows="2" placeholder="简介 / 话题（#小蓝 #深海）" style="width:100%;font-size:12px;padding:5px;border:1px solid #d0d5dd;border-radius:8px;margin:4px 0;box-sizing:border-box"></textarea>'
           + '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center">'
           + '<input class="qqs-txt" id="dk-pub-path" placeholder="成片绝对路径" style="flex:1;min-width:220px;font-size:12px">'
+          + '<input class="qqs-txt" id="dk-pub-cover" placeholder="封面绝对路径（B站任务可省略）" style="flex:1;min-width:180px;font-size:12px">'
           + '<button class="dk-btn" id="dk-pub-recent">📂 最近成片</button>'
-          + '<button class="dk-btn ok" id="dk-pub-go">📤 提交发布</button>'
+          + '<button class="dk-btn ok" id="dk-pub-go">📝 准备草稿</button>'
+          + '</div>'
+          + '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin-top:4px">'
+          + '<input class="qqs-txt" id="dk-pub-target" placeholder="抖音已绑定 targetId（留空用运行时绑定）" style="flex:1;min-width:200px;font-size:12px">'
+          + '<label style="font-size:11px;color:#555"><input type="checkbox" id="dk-pub-upload"> 抖音空白页上传母版（不提交）</label>'
+          + '<label style="font-size:11px;color:#555"><input type="checkbox" id="dk-pub-save-cover"> 应用封面（失败时选视频帧）</label>'
+          + '<label style="font-size:11px;color:#555"><input type="checkbox" id="dk-pub-apply"> 实际填写文案</label>'
+          + '<button class="qqs-btn" id="dk-pub-refresh">🔄 刷新任务</button>'
           + '</div>'
           + '<div id="dk-pub-hint" class="dk-msg" style="font-size:11.5px;color:#2f9e44;margin:4px 0"></div>'
+          + '<div id="dk-pub-tasks" style="font-size:11.5px;line-height:1.55;margin-top:4px">（发布任务读取中…）</div>'
           + '</div>'
       }
       function bindPublishCard(panel) {
         var q = function (id) { return panel.querySelector('#' + id) }
         var hint = q('dk-pub-hint')
         var say = function (t, bad) { if (hint) { hint.style.color = bad ? '#e03131' : '#2f9e44'; hint.textContent = t } }
+        var tasks = {}
+        var modeSel = q('dk-pub-mode')
+        var modeLabels = { draft_only: '仅准备草稿', confirm_after_upload: '上传后等待确认', auto_after_authorization: '授权后自动发布' }
+        var problemNames = { title_mismatch:'标题未写入/不一致', description_mismatch:'正文不一致', native_topics_missing:'原生话题未全部生效', cover_not_saved:'封面未保存', cover_detecting:'封面检测中', cover_failed:'封面检测失败', upload_or_transcode_pending:'上传/转码未完成', publishing_in_progress:'发布处理中', not_publish_page:'不在发布编辑页', title_control_missing:'找不到标题控件', editor_control_missing:'找不到正文控件' }
+        function renderTasks(r) {
+          var box = q('dk-pub-tasks'); if (!box) return
+          tasks = {}
+          if (!r || !r.ok) { box.innerHTML = '<span style="color:#e03131">' + esc((r && (r.error || r.msg)) || '任务读取失败') + '</span>'; return }
+          var list = r.tasks || (r.task ? [r.task] : [])
+          if (!list.length) { box.innerHTML = '<span style="color:#888">还没有发布任务。先核对再准备草稿，不会一上来就投。</span>'; return }
+          box.innerHTML = list.slice(0, 12).map(function (t) {
+            tasks[t.id] = t
+            var diffs = (t.draftState && t.draftState.problems) || []
+            var warn = diffs.length ? '<div style="color:#b45309">⚠ 差异：' + diffs.map(function (x) { return esc(problemNames[x] || x) }).join('、') + '</div>' : ''
+            var err = t.lastError && t.lastError.message ? '<div style="color:#e03131">失败原因：' + esc(t.lastError.message) + '</div>' : ''
+            var btn = ''
+            if (t.platform === 'bili' && ['prepared','uploaded','upload_failed','failed'].indexOf(t.phase) >= 0) btn += '<button class="qqs-btn" data-pcact="submit" data-pctid="' + esc(t.id) + '">授权并提交</button>'
+            if (t.platform === 'douyin' && ['prepared','awaiting_operator_confirmation','uploaded','upload_failed','failed'].indexOf(t.phase) >= 0) {
+              var dyMode = t.publishMode || ((r.publishModes && r.publishModes.douyin && r.publishModes.douyin.mode) || 'confirm_after_upload')
+              if (dyMode !== 'draft_only') btn += '<button class="qqs-btn" data-pcact="submit" data-pctid="' + esc(t.id) + '">' + (dyMode === 'auto_after_authorization' ? '授权并自动发布' : '确认并发布') + '</button>'
+            }
+            if (t.phase === 'awaiting_operator_confirmation') btn += '<button class="qqs-btn" data-pcact="open-draft" data-pctid="' + esc(t.id) + '">打开正确草稿</button>'
+            btn += '<button class="qqs-btn" data-pcact="status" data-pctid="' + esc(t.id) + '">查询状态</button>'
+            btn += '<button class="qqs-btn" data-pcact="resume" data-pctid="' + esc(t.id) + '">继续上次</button>'
+            return '<div style="border:1px dashed #d0d5dd;border-radius:8px;padding:6px;margin:4px 0">'
+              + '<div><b>' + (t.platform === 'douyin' ? '🎵 抖音' : '📺 B站') + '</b> · ' + esc(t.phaseLabel || t.phase) + (t.publicVerified ? ' ✅' : '') + ' · ' + esc(t.accountMasked || t.accountRef || '') + (t.platform === 'douyin' ? ' · ' + esc(modeLabels[t.publishMode] || '') : '') + '</div>'
+              + '<div>' + esc(t.copy && t.copy.title || '') + ' <span style="color:#888">母版 ' + esc(String(t.masterHash || '').slice(0, 12)) + '</span></div>'
+              + (t.platformId ? '<div style="color:#2f9e44">平台 ID：' + esc(t.platformId) + '</div>' : '')
+              + (t.url ? '<div><a href="' + esc(t.url) + '" target="_blank" rel="noopener">查看平台页面</a></div>' : '')
+              + warn + err
+              + '<div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap">' + btn + '</div></div>'
+          }).join('')
+          Array.prototype.forEach.call(box.querySelectorAll('[data-pcact]'), function (b) {
+            b.onclick = async function () {
+              var act = b.getAttribute('data-pcact'), tid = b.getAttribute('data-pctid'); var t = tasks[tid] || {}
+              if (act === 'submit') {
+                if (t.phase === 'unknown' || t.submitAttempted) return say('提交结果未知或平台已有回执：只准查询，禁止重提', true)
+                if (!window.confirm('授权并提交这条已核对的作品？只提交一次；结果不明只查询。\n' + (t.copy && t.copy.title || ''))) return
+              }
+              say((act === 'submit' ? '授权并提交中…' : act === 'open-draft' ? '定位草稿…' : '只读查询中…'))
+              b.disabled = true
+              try {
+                var rr = await apiPost('publish-center', { action: act, taskId: tid, confirm: act === 'submit' ? true : undefined }, act === 'submit' ? 180000 : 45000).catch(function (e) { return { ok: false, error: e.message } })
+                say((rr && (rr.msg || rr.error)) || '未返回结果', !(rr && rr.ok))
+                await pcLoad(false)
+              } finally { b.disabled = false }
+            }
+          })
+        }
+        if (modeSel) modeSel.onchange = async function () {
+          var mode = modeSel.value
+          if (!window.confirm('将抖音投稿模式设为「' + (modeLabels[mode] || mode) + '」？只改变后续提交策略，不会重投已有作品。')) return
+          modeSel.disabled = true
+          try {
+            var rr = await apiPost('publish-center', { action: 'set-mode', mode: mode }).catch(function (e) { return { ok: false, error: e.message } })
+            say((rr && (rr.message || rr.error)) || '未返回结果', !(rr && rr.ok))
+            await pcLoad(false)
+          } finally { modeSel.disabled = false }
+        }
+        async function pcLoad(show) {
+          if (show) say('读取发布任务…')
+          try {
+            var r = await apiPost('publish-center', { action: 'inspect' }).catch(function (e) { return { ok: false, error: e.message } })
+            renderTasks(r)
+            if (modeSel && r && r.publishModes && r.publishModes.douyin) modeSel.value = r.publishModes.douyin.mode
+          } catch (e) { renderTasks({ ok: false, error: '任务读取失败' }) }
+        }
         var recent = q('dk-pub-recent')
         if (recent) recent.onclick = async function () {
           say('找最近的成片…')
@@ -7525,24 +7654,33 @@ try { ensureDockCss10() } catch (e) {}
             if (r && r.ok && r.path) { q('dk-pub-path').value = r.path; say('用这个：' + r.path) } else say('没找到成片：' + ((r && r.error) || ''), true)
           } catch (e) { say('没找到成片', true) }
         }
+        var refresh = q('dk-pub-refresh')
+        if (refresh) refresh.onclick = function () { pcLoad(true) }
         var go = q('dk-pub-go')
         if (go) go.onclick = async function () {
           var plat = (q('dk-pub-plat') || {}).value || 'douyin'
           var path = String((q('dk-pub-path') || {}).value || '').trim()
-          if (!path) return say('先填成片路径（或点「最近成片」）', true)
-          say('提交中…')
+          var jobId = String((q('dk-pub-job') || {}).value || '').trim()
+          if (!path && !(plat === 'bili' && jobId)) return say('先填成片路径（B站也可只填任务 ID）', true)
+          say('核对母版并准备草稿…')
           go.disabled = true
           try {
-            var r = await apiPost('video-publish', { platform: plat, path: path, title: (q('dk-pub-title') || {}).value || '', desc: (q('dk-pub-desc') || {}).value || '' }).catch(function (e) { return { ok: false, error: e.message } })
-            if (r && r.ok) say(r.msg || '已提交（看浏览器窗口，最后一下发布自己点）')
-            else say('没成：' + ((r && (r.error || r.msg)) || '未知原因'), true)
+            var r = await apiPost('publish-center', { action: 'prepare', platform: plat, file: path, jobId: jobId,
+              cover: (q('dk-pub-cover') || {}).value || '', title: (q('dk-pub-title') || {}).value || undefined,
+              desc: (q('dk-pub-desc') || {}).value || undefined, tags: (q('dk-pub-tags') || {}).value || undefined,
+              expectedAccountId: String((q('dk-pub-acct') || {}).value || '').trim(), targetId: String((q('dk-pub-target') || {}).value || '').trim() || undefined,
+              applyCover: plat==='douyin' && !!((q('dk-pub-save-cover') || {}).checked), uploadVideo: plat==='douyin' && !!((q('dk-pub-upload') || {}).checked), apply: !!((q('dk-pub-apply') || {}).checked) }, 300000).catch(function (e) { return { ok: false, error: e.message } })
+            if (r && r.ok) { say(r.msg || '草稿已准备，尚未提交'); await pcLoad(false) }
+            else { say('没成：' + ((r && (r.error || r.msg)) || '未知原因'), true); if (r && r.task) renderTasks({ ok: true, tasks: [r.task] }) }
           } finally { go.disabled = false }
         }
+        pcLoad(false)
       }
       function biliCardHtml() {
-        return accountsHtml() + '<div class="dk-card" style="padding:10px;border:1px solid #e9ecef;border-radius:10px;background:#fff">'
+        return '<div class="dk-card" style="padding:10px;border:1px solid #e9ecef;border-radius:10px;background:#fff">'
           + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
-          + '<div style="font-weight:700;font-size:14px">🎬 B 站管理</div>'
+          + '<div style="font-weight:700;font-size:14px">🎬 视频制作</div>'
+          + '<span style="font-size:11px;color:#888">B站生成 / 图文 / 历史任务 · 账号登录在「🛰 运营中心」</span>'
           + '<div id="dk-bili-acct" style="font-size:12px;color:#555">未读取</div>'
           + '<div style="margin-left:auto;display:flex;gap:6px;align-items:center">'
           + '<select id="dk-bili-timer" class="qqs-sel" style="font-size:12px"><option value="0">不自动刷新</option><option value="30">每30秒</option><option value="60">每60秒</option><option value="300">每5分钟</option></select>'
@@ -7550,6 +7688,8 @@ try { ensureDockCss10() } catch (e) {}
           + '<button id="dk-bili-open-root" class="qqs-btn">📂 产物目录</button>'
           + '<button id="dk-bili-dyn" class="qqs-btn">📰 动态</button>'
           + '</div></div>'
+          + '<details style="margin:6px 0 2px;padding:4px 6px;background:#fafbfc;border:1px solid #eef0f3;border-radius:8px">'
+          + '<summary style="cursor:pointer;font-size:12px;color:#555;font-weight:600">⚙ 出片参数（出图 / 视频 / 画幅 / 屏数 / 路子 / 配音）</summary>'
           + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0 2px;font-size:12px;color:#555">'
           + '<span>🖼 出图</span>'
           + '<select id="dk-bili-img" class="qqs-sel" style="font-size:12px"><option value="auto">自动</option><option value="local">本地 SD</option><option value="cloud">云端</option></select>'
@@ -7564,11 +7704,11 @@ try { ensureDockCss10() } catch (e) {}
           + '<span>🛤 路子</span>'
           + '<select id="dk-bili-vroute" class="qqs-sel" style="font-size:12px" title="出片路子：前端截图拼帧=分镜卡片；文字动画=金句歌词；程序化画画=氛围片头（零成本）"><option value="frames">A 截图拼帧</option><option value="text">B 文字动画</option><option value="art">C 程序化画画</option></select>'
           + '<span>🎙 配音</span>'
-          + '<select id="dk-bili-dubbing" class="qqs-sel" style="font-size:12px" title="本任务的配音引擎：GSV 快（聊天质感）；Breeze 自然较慢（约10×实时）；IndexTTS 情感最足最慢（约20-30×实时，首轮会先预热引擎）——离线出片推荐后两者">'
-          + '<option value="">默认（跟随全局）</option><option value="gsv">GSV · 快</option><option value="breeze">Breeze · 自然</option><option value="index">IndexTTS · 情感</option></select>'
+          + '<span>配音 · 已确认的视频旁白</span>'
           + '<span id="dk-bili-planstate" style="font-size:11px;color:#999"></span>'
           + '</div>'
           + '<div id="dk-bili-scheme" style="font-size:11px;color:#555;line-height:1.6;margin:2px 0 4px"></div>'
+          + '</details>'
           + '<div id="dk-bili-state" style="font-size:11px;color:#888;margin:4px 0 6px">加载中…</div>'
           + '<div id="dk-bili-log" style="font-size:11px;color:#555;line-height:1.65;margin:2px 0 6px">（发布日志加载中…）</div>'
 
@@ -7586,7 +7726,10 @@ try { ensureDockCss10() } catch (e) {}
           + '<span style="font-size:11px;color:#999">灵感没想好就先存草稿，想好了再转视频</span>'
           + '</div>'
           + '<div id="dk-bili-drafts" style="display:none;font-size:12px;line-height:1.6;margin:2px 0 6px;padding:6px;background:#fafaff;border:1px solid #eef0ff;border-radius:8px"></div>'
-          + '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0;padding:6px;background:#faf8ff;border-radius:8px">'
+          + '<div id="dk-bili-list" style="font-size:12px;line-height:1.7;max-height:320px;overflow:auto;padding-right:4px"></div>'
+          + '<details style="margin:6px 0;padding:5px 8px;background:#faf8ff;border-radius:8px">'
+          + '<summary style="cursor:pointer;font-size:12px;color:#555;font-weight:600">📥 拉取高赞评论起草（只起草，不发送）</summary>'
+          + '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0">'
           + '<span style="font-size:12px;color:#555">高赞评论:</span>'
           + '<input id="dk-bili-bvid" class="qqs-txt" placeholder="BV 号，如 BV1xx411c7mD" style="flex:1;min-width:180px;font-size:12px">'
           + '<select id="dk-bili-csort" class="qqs-sel" style="font-size:12px" title="最新=按时间，回复新评论利于抢占前排；热门=按点赞">'
@@ -7594,13 +7737,16 @@ try { ensureDockCss10() } catch (e) {}
           + '<select id="dk-bili-cage" class="qqs-sel" style="font-size:12px" title="只看最近 N 小时的评论：把回复配额留给新评论，定向捞新比纯随机更容易占前排">'
           + '<option value="0">时间窗：不限</option><option value="6">近 6 小时</option><option value="24" selected>近 24 小时</option><option value="72">近 3 天</option><option value="168">近 7 天</option></select>'
           + '<button id="dk-bili-pull" class="qqs-btn">⬇ 拉取并起草回复</button>'
-          + '<span style="font-size:11px;color:#999">只起草，不发送；一次最多2条</span>'
+          + '<span style="font-size:11px;color:#999">一次最多2条</span>'
           + '</div>'
-          + '<div id="dk-bili-list" style="font-size:12px;line-height:1.7;max-height:320px;overflow:auto;padding-right:4px"></div>'
           + '<div id="dk-bili-crows" style="font-size:12px;line-height:1.6;margin-top:4px"></div>'
-          + '<div id="dk-bili-msgs" style="margin-top:8px;border-top:1px dashed #e2d9ff;padding-top:6px"></div>'
-          + '<div id="dk-bili-dynbox" style="font-size:12px;line-height:1.7;margin-top:6px"></div>'
+          + '</details>'
+          + '<details style="margin:6px 0;padding:5px 8px;border:1px dashed #e2d9ff;border-radius:8px">'
+          + '<summary style="cursor:pointer;font-size:12px;color:#555;font-weight:600">📋 会话消息 / 评论草稿 / 操作记录</summary>'
+          + '<div id="dk-bili-msgs" style="margin-top:6px"></div>'
           + '<div id="dk-bili-comments" style="margin-top:8px;border-top:1px dashed #e2d9ff;padding-top:6px"></div>'
+          + '<div id="dk-bili-dynbox" style="font-size:12px;line-height:1.7;margin-top:6px"></div>'
+          + '</details>'
           + '</div>'
       }
       // [qqbot-mod] live 2026-11-07：直播（B 站社区长连；抖音只占位）—— 连接 / 回复策略 / 草稿与预算
@@ -7858,6 +8004,12 @@ try { ensureDockCss10() } catch (e) {}
         var stateEl = document.querySelector('#dk-bili-state')
         var acctEl = document.querySelector('#dk-bili-acct')
         var timerEl = document.querySelector('#dk-bili-timer')
+        var autoOnEl = document.querySelector('#dk-video-auto-reply')
+        var autoViaEl = document.querySelector('#dk-video-auto-reply-via')
+        var autoStEl = document.querySelector('#dk-video-auto-reply-st')
+        var autoDyOnEl = document.querySelector('#dk-video-auto-reply-dy')
+        var autoDyViaEl = document.querySelector('#dk-video-auto-reply-dy-via')
+        var autoDyStEl = document.querySelector('#dk-video-auto-reply-dy-st')
         if (!list || !stateEl) return
         var tick = null
         function imgUrl(j, name) {
@@ -7885,6 +8037,73 @@ try { ensureDockCss10() } catch (e) {}
               }
             }
             applyOpts(d.options)
+            // 2026-12-26 创作台「自动回复评论」开关：B站 / 抖音各自独立回显与保存
+            var autoDefs = [
+              { platform: 'bili', onEl: autoOnEl, viaEl: autoViaEl, stEl: autoStEl, cfg: d.commentAuto, field: 'commentAuto', maxKey: 'maxReply',
+                confirm: '开启后模型会自动在 B 站评论区公开回复新评论（每 30 分钟巡检一次，单轮最多 3 条，已回复的不重复）。确定开启？' },
+              { platform: 'douyin', onEl: autoDyOnEl, viaEl: autoDyViaEl, stEl: autoDyStEl, cfg: d.douyinAuto, field: 'douyinAuto', maxKey: 'maxNew',
+                confirm: '开启后模型会自动回复抖音评论和 @（每 45 分钟巡检一次，单轮最多 3 条）。自动发送需要抖音登录态有效，被风控或失败会保留草稿。确定开启？' },
+            ]
+            autoDefs.forEach(function (def) {
+              if (!def.onEl || !def.cfg) return
+              var renderAuto = function (c) {
+                var on = !!(c && c.enabled && c.auto)
+                def.onEl.checked = on
+                if (def.viaEl && c) def.viaEl.value = c.via === 'cloud' ? 'cloud' : 'local'
+                if (def.stEl) {
+                  var h = c && c.patrol
+                  var stale = !h || !(Date.now()-h.checkedAt < 65*60000)
+                  var state = !h ? '等待首次巡检' : ({
+                    login_required:'登录失效，请到账号管理更新登录态',partial:'部分失败，请核对草稿和回执',
+                    failed:'巡检异常',read_failed:'互动读取失败',ok:'巡检完成'
+                  }[h.state] || '状态未知')
+                  var stats = h ? ' · '+new Date(h.checkedAt).toLocaleString()+' · 检查 '+h.checked+' / 回执 '+h.sent+' / 留稿 '+h.drafts+(stale?' · 数据已过期':'') : ''
+                  def.stEl.textContent = on ? ('已开启 · '+(c.via==='cloud'?'云端':'本地')+' · 近48小时 · 每轮最多 '+(Number(c[def.maxKey])||3)+' 条 · '+state+stats) : '已关闭'
+                  def.stEl.style.color = !on ? '#888' : (!stale && h.auto && h.state==='ok' ? '#1f9e4f' : '#b66505')
+                }
+                return on
+              }
+              var saveAuto = async function (want, prevOn) {
+                var via = def.viaEl ? def.viaEl.value : 'local'
+                def.onEl.disabled = true
+                if (def.viaEl) def.viaEl.disabled = true
+                var rr = await apiPost('bili', { action: 'comment-auto-config', platform: def.platform, enabled: !!want, auto: !!want, via: via }).catch(function (e) { return { ok: false, error: e.message } })
+                def.onEl.disabled = false
+                if (def.viaEl) def.viaEl.disabled = false
+                if (rr && rr.ok && rr[def.field]) { renderAuto(rr[def.field]); return }
+                if (typeof prevOn === 'boolean') def.onEl.checked = prevOn
+                if (def.stEl) { def.stEl.textContent = '保存失败：' + ((rr && rr.error) || '?'); def.stEl.style.color = '#e03131' }
+              }
+              renderAuto(def.cfg)
+              if (def.stEl) {
+                var check = document.getElementById('dk-access-'+def.platform)
+                if (!check) {
+                  check = document.createElement('button')
+                  check.id = 'dk-access-'+def.platform
+                  check.type = 'button'
+                  check.className = 'dk-btn'
+                  check.textContent = '只读检测'
+                  def.stEl.after(check)
+                }
+                check.onclick = async function () {
+                  check.disabled = true
+                  var r = await apiPost('bili',{ action:'comment-access-check',platform:def.platform }).catch(function () {return {}})
+                  check.disabled = false
+                  check.textContent = !r || !r.ok ? (r && r.needLogin ? '需更新登录态 · 重测' : '读取失败 · 重测') :
+                    (def.platform==='bili' ? '可读取 '+r.count+' 部作品' : '互动可读')+' · 重测'
+                  check.style.color = r && r.ok ? '#147b45' : '#bd5100'
+                }
+              }
+              def.onEl.onchange = function () {
+                var want = !!def.onEl.checked
+                if (want && !window.confirm(def.confirm)) { def.onEl.checked = false; return }
+                saveAuto(want, !want)
+              }
+              if (def.viaEl) def.viaEl.onchange = function () {
+                if (!def.onEl.checked) return
+                saveAuto(true, true)
+              }
+            })
             var jobs = d.jobs || []
             stateEl.textContent = '共 ' + jobs.length + ' 个任务 · 记录 ' + ((d.records && d.records.length) || 0) + ' 条 · 评论草稿 ' + ((d.drafts && d.drafts.length) || 0) + ' 条'
             var dkJobStatusLabel = function (j) {
@@ -8085,7 +8304,7 @@ try { ensureDockCss10() } catch (e) {}
           if (panels < 2 || panels > 12) { alert('屏数要在 2~12 之间'); return }
           try {
             var r = await apiPost('bili', { action: 'plan', topic: topic, orientation: orientation, panels: panels,
-              dubbing: (document.querySelector('#dk-bili-dubbing') || {}).value || '' })
+              dubbing:'voxcpm' })
             if (r && r.ok) {
               state._biliPollUntil = Date.now() + 15 * 60 * 1000
               dkPollJobs(0)
@@ -8107,7 +8326,7 @@ try { ensureDockCss10() } catch (e) {}
           var panelsEl2 = document.querySelector('#dk-bili-panels')
           var panels = Number((panelsEl2 && panelsEl2.value) || 0) || 7
           // [qqbot-mod] hf-bridge v2 2026-10-28：不再推 HyperFrames（DSH 侧调不通/质量不稳），
-          //   改走本项目 bili_ops 工具的整条管线（脚本→分镜出图→GSV 配音→字幕→拼片，全部修复可用）。
+          //   改走本项目 bili_ops 工具的整条管线（脚本→分镜出图→固定参考音配音→字幕→拼片，全部修复可用）。
           //   让 DSH 主模型自己写 scriptJson（对象直传）——文案质量由它保证，比本地 7b 模板强得多。
           var brief = [
             '请用 bili_ops 工具生成一支视频（action=plan，走本项目整条管线：脚本→分镜出图→配音→字幕→拼片；不要用其它图文拼接路径）：',
@@ -8137,7 +8356,7 @@ try { ensureDockCss10() } catch (e) {}
             '· 角色形象基准：设定/小蓝_2D三视图_建模基准.png；透明立绘两套：assets/char/pose/*.png（v1 720×980）与 assets/char-v2/pose-alpha/*.png（v2 已抠透明，动作渲染用这套）。',
             '',
             '规格：orientation=vertical（B站竖屏 1080×1920）。成片目标 ≥60 秒——管线会自动检查：总旁白不足 240 字会拒收重写，所以别拷电报体。',
-            '音频：dubbing 参数【必传】——主人的选题里写了什么引擎就传什么：提到 IndexTTS/Index → dubbing="index"；提到 Breeze → dubbing="breeze"；完全没提 → dubbing="gsv"。注意管线有 dubbingOverride（默认强制 index）：LLM 怕超时自己改 gsv 也会被拉回来；index 拉起前管线会自动腾卡（停 gsv/breeze），慢是正常的，不要中途重试。',
+            '音频：固定采用已确认的视频参考音，不传其他引擎。失败时报告具体镜头并保留任务。',
             '提交后用任务列表跟踪进度；失败了直接对那条任务发起重试。',
           ].join('\n')
           try {
@@ -8179,8 +8398,7 @@ try { ensureDockCss10() } catch (e) {}
               if (!window.confirm('把这条草稿转成视频任务？（进渲染管线，几分钟出片）')) return
               b.disabled = true
               var st = draftsBox.querySelector('[data-dst="' + id + '"]')
-              var db = document.querySelector('#dk-bili-dubbing')
-              var r2 = await apiPost('bili', { action: 'draft-submit', draftId: id, dubbing: (db && db.value) || '', orientation: (document.querySelector('#dk-bili-orient') || {}).value || 'vertical' }).catch(function (e) { return { ok: false, error: e.message } })
+              var r2 = await apiPost('bili', { action: 'draft-submit', draftId: id, dubbing:'voxcpm', orientation: (document.querySelector('#dk-bili-orient') || {}).value || 'vertical' }).catch(function (e) { return { ok: false, error: e.message } })
               b.disabled = false
               if (st) st.textContent = r2 && r2.ok ? ('✓ 已转任务 ' + (r2.jobId || '') + '，下面列表会刷新进度') : ('失败：' + ((r2 && r2.error) || '?'))
               if (r2 && r2.ok) { state._biliPollUntil = Date.now() + 15 * 60 * 1000; if (typeof dkPollJobs === 'function') dkPollJobs(0); renderDrafts() }
@@ -9935,6 +10153,7 @@ try { ensureDockCss10() } catch (e) {}
           + '<div>表情检索：<select id="dk-mem-sticker-emb" style="font-size:11px;max-width:230px">' + memOpts(ret.stickerEmbeddingModel || ret.embeddingModel || 'local') + '</select></div>'
           + '<div>记忆分身：<select id="dk-mem-agent-model" style="font-size:11px;max-width:230px">' + memOpts(models.agentModel || (models.llm && models.llm.model) || '') + '</select></div>'
           + '<div style="color:#888">当前向量：<b>' + esc(em.model || '未知') + '</b> · ' + esc(em.mode || '') + ' · ' + (em.dim || 0) + ' 维'
+          + (em.error ? ' · <span style="color:#e8590c">' + esc(em.error) + '</span>' : '')
           + (models.indexed ? ' · 库内：' + esc(models.indexed.model || '') : '') + '</div>'
           + '<div class="dk-row" style="margin-top:4px"><button class="dk-btn" id="dk-mem-save-models">保存模型</button>'
           + '<button class="dk-btn" id="dk-mem-rebuild">重建向量</button>'
@@ -10806,29 +11025,52 @@ try { ensureDockCss10() } catch (e) {}
           body += dynPostHtml()
           body += privateArchiveHtml()
         } else if (state.tab === 'video') {
-          // [qqbot-mod] ops-vs-creator 2026-11-16：创作台 = 出图/配音/成片/历史任务/发布
-          body += biliCardHtml()
-          body += publishCardHtml()
-          // [qqbot-mod] video-radar 2026-10-27：拉视频→生评论→B站可选直发/笔记/分享QQ群
-          // [qqbot-mod] ops-center 2026-10-30 改名「创作台」：专注做视频/看视频内容，
-          //   运营类（评论/收件箱/互动/发动态）全在「🛰 运营中心」页。
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px">🎬 创作台<span style="font-weight:400;font-size:11px;color:#888;margin-left:8px">粘贴抖音/B站链接，或 B站随机来一个；生成评论后抖音复制去发，B站可一键直发（S4，人点头）</span></div>'
-          body += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center">'
+          // 2026-12-26 创作台布局整理：只留主流程在前（评论创作 → 自动回复 → 视频制作），
+          //   发布表单与出片参数折叠收纳；账号登录只在「🛰 运营中心」渲染，不再重复塞进创作台。
+          body += '<div class="dk-row" style="font-weight:700;font-size:13px">🎬 创作台<span style="font-weight:400;font-size:11px;color:#888;margin-left:8px">贴链接出评论/笔记 · 自动回复评论在这里开关 · 账号登录在「🛰 运营中心」</span></div>'
+          // ① 视频评论创作
+          body += '<div style="border:1px solid #e9ecef;border-radius:10px;background:#fff;padding:9px 10px;margin:6px 0">'
+            + '<div style="font-weight:700;font-size:12.5px;margin-bottom:5px">🎞 视频评论创作</div>'
+            + '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center">'
             + '<select class="qqs-sel" id="dk-vr-plat" style="min-width:90px"><option value="bili">B站</option><option value="douyin">抖音</option></select>'
             + '<input class="qqs-txt" id="dk-vr-url" placeholder="视频链接 / 分享文本整段粘 / 留空点🎲随机(仅B站)" style="flex:1;min-width:200px;font-size:12px">'
             + '<button class="dk-btn ok" id="dk-vr-go">⬇ 拉取</button>'
             + '<button class="dk-btn" id="dk-vr-random">🎲 随机</button>'
             + '</div>'
-          body += '<div id="dk-vr-out" class="dk-msg" style="font-size:12px;line-height:1.6;margin:4px 0">（还没拉过视频）</div>'
-          body += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin-top:2px">'
+            + '<div id="dk-vr-out" class="dk-msg" style="font-size:12px;line-height:1.6;margin:4px 0">（还没拉过视频）</div>'
+            + '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin-top:2px">'
             + '<span style="font-size:11px;color:#666">分享到群(群ID,逗号隔开):</span>'
             + '<input class="qqs-txt" id="dk-vr-gids" placeholder="如 group:29CE14…,group:xx（留空=不分享）" style="flex:1;min-width:180px;font-size:11px">'
             + '<button class="dk-btn" id="dk-vr-notes-btn">📝 笔记本</button>'
             + '</div>'
-          body += '<div id="dk-vr-notes" style="font-size:11px;color:#555;line-height:1.5;margin-top:4px;display:none;max-height:180px;overflow:auto"></div>'
-          // [qqbot-mod] ops-center 2026-10-30：评论中心整体搬到「🛰 运营中心」页（主人要求：
-          //   创作台只管做视频/看视频，运营的事——评论/收件箱/互动/发动态——全归运营中心）。
-          //   渲染见 commentCenterHtml()，绑定仍走 bindVideoRadar（它现在同时服务两个页签）。
+            + '<div id="dk-vr-notes" style="font-size:11px;color:#555;line-height:1.5;margin-top:4px;display:none;max-height:180px;overflow:auto"></div>'
+            + '</div>'
+          // ② 自动回复评论开关（2026-12-26：B站评论 / 抖音评论和@ 各自独立开关）
+          body += '<div style="border:1px solid #e9ecef;border-radius:10px;background:#fff;padding:9px 10px;margin:6px 0">'
+            + '<div style="font-weight:700;font-size:12.5px;margin-bottom:4px">🤖 自动回复评论</div>'
+            + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0">'
+            + '<span style="font-size:12px;font-weight:600;min-width:104px">📺 B 站评论</span>'
+            + '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" id="dk-video-auto-reply"> 让模型自动回复</label>'
+            + '<span style="font-size:11px;color:#666">模型</span>'
+            + '<select class="qqs-sel" id="dk-video-auto-reply-via" style="font-size:11px"><option value="local">本地模型（不花 token）</option><option value="cloud">云端模型</option></select>'
+            + '<span id="dk-video-auto-reply-st" style="font-size:11px;color:#888">读取中…</span>'
+            + '</div>'
+            + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0">'
+            + '<span style="font-size:12px;font-weight:600;min-width:104px">🎵 抖音评论 / @</span>'
+            + '<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" id="dk-video-auto-reply-dy"> 让模型自动回复</label>'
+            + '<span style="font-size:11px;color:#666">模型</span>'
+            + '<select class="qqs-sel" id="dk-video-auto-reply-dy-via" style="font-size:11px"><option value="local">本地模型（不花 token）</option><option value="cloud">云端模型</option></select>'
+            + '<span id="dk-video-auto-reply-dy-st" style="font-size:11px;color:#888">读取中…</span>'
+            + '</div>'
+            + '<div style="font-size:10.5px;color:#98a2b3;line-height:1.5;margin-top:3px">B 站：每 30 分钟巡检自家视频新评论并直接公开回复（单轮最多 3 条，已回复不重复，不回自己）。抖音：每 45 分钟巡检评论和 @我（单轮最多 3 条），自动发送需要抖音登录态有效；被风控或失败会保留草稿并写巡检日志。两边关闭后立即停止自动巡检/回复；评论列表与台账在「🛰 运营中心 → 评论中心」。</div>'
+            + '</div>'
+          // ③ 视频/图文制作（B站管理）
+          body += biliCardHtml()
+          // ④ 发布表单折叠收纳
+          body += '<details style="border:1px solid #e9ecef;border-radius:10px;background:#fff;margin:8px 0;padding:8px 10px">'
+            + '<summary style="cursor:pointer;font-weight:700;font-size:13px">📤 发布作品 <span style="font-weight:400;font-size:11px;color:#888;margin-left:6px">B站 / 抖音 · 先核对再准备草稿</span></summary>'
+            + '<div style="margin-top:6px">' + publishCardHtml() + '</div></details>'
+          // 评论中心整体在「🛰 运营中心」页；渲染见 commentCenterHtml()，绑定走 bindVideoRadar。
         } else if (state.tab === 'games') {
           body += gamesCardHtml()
         } else if (state.tab === 'llm') {

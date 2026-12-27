@@ -1,9 +1,10 @@
+import {releaseTurn} from '../features/resource-budget.js';
 import { maybeTrimByBudget, estimateAgentTokens } from '../features/contextless-trim.js';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { resolveMsgIndex } from './msg-index.js';
 import { dataRootOf } from '../gateway/data-root.js';
 import { reviewFinalCopy } from '../features/outbound-review.js';
-import { originalMessage, discardInbound, validDelivery, confirmBatch } from '../features/catchup.js';
+import { mergedMessages, originalMessage, discardInbound, validDelivery, confirmBatch } from '../features/catchup.js';
 import { recordSuccess, serviceRefOf } from '../features/model-recovery.js';
 import { noteThinking } from '../features/thinking-log.js';
 import { noteTurnSignals, extractInnerText, applyTurnAttitude } from '../features/four-source.js';
@@ -73,6 +74,9 @@ class OutboundRouter {
     routeStreamFrame(agentId, delta) {
         if (delta.kind === 'reasoning-delta') {
             feedReasoning(agentId, delta.text);
+            const rec = this.manager?.findBySessionId?.(agentId);
+            if (rec && delta.text)
+                this.touchTurn(rec);
             return;
         }
         const buffer = this.buffers.get(agentId);
@@ -90,6 +94,9 @@ class OutboundRouter {
         }
         if (cur !== undefined && cur !== delta.attemptId)
             return; // 旧 attempt 的尾帧丢弃
+        const rec = this.manager?.findBySessionId?.(agentId);
+        if (rec && delta.text)
+            this.touchTurn(rec);
         this.streamSawText.add(agentId);
         if (delta.text)
             buffer.append(delta.text);
@@ -133,17 +140,27 @@ class OutboundRouter {
      * 到 `turn/end` 一次性交给 `applyTurnAttitude` 结算。
      */
     turnAcc = new Map();
+    /**
+     * 回合看门狗进度（sessionKey → 最后一次有进展的毫秒时间）。
+     * 只在“没有进展”时判卡死：总时长再长，只要还在出字、出工具结果，或还有工具在跑，
+     * 都属于正常长任务（例如出图/渲染视频），不能因为墙钟超过阈值就取消。
+     */
+    turnProgressAt = new Map();
+    /** 正在运行的工具调用（sessionKey → Set<callId>）。工具在跑 ≠ 回合卡死。 */
+    turnPendingTools = new Map();
     constructor(manager, bot, config, logger, toolsRegistry) {
         this.manager = manager;
         this.bot = bot;
         this.config = config;
         this.logger = logger;
         this.toolsRegistry = toolsRegistry;
-        // 0.1.14：回合看门狗 —— 用户反馈「会话超时后工具调用卡住、日志看不到原因」。
-        //   回合超过 N 分钟没有结束（默认 15 分钟，QQBOT_TURN_TIMEOUT_MS 可调）就：
-        //   写一条明确的 warn（带 sessionKey / 已过时长 / 是否有工具在跑）→ cancel 本回合，
-        //   让会话回到空闲，下一条消息能正常进来；不再出现"消息进来但永远不回应"。
-        const _stuckMs = Number(process.env.QQBOT_TURN_TIMEOUT_MS || 15 * 60_000) || 15 * 60_000;
+        // 0.1.14：回合看门狗。旧逻辑用「回合开始至今」的墙钟判卡死，15 分钟一到，
+        // 即使工具正在正常跑（出图、渲染视频、长命令）也会被 cancel。
+        // 现在只看「连续无进展」：有工具在跑就不判；每次文字/思考/工具事件都刷新进度。
+        const _timeoutMs = Number(process.env.QQBOT_TURN_TIMEOUT_MS || 15 * 60_000);
+        const _stuckMs = Number.isFinite(_timeoutMs) && _timeoutMs > 0 ? _timeoutMs : 15 * 60_000;
+        const _sweepMsRaw = Number(process.env.QQBOT_TURN_WATCHDOG_SWEEP_MS || 60_000);
+        const _sweepMs = Number.isFinite(_sweepMsRaw) && _sweepMsRaw >= 10 ? _sweepMsRaw : 60_000;
         this.stuckWatchdog = setInterval(() => {
             try {
                 const recs = this.manager?.sessions;
@@ -153,20 +170,30 @@ class OutboundRouter {
                 for (const rec of recs.values()) {
                     if (!rec?.turnActive || !rec.turnStartedAt)
                         continue;
-                    const idle = now - rec.turnStartedAt;
+                    const key = rec.sessionKey;
+                    const pending = this.turnPendingTools.get(key);
+                    // 有工具在跑：回合还没交回给模型，不能按无响应处理。
+                    // 工具自身有各自的超时；硬砍会把已经快完成的出图/渲染一起打断。
+                    if (pending && pending.size > 0)
+                        continue;
+                    const lastProgress = Math.max(rec.turnStartedAt, this.turnProgressAt.get(key) || 0);
+                    const idle = now - lastProgress;
                     if (idle < _stuckMs)
                         continue;
-                    this.logger.warn?.(`im-qqbot: 回合卡住 ${Math.round(idle / 60000)} 分钟，已取消 key=${rec.sessionKey}（可用 QQBOT_TURN_TIMEOUT_MS 调整阈值）`);
+                    this.logger.warn?.(`im-qqbot: 回合已 ${Math.round((now - rec.turnStartedAt) / 60000)} 分钟，但连续 ${Math.round(idle / 60000)} 分钟无进展且无工具在跑，判定卡住并取消 key=${key}（可用 QQBOT_TURN_TIMEOUT_MS 调整阈值）`);
                     try {
                         rec.agent?.cancel?.({ kind: 'user' });
                     }
                     catch { /* ignore */ }
                     rec.turnActive = false;
+                    releaseTurn(rec);
                     rec.turnStartedAt = undefined;
+                    this.turnProgressAt.delete(key);
+                    this.turnPendingTools.delete(key);
                 }
             }
             catch { /* 看门狗自身异常不影响出站 */ }
-        }, 60_000);
+        }, _sweepMs);
         this.stuckWatchdog.unref?.();
     }
     /** 释放看门狗等常驻资源（网关重建/插件卸载时必须调用，否则每次重载都会多一个 interval） */
@@ -186,8 +213,19 @@ class OutboundRouter {
             this.innerToolText?.clear?.();
             this.adaptiveState?.clear?.();
             this.gateSilenced?.clear?.();
+            this.turnProgressAt?.clear?.();
+            this.turnPendingTools?.clear?.();
         }
         catch { /* 清理失败不影响卸载 */ }
+    }
+    /** 记录本回合“有进展”（文本、思考或工具事件）。 */
+    touchTurn(record) {
+        const now = Date.now();
+        record.turnActive = true;
+        record.turnStartedAt = record.turnStartedAt ?? now;
+        // 会话闲置计时看的是活动，不是“本轮第一次入站的时间”；长任务有进展就该续期。
+        record.lastActivity = now;
+        this.turnProgressAt.set(record.sessionKey, now);
     }
     /** 出站目标(每次实际发送前逐条调用, [RECALL] 除外):
      *  passive → 一律带 msg_id 回复(其余行为不变; 唯一例外: 回合主回复正文块>5 时
@@ -206,7 +244,7 @@ class OutboundRouter {
         // 仅真实入站(QQ 收到消息)后 5 分钟内算「最近收到消息」; 定时注入不刷新 lastInboundAt → 直接主动
         const recent = Date.now() - (record.lastInboundAt || 0) <= ADAPTIVE_RECENT_MS;
         if (!recent)
-            return { scope: rt.scope, targetId: rt.targetId, [originalMessage]: rt.msgId };
+            return { scope: rt.scope, targetId: rt.targetId, [originalMessage]: rt.msgId, [mergedMessages]:rt[mergedMessages] };
         const key = record.sessionKey;
         let st = this.adaptiveState.get(key);
         if (!st || st.msgId !== rt.msgId) {
@@ -393,7 +431,11 @@ class OutboundRouter {
         // turn/end 复位 false → 攒的消息才批量入站。assistant/tool 事件=回合活跃。
         if (event.type === 'turn/end') {
             record.turnActive = false;
+            releaseTurn(record);
             record.turnStartedAt = undefined;
+            record.lastActivity = Date.now();
+            this.turnProgressAt.delete(record.sessionKey);
+            this.turnPendingTools.delete(record.sessionKey);
             // 插话计数随回合结束清零（2026-10-09）→ 下一回合的第一次插话又用完整提示
             record.interjectSeq = 0;
             // 好感度结算：整个回合算**一次**（放在 silent/nothink 早退之前 —— "照常思考"也包括潜水）
@@ -417,8 +459,18 @@ class OutboundRouter {
         }
         else if (event.type === 'assistant/chunk' || event.type === 'assistant/message'
             || event.type === 'tool/call' || event.type === 'tool/result') {
-            record.turnActive = true;
-            record.turnStartedAt = record.turnStartedAt ?? Date.now();
+            this.touchTurn(record);
+            if (event.type === 'tool/call') {
+                let pending = this.turnPendingTools.get(record.sessionKey);
+                if (!pending) {
+                    pending = new Set();
+                    this.turnPendingTools.set(record.sessionKey, pending);
+                }
+                pending.add(event.callId);
+            }
+            else if (event.type === 'tool/result') {
+                this.turnPendingTools.get(record.sessionKey)?.delete(event.callId);
+            }
         }
         // 完全不出站(silent)= 照常思考但所有回复不向 QQ 发(静默潜水; dock/web 仍可见思考流);
         // 完全不思考(nothink)= QQ 入站根本不唤醒 LLM(见 inbound), 这里防御性兜底同样吞。
@@ -453,6 +505,8 @@ class OutboundRouter {
     onChunk(sessionId, record, event) {
         let buffer = this.buffers.get(sessionId);
         if (buffer === undefined) {
+            // 带上本轮确认范围，异步分片期间下一回合可能已更新原记录。
+            record = {...record,replyTarget:{...record.replyTarget}};
             buffer = new OutboundBuffer(record, this.bot, this.config.textChunkLimit, this.logger, this.shouldStream(record), this.config.cwd, () => this.resolveTarget(record), this.chunkTargetFn(record), undefined, this.refLookupFor(record), this.config);
             this.buffers.set(sessionId, buffer);
         }
@@ -733,6 +787,7 @@ class OutboundRouter {
     }
     /** 统一发送：逐条自适应目标(适配主动) + 富媒体感知分块；媒体指令([MEDIA:..]/[RECALL])被剔除，失败降级记录 */
     async send(_record, text, tag) {
+        _record = {..._record, replyTarget:{..._record.replyTarget}};
         const ticket = tag==='sendMarkdown' && _record.retryCatchup?.delivery;
         const delivery = ticket ? {...ticket,accepted:0,missing:false} : undefined;
         if(delivery && !validDelivery(delivery)) return;

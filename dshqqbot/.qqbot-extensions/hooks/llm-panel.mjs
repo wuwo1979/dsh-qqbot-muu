@@ -12,6 +12,7 @@
  *   现状就是这样 —— ollama 进程常驻（只占 ~200MB 内存，不占显存），模型 keep_alive=0
  *   生成完即退场，空闲看门狗 60s 兜底全卸。唤醒一次 2~7s 是唯一的代价。
  */
+import { control as strataControl, status as strataStatus } from '../lib/strata-control.mjs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -307,6 +308,7 @@ export async function run(env = {}) {
             send(200, {
               ok: true,
               ollamaUp,
+              strata: await strataStatus(),
               model: cfg.model || '',
               gameModel: cfg.gameModel || '',
               whoAnswers: cfg.whoAnswers || '',
@@ -357,6 +359,15 @@ export async function run(env = {}) {
             const minutes = Math.min(Math.max(Number(body.minutes) || 30, 1), 720);
             const ttlMs = minutes * 60 * 1000;
 
+            if (action === 'strata-pause' || action === 'strata-resume') {
+              const origin=req.headers.origin;
+              if (!/^application\/json\b/i.test(req.headers['content-type']||'') ||
+                  (origin && new URL(origin).host!==req.headers.host) ||
+                  !['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+                send(403,{ok:false,error:'请在本机浮窗操作'}); return;
+              }
+              send(200,await strataControl(action)); return;
+            }
             if (action === 'load') {
               const model = String(body.model || cfg.model || '').trim();
               if (!model) { send(400, { ok: false, error: '没有可唤醒的模型（配置里 model 为空）' }); return; }
@@ -373,13 +384,17 @@ export async function run(env = {}) {
             if (action === 'unload') {
               unpin(MANUAL_PIN);
               const r = await unload({ baseUrl: base });
-              send(200, { ok: r.ok, action, unloaded: r.unloaded, pins: listPins() });
+              const check = await ps(base);
+              const ok = check.ok && check.models.length===0;
+              send(200, { ok, action, unloaded:r.unloaded, pins:listPins(), error:ok?'':check.ok?'Ollama 仍有模型驻留':'无法核实 Ollama 状态' });
               return;
             }
             if (action === 'reset') {
               unpin(MANUAL_PIN);
               const r = await unload({ baseUrl: base });
-              send(200, { ok: true, action, unloaded: r.unloaded, pins: listPins() });
+              const check = await ps(base);
+              const ok = check.ok && check.models.length===0;
+              send(200, { ok, action, unloaded:r.unloaded, pins:listPins(), error:ok?'':check.ok?'Ollama 仍有模型驻留':'无法核实 Ollama 状态' });
               return;
             }
             send(400, { ok: false, error: `未知 action: ${action || '(空)'}` });

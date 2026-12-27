@@ -741,6 +741,33 @@ export function apply(ctx) {
       writeJson(res, 200, { ok: true, available: items.length > 0, updatedAt, total: items.length, effective, items: items.slice(-limit) });
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
+  // 低配服务器保护：浮窗「低配保护」页展示实时状态（并发名额/内存/事件循环/自愈动作）
+  route(ctx, 'GET', '/api/qqbot-settings/resource-guard', async (req, res) => {
+    try {
+      const u = new URL(req.url ?? '/', 'http://x');
+      const ns = u.searchParams.get('ns') || NS;
+      const base = viewOf(ctx.settings, ns) || {};
+      const own = readOwnSettings(ns);
+      const val = Object.assign({}, base.value || {}, own);
+      let status = null;
+      try {
+        const rb = await import('./dist/features/resource-budget.js');
+        status = rb.resourceGuardStatus ? rb.resourceGuardStatus() : null;
+      } catch { /* 模块未部署时只回配置开关 */ }
+      let guard = null;
+      try {
+        const sg = await import('./dist/features/self-guard.js');
+        guard = sg.selfGuardStatus ? sg.selfGuardStatus() : null;
+      } catch { /* 同上 */ }
+      writeJson(res, 200, {
+        ok: true,
+        enabled: val.resourceGuard !== false,
+        selfHeal: val.selfHeal !== false,
+        status,
+        guard,
+      });
+    } catch (e) { writeJson(res, 500, { ok: false, error: String(e?.message ?? e) }); }
+  });
   route(ctx, 'GET', '/api/qqbot-settings/_debug', async (_req, res) => {
     try {
       const hasSettings = !!ctx.settings;
@@ -802,6 +829,10 @@ export function apply(ctx) {
       //     提交回来，'********' 会经 mergeDeepOne 落进自有存储 → bot 100016 掉线一整天
       //     （2026-10-31 10:14 事故）。这里在合并前把掩码/空 secret 剥掉 = 永不覆盖真身。
       const patch = body.patch;
+      for(const key of ['resourceGuard','selfHeal']) {
+        if(patch && key in Object(patch) && typeof patch[key]!=='boolean')
+          return writeJson(res,400,{error:'保护开关必须为布尔值'});
+      }
       if (patch && typeof patch === 'object' && patch.appSecret !== undefined) {
         const s = String(patch.appSecret ?? '');
         if (!s || s === SECRET_MASK || /^\*+$/.test(s)) delete patch.appSecret;
@@ -1640,54 +1671,88 @@ export function apply(ctx) {
       return writeJson(res, 200, { ok: false, error: String((e && e.message) || e) })
     }
   })
-  route(ctx, 'POST', '/api/qqbot-settings/video-publish', async (req, res) => {
+  // 双平台投稿唯一服务：浮窗与工具/QQ 都走 publish-center；旧 video-publish 只保留为 prepare 兼容入口。
+  async function __qqPublishCenter(root, body) {
+    const PC = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'publish-center.mjs'))
+    let runtime = {}
+    // 运行时绑定放在运行数据目录（不随 npm 包分发，不含账号/Cookie/密钥）。
+    try { runtime = JSON.parse(readFileSync(PC.centerPaths(root).config, 'utf8')) || {} } catch {}
+    const dy = (runtime && runtime.douyin) || {}
+    const cdpUrl = String(body.cdpUrl || dy.cdpUrl || '').trim()
+    const targetId = String(body.targetId || dy.targetId || '').trim()
+    const deps = { options: { douyin: { ...(cdpUrl ? { cdpUrl } : {}), ...(targetId ? { targetId } : {}) } } }
+    const ns = String(body.__ns || '')
+    const auth = { internal: true, actorId: 'settings-operator:' + ns, botId: 'settings-bot:' + ns }
+    const action = String(body.action || 'inspect')
+    const taskId = String(body.taskId || '')
+    if (action === 'inspect' || action === 'list') return PC.inspectCenter({ dataRoot: root, platform: body.platform || '', taskId })
+    if (action === 'status') return PC.queryTask({ dataRoot: root, taskId, platform: body.platform || '' }, deps)
+    if (action === 'resume') return PC.resumeTask({ dataRoot: root, taskId, platform: body.platform || '' }, deps)
+    if (action === 'authorize') return PC.authorizeSubmit({ dataRoot: root, taskId, accountRef: body.accountRef || '', summaryHash: body.summaryHash || '', confirm: body.confirm === true, auth }, deps)
+    if (action === 'set-mode' || action === 'set_mode') return PC.setPublishMode({ dataRoot: root, platform: body.platform || 'douyin', mode: body.mode, auth }, deps)
+    if (action === 'submit') {
+      if (body.confirm !== true) return { ok: false, code: 'confirmation_required', error: '提交前请确认当前摘要；未知状态不会重试', zeroSubmit: true }
+      const cur = PC.inspectCenter({ dataRoot: root, taskId })
+      if (!cur.ok) return cur
+      if (!cur.task.authorized && ['prepared', 'awaiting_operator_confirmation', 'uploaded', 'upload_failed', 'failed'].includes(cur.task.phase)) {
+        const a = await PC.authorizeSubmit({ dataRoot: root, taskId, accountRef: body.accountRef || '', summaryHash: body.summaryHash || '', confirm: true, auth }, deps)
+        if (!a.ok) return a
+      }
+      return PC.submitTask({ dataRoot: root, taskId, confirm: true, accountRef: body.accountRef || '', auth }, deps)
+    }
+    if (action === 'prepare') {
+      return PC.prepareDraft({ dataRoot: root, platform: body.platform || '', jobId: body.jobId || '', file: body.file || body.path || '', cover: body.cover || '', title: body.title, desc: body.desc, tags: body.tags,
+        expectedAccountId: body.expectedAccountId || '', targetId, cdpUrl, uploadVideo: body.uploadVideo === true, apply: body.apply === true, applyCover: body.applyCover === true, coverStrategy: body.coverStrategy || 'auto', frameIndex: body.frameIndex, auth }, deps)
+    }
+    if (action === 'open-draft') {
+      const cur = PC.inspectCenter({ dataRoot: root, taskId })
+      if (!cur.ok) return cur
+      const t = cur.task
+      if (t.platform === 'douyin' && cdpUrl && t.adapterData?.targetId) {
+        try {
+          const r = await fetch(String(cdpUrl).replace(/\/+$/, '') + '/json/activate/' + encodeURIComponent(t.adapterData.targetId), { signal: AbortSignal.timeout(4000) })
+          if (r.ok) return { ok: true, msg: '已切到绑定的抖音创作者页面；按运营者模式和任务授权由服务提交，平台要求本人验证时由运营者完成', activated: true, taskId: t.id }
+        } catch {}
+        return { ok: false, code: 'browser_unreachable', error: '绑定的抖音浏览器不可达，请保留登录会话后重试；不会打开别的浏览器或猜标签页' }
+      }
+      if (t.platform === 'bili') return { ok: true, url: t.platformId ? 'https://member.bilibili.com/platform/upload-manager/article' : 'https://member.bilibili.com/platform/upload/video/frame', msg: 'B站稿件在作者后台管理；不会重投' }
+      return { ok: false, code: 'draft_not_bound', error: '还没有绑定可打开的草稿页' }
+    }
+    return { ok: false, code: 'unknown_action', error: '未知投稿中心动作' }
+  }
+  route(ctx, 'GET', '/api/qqbot-settings/publish-center', async (req, res) => {
     try {
-      const body = await readJsonBody(req)
+      const u = new URL(req.url ?? '/', 'http://x')
+      const root = resolveMemoryRoot(nsBot(NSQ(u)))
+      if (!root) return writeJson(res, 200, { ok: false, error: '没有数据根', tasks: [] })
+      return writeJson(res, 200, await __qqPublishCenter(root, { action: 'inspect', __ns: String(u.searchParams.get('ns') || '') }))
+    } catch (e) { return writeJson(res, 200, { ok: false, code: 'center_error', error: '投稿中心读取失败：' + String((e && e.message) || e), tasks: [] }) }
+  })
+  route(ctx, 'POST', '/api/qqbot-settings/publish-center', async (req, res) => {
+    try {
+      if (!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress) ||
+          !/^application\/json\b/i.test(req.headers['content-type']||'') ||
+          (req.headers.origin && new URL(req.headers.origin).host!==req.headers.host))
+        return writeJson(res,403,{ok:false,error:'发布操作请使用本机同源控制台'})
+      const body = await readJsonBody(req).catch(() => ({}))
       const bot = nsBot(__qqNsOf(req))
       const root = resolveMemoryRoot(bot)
-      const platform = String(body.platform || 'douyin')
-      const file = String(body.path || '').trim()
-      const title = String(body.title || '').trim()
-      const desc = String(body.desc || '').trim()
-      if (!file || !existsSync(file)) return writeJson(res, 200, { ok: false, error: '成片不存在：' + file })
-      if (platform === 'bili') {
-        return writeJson(res, 200, { ok: false, error: 'B站投稿走任务卡里的「✅ 通过并投稿」（那条会走审核+投稿管线）；这里只放抖音' })
-      }
-      let up = false
-      try { const r = await fetch('http://127.0.0.1:9222/json/version'); up = r.ok } catch {}
-      if (!up) {
-        const chrome = findChrome()
-        if (!chrome) return writeJson(res, 200, { ok: false, error: '没找到 Chrome' })
-        try {
-          const c = spawn(chrome, ['--remote-debugging-port=9222', '--user-data-dir=' + __repoRoot() + '/tmp/chrome-dy', '--no-first-run', 'about:blank'], { detached: true, stdio: 'ignore', windowsHide: true })
-          c.on?.('error', () => {}); c.unref()
-          await new Promise((r2) => setTimeout(r2, 4500))
-        } catch {}
-      }
-      const script = join(root, 'scripts', 'douyin-cdp-upload.mjs')
-      const out = await new Promise((resolve) => {
-        let buf = ''
-        const c = spawn(process.execPath, [script, '--file', file, '--title', title, '--desc', desc], { cwd: root, windowsHide: true })
-        c.stdout.on('data', (d) => { buf += String(d) }); c.stderr.on('data', (d) => { buf += String(d) })
-        const t = setTimeout(() => { try { c.kill() } catch {} }, 180000)
-        c.on('close', (code) => { clearTimeout(t); resolve({ code, buf }) })
-        c.on('error', (e) => { clearTimeout(t); resolve({ code: -1, buf: String((e && e.message) || e) }) })
-      })
-      let parsed = null
-      for (const line of out.buf.split('\n')) {
-        const t2 = line.trim()
-        if (!t2.startsWith('{')) continue
-        try { parsed = JSON.parse(t2) } catch {}
-      }
-      try {
-        const dy = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'platforms', 'douyin.mjs'))
-        dy.opsLog(root, (parsed && parsed.ok) ? 'upload-prepared' : 'upload-failed', { file, title })
-      } catch {}
-      if (parsed && parsed.ok) return writeJson(res, 200, { ok: true, msg: '文件已塞进抖音投稿页，去浏览器点「发布」就行', log: parsed })
-      return writeJson(res, 200, { ok: false, error: (parsed && parsed.error) || '抖音投稿页没打开（creator.douyin.com 在这台机器上常被网络挡）', log: out.buf.slice(-600) })
-    } catch (e) {
-      return writeJson(res, 200, { ok: false, error: '发布失败：' + String((e && e.message) || e) })
-    }
+      if (!root) return writeJson(res, 200, { ok: false, error: '没有数据根' })
+      return writeJson(res, 200, await __qqPublishCenter(root, { ...(body || {}), __ns: String(bot || '') }))
+    } catch (e) { return writeJson(res, 200, { ok: false, code: 'center_error', error: '投稿中心操作失败：' + String((e && e.message) || e).slice(0, 220) }) }
+  })
+  route(ctx, 'POST', '/api/qqbot-settings/video-publish', async (req, res) => {
+    try {
+      if (!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress) ||
+          !/^application\/json\b/i.test(req.headers['content-type']||'') ||
+          (req.headers.origin && new URL(req.headers.origin).host!==req.headers.host))
+        return writeJson(res,403,{ok:false,error:'发布操作请使用本机同源控制台'})
+      const body = await readJsonBody(req).catch(() => ({}))
+      const bot = nsBot(__qqNsOf(req)); const root = resolveMemoryRoot(bot)
+      if (!root) return writeJson(res, 200, { ok: false, error: '没有数据根' })
+      const out = await __qqPublishCenter(root, { ...(body || {}), action: 'prepare', file: body.file || body.path || '', __ns: String(bot || '') })
+      return writeJson(res, 200, out)
+    } catch (e) { return writeJson(res, 200, { ok: false, error: '投稿准备失败：' + String((e && e.message) || e).slice(0, 220) }) }
   })
   // 打开抖音产物目录（对齐 B 站卡的「📂 产物目录」）
   route(ctx, 'POST', '/api/qqbot-settings/douyin', async (req, res) => {
@@ -1764,34 +1829,9 @@ export function apply(ctx) {
   });
 
   // ═══ [[qqbot-mod] panel-v3] ② 语音合成方案：列清楚、选得动、真写 voice-config.json ═══
-  const TTS_ENGINES = [
-    {
-      id: 'edge', label: 'edge 在线（微软）', kind: 'cloud', port: 0,
-      voices: ['zh-CN-XiaoxiaoNeural', 'zh-CN-XiaoyiNeural', 'zh-CN-YunxiNeural'],
-      speed: '≈0.5×实时 · 零显存 · 要联网',
-      use: '本地服务没起时的兜底；音质一般但最稳',
-    },
-    {
-      id: 'gsv', label: 'GPT-SoVITS 本地', kind: 'local', port: 9880, dir: '.models/gpt-sovits',
-      voices: ['xiaolan', 'gentle'],
-      speed: '聊天实时首选（6GB 卡够）',
-      use: '群聊发语音条：5 秒参考音就能克隆',
-    },
-    {
-      id: 'breeze', label: 'Breeze TTS 2 int8-hybrid', kind: 'local', port: 7860, dir: '.models/breeze-tts2',
-      voices: ['breeze', 'breeze_design'],
-      speed: '≈0.10×实时（3.8s 音频要 38s）',
-      use: '离线成片配音：音色自然、慢，不适合抢答',
-    },
-    {
-      id: 'index', label: 'IndexTTS-2.5（情感克隆）', kind: 'local', port: 9890, dir: '.models/index-tts',
-      // [qqbot-mod] vram-soft 2026-10-28：xiaolan_cute 放首位 —— 切到 IndexTTS 时默认音色保持
-      // xiaolan_cute（参考音克隆对后端无关，适配层会 voice-reuse，不用被迫换 xiaolan_emo）
-      voices: ['xiaolan_cute', 'xiaolan_emo', 'xiaolan_emo_soft'],
-      speed: 'RTF≈22-30（比 GSV 慢约 25 倍）',
-      use: '离线视频配音 / 读评论：情感最足；开共享显存兜底后 6GB 卡也能起',
-    },
-  ];
+  const CHAT_VOICE = {provider:'http', model:'voxcpm', voice:'xiaolan_vox'};
+  const TTS_ENGINES = [{id:'voxcpm', label:'小蓝 · 群聊语音',kind:'local',port:9881,dir:'.models/VoxCPM2',
+    voices:[CHAT_VOICE.voice],speed:'按需加载',use:'固定 VoxCPM2，合成失败时保留文字'}];
 
   function dirSizeSync(p) {
     try {
@@ -1841,13 +1881,13 @@ export function apply(ctx) {
         });
       }
       const cur = String(cfg.model || '');
-      const curEngine = String(cfg.provider || 'edge') === 'edge' ? 'edge' : (TTS_ENGINES.find((x) => x.id === cur) ? cur : 'gsv');
+      const curEngine = CHAT_VOICE.model;
       return writeJson(res, 200, {
         ok: true, root, path: extCfgPath(root, 'voice'), config: cfg,
         // [qqbot-mod] vram-soft 2026-10-28：显存预检策略开关（6GB 卡上 IndexTTS 5300MB 门槛物理达不到）
         vramSoft: cfg.vramSoft === true || cfg.vramSoft === 'true',
         adapter: { port: 9881, up: adapterUp, endpoint: 'http://127.0.0.1:9881/v1/audio/speech' },
-        current: { engine: curEngine, provider: String(cfg.provider || 'edge'), model: cur, voice: String(cfg.voice || ''), mode: String(cfg.mode || 'sometimes'), prob: cfg.prob },
+        current: { engine: curEngine, ...CHAT_VOICE, mode: String(cfg.mode || 'sometimes'), prob: cfg.prob },
         engines,
       });
     } catch (e) {
@@ -1878,9 +1918,8 @@ export function apply(ctx) {
       const wanted = TTS_ENGINES.find((x) => x.id === engineId);
       if (!wanted) return writeJson(res, 400, { ok: false, error: '未知方案：' + engineId });
       const voice = String((body && body.voice) || '').trim() || wanted.voices[0] || '';
-      const patch = engineId === 'edge'
-        ? { provider: 'edge', voice, endpoint: 'http://127.0.0.1:9881/v1/audio/speech', model: '' }
-        : { provider: 'http', voice, model: engineId, endpoint: 'http://127.0.0.1:9881/v1/audio/speech' };
+      if (voice !== CHAT_VOICE.voice) return writeJson(res,400,{ok:false,error:'只保留群聊默认音色'});
+      const patch = {...CHAT_VOICE};
       if (body && typeof body.mode === 'string' && body.mode) patch.mode = body.mode;
       if (body && typeof body.prob === 'number') patch.prob = Math.max(0, Math.min(1, body.prob));
       // 开关随引擎切换一起存（没传就保留现值）
@@ -2148,11 +2187,11 @@ export function apply(ctx) {
       if (!prof || !prof.curated) {
         try { prof = JSON.parse(readFileSync(__repoRoot() + "/skills/local-tts/adapter/profiles.json", 'utf8')) || {}; } catch { }
       }
-      const curated = (prof.curated || []).map((c) => ({ voice: c.voice, label: c.label, hint: c.hint || '', backend: (prof.voices && prof.voices[c.voice] && prof.voices[c.voice].backend) || '' }));
+      const curated = [{voice:CHAT_VOICE.voice,label:'小蓝 · 群聊默认',hint:'视频旁白单独使用已确认的参考音',backend:CHAT_VOICE.model}];
       writeJson(res, 200, {
         ok: true,
         curated,
-        current: { voice: cfg.voice || '', model: cfg.model || '', provider: cfg.provider || '', endpoint: cfg.endpoint || '', speed: cfg.speed || 1 },
+        current: { ...CHAT_VOICE, endpoint: cfg.endpoint || '', speed: cfg.speed || 1 },
         profilePath: 'skills/local-tts/adapter/profiles.json',
       });
     } catch (e) {
@@ -2167,7 +2206,7 @@ export function apply(ctx) {
       const root = resolveMemoryRoot(bot);
       const voice = String(body.voice || '').trim();
       const engine = String(body.engine || '').trim();
-      if (!voice) { writeJson(res, 200, { ok: false, error: '没给音色名' }); return; }
+      if (voice!==CHAT_VOICE.voice || (engine && engine!==CHAT_VOICE.model)) return writeJson(res,400,{ok:false,error:'只保留群聊默认音色'});
       let cfg = {};
       try { cfg = JSON.parse(readFileSync(join(root, '.qqbot-extensions', 'voice-config.json'), 'utf8')) || {}; } catch { }
       const ext = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'tts-core.mjs').replace(/\\/g, '/'));
@@ -2177,9 +2216,9 @@ export function apply(ctx) {
       //   之后同一个音色+引擎直接秒播；换引擎才重录。
       const DEFAULT_PREVIEW_TEXT = '你好呀，我是小蓝。这个声音你听得惯吗？';
       const isStdText = String(body.text || DEFAULT_PREVIEW_TEXT) === DEFAULT_PREVIEW_TEXT;
-      const engName = engine || String(cfg.model || 'gsv');
+      const engName = CHAT_VOICE.model;
       const pvDir = join(root, '.qqbot', 'tts', 'preview');
-      const safe = voice.replace(/[^0-9A-Za-z_-]/g, '_');
+      const safe = CHAT_VOICE.voice + '_locked';
       if (isStdText) {
         const samp = join(pvDir, 'smp_' + safe + '__' + String(engName).replace(/[^0-9A-Za-z_-]/g, '_') + '.mp3');
         if (existsSync(samp)) {
@@ -2199,7 +2238,7 @@ export function apply(ctx) {
         dataRoot: root,
         provider: 'http', // 试听一律走本地（只有本地才有音色可选）
         endpoint: String(cfg.endpoint || 'http://127.0.0.1:9881/v1/audio/speech'),
-        model: engine || String(cfg.model || 'gsv'),
+        model: CHAT_VOICE.model, strict:true,
         voice,
         speed: Number(body.speed || cfg.speed || 1) || 1,
         keepText: false,
@@ -2213,7 +2252,7 @@ export function apply(ctx) {
       // 复制到 preview 目录（固定名，方便反复覆盖，不占 tts 目录额度）
       try { mkdirSync(pvDir, { recursive: true }); } catch { }
       const dst = join(pvDir, safe + '.mp3');
-      try { copyFileSync(r.path, dst); } catch { }
+      copyFileSync(r.path, dst);
       // [qqbot-mod] preview-sample：首次成功 → 存预录样本（同音色+引擎下次秒播）
       if (isStdText) {
         try { copyFileSync(r.path, join(pvDir, 'smp_' + safe + '__' + String(engName).replace(/[^0-9A-Za-z_-]/g, '_') + '.mp3')); } catch { }
@@ -2233,29 +2272,15 @@ export function apply(ctx) {
       const u = new URL(req.url ?? '/', 'http://x');
       const bot = nsBot(String(u.searchParams.get('ns') || ''));
       const root = resolveMemoryRoot(bot);
-      // [qqbot-mod] preview-any 2026-10-28 主人要求「直接播放预先合成好的」：
-      //   支持按 voice 直取 —— 不指定引擎，目录里有该音色任何一份预录样本就播（优先 gsv）。
+      // 旧样本可能由降级引擎生成，只读取严格模式新建的缓存。
       const voiceQ = String(u.searchParams.get('voice') || '').trim();
-      let p = '';
-      if (voiceQ) {
-        const safeQ = voiceQ.replace(/[^0-9A-Za-z_-]/g, '_');
-        if (safeQ && !safeQ.includes('..')) {
-          const pvDir = join(root, '.qqbot', 'tts', 'preview');
-          const pick = ['smp_' + safeQ + '__gsv.mp3', 'smp_' + safeQ + '__index.mp3', 'smp_' + safeQ + '__breeze.mp3'];
-          for (const cand of pick) { if (existsSync(join(pvDir, cand))) { p = join(pvDir, cand); break; } }
-          if (!p) {
-            try {
-              const any_ = readdirSync(pvDir).find((f) => f.startsWith('smp_' + safeQ + '__') && f.endsWith('.mp3'));
-              if (any_) p = join(pvDir, any_);
-            } catch { }
-          }
-        }
-      } else {
-        const name = String(u.searchParams.get('name') || '');
-        if (!/^[0-9A-Za-z_-]+\.mp3$/.test(name)) { res.writeHead(400); res.end('bad name'); return; }
-        const p2 = join(root, '.qqbot', 'tts', 'preview', name);
-        if (existsSync(p2)) p = p2;
+      const safe = CHAT_VOICE.voice + '_locked';
+      const name = String(u.searchParams.get('name') || '');
+      if (voiceQ ? voiceQ!==CHAT_VOICE.voice : name!==safe+'.mp3') {
+        res.writeHead(404); res.end('not found'); return;
       }
+      const file = join(root,'.qqbot','tts','preview',voiceQ ? 'smp_'+safe+'__'+CHAT_VOICE.model+'.mp3' : name);
+      const p = existsSync(file) ? file : '';
       if (!p) { res.writeHead(404); res.end('not found'); return; }
       const buf = readFileSync(p);
       res.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': String(buf.length), 'cache-control': 'no-store' });
@@ -4602,12 +4627,7 @@ function editPrompt(id){
   //   面板就能做成"开关 + 下拉"，不用记事本。
   const EXT_CFG_FILES = { local: 'local-llm-config.json', voice: 'voice-config.json', memory: 'memory-config.json' };
 
-  const EXT_VOICES = [
-    ['zh-CN-XiaoxiaoNeural', '晓晓 · 女 · 温柔 · edge 在线 · 0MB'],
-    ['zh-CN-XiaoyiNeural', '小艺 · 女 · 活泼 · edge 在线 · 0MB'],
-    ['zh-CN-XiaochenNeural', '晓辰 · 女 · 慵懒 · edge 在线 · 0MB'],
-    ['zh-CN-YunjianNeural', '云健 · 男 · 沉稳/硬气 · edge 在线 · 0MB'],
-  ];
+  const EXT_VOICES = [['xiaolan_vox','小蓝 · 群聊默认']];
 
   // [qqbot-mod] chat-local-only：没有活跃会话时，至少把"本地代答说过的话"拿出来
 function chatLocalOnlyItems(bot, scope, peerId, limit) {
@@ -5582,7 +5602,10 @@ function extCfgPath(root, which) {
         const vm = {};
         for (const c of (prof.curated || [])) vm[c.voice] = { label: c.label || '', hint: c.hint || '' };
         for (const [k, v] of Object.entries(prof.voices || {})) vm[k] = Object.assign({ label: '', hint: '' }, vm[k] || {}, { backend: (v && v.backend) || '' });
-        payload.voiceMap = vm;
+        Object.assign(payload.config, CHAT_VOICE, {voiceProfiles:{}});
+        payload.voiceMap = {xiaolan_vox:vm.xiaolan_vox};
+        payload.localTts.up = !!payload.localTts.up && payload.localTts.voices.includes(CHAT_VOICE.voice);
+        payload.localTts.voices = [CHAT_VOICE.voice];
         const tiers = (payload.localTts && payload.localTts.tiers) || {};
         const usable = (payload.localTts && payload.localTts.usable) || {};
         payload.localTts.labeled = (payload.localTts.voices || []).map((id) => {
@@ -5623,6 +5646,10 @@ function extCfgPath(root, which) {
       const p = extCfgPath(root, which);
       if (!p) return writeJson(res, 400, { ok: false, error: '找不到数据目录' });
       const cur = readExtCfg(p);
+      if (which==='voice') {
+        if (Object.entries(CHAT_VOICE).some(([k,v])=>patch[k] && patch[k]!==v)) return writeJson(res,400,{ok:false,error:'只保留群聊默认音色'});
+        Object.assign(patch,CHAT_VOICE,{voiceProfiles:{}});
+      }
       const next = Object.assign({}, cur, patch);
       // 这几个键永远不让空串覆盖成 ""：留空=用内置默认
       for (const k of ['systemPrompt', 'model', 'voice', 'baseUrl']) {
@@ -5956,7 +5983,37 @@ function extCfgPath(root, which) {
         sfx: !(opsCfg.sfx && opsCfg.sfx.enabled === false),
         resolved: plan,
       };
-      return writeJson(res, 200, { ok: true, root, account, jobs, records, drafts, options });
+      let commentAuto = null;
+      let douyinAuto = null;
+      try {
+        const envAllow = String(process.env.QQBOT_ALLOW_PUBLIC_REPLY || '').trim() === '1';
+        const cr = opsCfg.commentReply || {};
+        const patrolStatus = id => {
+          try {return JSON.parse(readFileSync(join(root,'data','comment-watch',id+'.json'),'utf8'));}
+          catch {return null;}
+        };
+        commentAuto = {
+          patrol: patrolStatus('bili'),
+          enabled: cr.enabled !== false,
+          auto: cr.auto === true,
+          autoAck: cr.autoAck === true,
+          via: cr.via === 'cloud' ? 'cloud' : 'local',
+          maxReply: Number(cr.maxReply) || 3,
+          limit: Number(cr.limit) || 10,
+          envAllow,
+        };
+        const dp = opsCfg.douyinPatrol || {};
+        douyinAuto = {
+          patrol: patrolStatus('douyin'),
+          enabled: dp.enabled === true,
+          auto: dp.auto === true,
+          autoAck: dp.autoAck === true,
+          via: dp.via === 'cloud' ? 'cloud' : 'local',
+          maxNew: Number(dp.maxNew) || 3,
+          envAllow,
+        };
+      } catch { /* 配置坏了就按 null 回 */ }
+      return writeJson(res, 200, { ok: true, root, account, jobs, records, drafts, options, commentAuto, douyinAuto });
     } catch (e) {
       return writeJson(res, 200, { ok: false, error: String((e && e.message) || e), jobs: [], records: [], drafts: [] });
     }
@@ -6086,7 +6143,7 @@ function extCfgPath(root, which) {
         try { secret = lib.readSecret(root) || {}; } catch { }
         lib
           .planAndRender(root, cfg, { jobId, topic, panels, orientation, scriptJson, secret,
-            dubbing: ['gsv', 'breeze', 'index'].includes(String(body.dubbing || '').toLowerCase()) ? String(body.dubbing).toLowerCase() : '' })
+            dubbing: 'voxcpm' })
           .then((x) => {
             lib.appendRecord(root, {
               type: 'plan',
@@ -6179,6 +6236,32 @@ function extCfgPath(root, which) {
         lib.appendRecord(root, { type: 'delete', jobId, at: Date.now() });
         rmSync(job.dir, { recursive: true, force: true });
         r = { ok: true, msg: '已删除 ' + jobId };
+      } else if (action === 'comment-access-check') {
+        const CW = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'comment-watch.mjs').split(String.fromCharCode(92)).join('/'));
+        r = await CW.checkAccess(root,body.platform==='bili'?'bili':'douyin');
+      } else if (action === 'comment-auto-config') {
+        // 2026-12-26 创作台「自动回复评论」开关：按平台只改对应配置，不动 bili-ops 其他自动化
+        const platform = body.platform === 'douyin' ? 'douyin' : 'bili';
+        const next = JSON.parse(JSON.stringify(cfg || {}));
+        const enabled = body.enabled === true;
+        const auto = enabled && body.auto !== false;
+        const via = body.via === 'cloud' ? 'cloud' : 'local';
+        const envAllow = String(process.env.QQBOT_ALLOW_PUBLIC_REPLY || '').trim() === '1';
+        if (platform === 'douyin') {
+          const cur = next.douyinPatrol || {};
+          next.douyinPatrol = { ...cur, enabled, auto, autoAck: auto, via, maxNew: Number(cur.maxNew) || 3 };
+          const saved = lib.saveOpsConfig(root, next);
+          r = saved
+            ? { ok: true, platform, douyinAuto: { enabled, auto, autoAck: auto, via, maxNew: Number(cur.maxNew) || 3, envAllow } }
+            : { ok: false, error: '保存抖音自动回复设置失败' };
+        } else {
+          const cur = next.commentReply || {};
+          next.commentReply = { ...cur, enabled, auto, autoAck: auto, via };
+          const saved = lib.saveOpsConfig(root, next);
+          r = saved
+            ? { ok: true, platform, commentAuto: { enabled, auto, autoAck: auto, via, maxReply: Number(cur.maxReply) || 3, limit: Number(cur.limit) || 10, envAllow } }
+            : { ok: false, error: '保存 B 站自动回复设置失败' };
+        }
       } else if (action === 'comment-watch') {
         // [qqbot-mod] 2026-10-28 评论巡检：auto=true 直接回复 B 站评论（拟人间隔，可能要 1~3 分钟）
         // [qqbot-mod] pull-sort 2026-10-28：排序（最新/热度）+ 时间窗（只捞新评论，利于抢前排）+ 楼中楼开关
@@ -6316,8 +6399,7 @@ function extCfgPath(root, which) {
           job.llm = 'draft-topic';   // 半截任务：renderJob 会自动 writeScript 补分镜
         }
         job.orientation = body.orientation === 'horizontal' ? 'horizontal' : 'vertical';
-        if (['gsv', 'breeze', 'index'].includes(String(body.dubbing || '').toLowerCase())) job.dubbing = String(body.dubbing).toLowerCase();
-        else if (!script) job.dubbing = 'breeze';   // 从草稿选题转的任务默认 breeze（离线、效果稳）
+        job.dubbing = 'voxcpm';
         lib.saveJob(job);
         lib.updateJob(root, job.id, { status: 'rendering', stage: 'render' });
         const job2 = lib.getJob(root, job.id);
@@ -6342,13 +6424,7 @@ function extCfgPath(root, which) {
         if (job.status === 'rendering') return writeJson(res, 200, { ok: false, error: '正在渲染中，别急' });
         if (job.status === 'awaiting_review') return writeJson(res, 200, { ok: false, error: '已在待审核，直接投稿即可' });
         if (job.published && job.published.bvid) return writeJson(res, 200, { ok: false, error: '这条已经发布过了（' + job.published.bvid + '）' });
-        // [qqbot-mod] dubbing-hint 2026-10-29：旧任务没记 dubbing（当年全落 gsv）——重试前
-        //   从选题/简介里补识别一次，主人指定过 Index/Breeze 的任务重试就用对引擎。
-        if (!job.dubbing) {
-          const dub = lib.detectDubbing(job.topic, job.title, job.desc);
-          if (dub) lib.updateJob(root, jobId, { dubbing: dub });
-        }
-        lib.updateJob(root, jobId, { status: 'rendering', stage: 'render', error: '', updatedAt: Date.now() });
+        lib.updateJob(root, jobId, { dubbing:'voxcpm', status: 'rendering', stage: 'render', error: '', updatedAt: Date.now() });
         const job2 = lib.getJob(root, jobId);
         lib
           .renderJob(job2, cfg, { dataRoot: root })

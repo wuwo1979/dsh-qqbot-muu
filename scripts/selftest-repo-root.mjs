@@ -123,6 +123,18 @@ console.log('\n[2] 探测语义（在临时假仓库里真跑，不碰真实路�
     const r1 = await load()
     ok('无 env：从 c 层深处上溯到假仓库根', norm(r1) === norm(fake), `拿到 ${r1}`)
 
+    const real = join(tmp,'真实仓库')
+    mkdirSync(join(real,'dshqqbot'),{recursive:true})
+    writeFileSync(join(real,'package.json'),'{}')
+    mkdirSync(join(fake,'config'),{recursive:true})
+    const marker=join(fake,'config','repo-root.json')
+    writeFileSync(marker,JSON.stringify({root:real}))
+    ok('安装副本优先走有效仓库指针', norm(await load())===norm(real))
+    process.env.QQBOT_ROOT=fake
+    ok('显式环境变量优先于仓库指针',norm(await load())===norm(fake))
+    clearEnv()
+    writeFileSync(marker,'{broken')
+    ok('坏指针回退本包',norm(await load())===norm(fake))
     process.env.QQBOT_ROOT = fake
     ok('QQBOT_ROOT 生效', norm(await load()) === norm(fake))
 

@@ -317,7 +317,7 @@ export function makeExtCaps(deps) {
                         makeMessage: createUserMessage,
                         logger,
                     });
-                    if (r === 'no-followup')
+                    if (r === 'overloaded' || r === 'no-key' || r === 'no-followup')
                         return false;
                     return true;
                 }

@@ -34,7 +34,7 @@ export const inputSchema = {
   draftId: { type: 'string', description: '文稿草稿 id（draft get/del/submit；comment 里是评论草稿 id）' },
   draftTitle: { type: 'string', description: '文稿草稿标题（draft save，可省略自动取首句）' },
   draftText: { type: 'string', description: '文稿草稿内容（draft save）：灵感几句话或整篇分镜文案都行' },
-  dubbing: { type: 'string', enum: ['gsv', 'breeze', 'index'], description: '本任务的配音引擎（plan/comments_video 可选）：gsv=快（默认）、breeze=自然较慢、index=情感最足最慢；离线出片推荐 breeze/index' },
+
   pullSort: { type: 'string', enum: ['latest', 'hot'], description: '拉评论排序：latest=按时间（默认，利于抢前排）、hot=按热度' },
   maxAgeHours: { type: 'number', description: '拉评论时间窗（小时）：只看最近 N 小时的评论，0=不限；定向捞新评论抢占前排' },
   topic: { type: 'string', description: '视频选题（plan）' },
@@ -246,14 +246,7 @@ export async function run(args = {}, env = {}) {
       job.desc = s.desc;
       job.tags = s.tags;
       job.llm = s.llm;
-      // [qqbot-mod] 2026-10-28：任务级配音引擎 —— 离线出片选 breeze/index（慢但效果好，
-      //   不抢答）；聊天短片默认 gsv。renderJob 里会覆盖全局 voice-config。
-      // [qqbot-mod] 2026-10-29：主人常把「用 IndexTTS/Breeze」写在选题正文里而模型忘传参，
-      //   所以显式参数之外再扫 topic/scriptJson 提及做兑底（detectDubbing）。
-      const dub = ['gsv', 'breeze', 'index'].includes(String(args.dubbing || '').toLowerCase())
-        ? String(args.dubbing).toLowerCase()
-        : Ops.detectDubbing(topic, args.scriptJson);
-      if (dub) job.dubbing = dub;
+      job.dubbing = 'voxcpm';
       // 竖屏 / 横屏：默认横屏；主人说"发 B 站/竖屏"时走 1080×1920
       job.orientation = String(args.orientation || '').toLowerCase() === 'vertical' ? 'vertical' : 'horizontal';
       job.panels = s.panels.map((p) => ({ narration: p.narration, imagePrompt: p.imagePrompt }));
@@ -350,10 +343,7 @@ export async function run(args = {}, env = {}) {
 
       const job = Ops.newJob(dataRoot, { topic: '评论区：' + v.video.title, style: args.style || 'default' });
       job.title = (String(args.title || '').trim() || `读了《${String(v.video.title).slice(0, 24)}》的评论区`).slice(0, 80);
-      const dubC = ['gsv', 'breeze', 'index'].includes(String(args.dubbing || '').toLowerCase())
-        ? String(args.dubbing).toLowerCase()
-        : Ops.detectDubbing(args.intro, args.outro, args.title);
-      if (dubC) job.dubbing = dubC;
+      job.dubbing = 'voxcpm';
       job.desc = String(args.desc || '').trim() ||
         `读评论区：《${v.video.title}》热评 ${panels.length - 2} 条。原视频：${v.video.bvid}`;
       job.tags = String(args.tags || '').trim()
@@ -464,7 +454,7 @@ export async function run(args = {}, env = {}) {
           action: 'plan',
           topic: script ? String(script.title || d.title) : `${d.title}。${d.text.replace(/\s+/g, ' ').slice(0, 180)}`,
           ...(script ? { scriptJson: script } : {}),
-          ...(args.dubbing ? {} : { dubbing: 'breeze' }),   // 从草稿转的任务默认 breeze（离线、效果稳），主人指定了就听主人的
+          dubbing: 'voxcpm',
         };
         const r = await run(sub, env);
         if (r && r.ok && r.jobId) {
@@ -515,8 +505,9 @@ export async function run(args = {}, env = {}) {
       if (np) return np;
       if (!args.jobId) return { ok: false, error: '缺少 jobId' };
       const r = await Ops.approveJob(dataRoot, args.jobId, cfg);
-      if (!r.ok) return { ok: false, error: r.error, jobId: args.jobId, fallback: r.fallback, dir: r.dir, msg: `发布失败：${r.error}` };
-      return { ...r, msg: r.mode === 'manual' ? r.msg : `已审核并投稿成功：${r.bvid ? 'BV' + r.bvid : ''}` };
+      if (!r.ok) return { ok: false, error: r.error, code: r.code, jobId: args.jobId, taskId: r.taskId, phase: r.phase, status: r.status, needsQuery: r.needsQuery === true, msg: `未完成：${r.error}` };
+      // msg 由 publish-center 按结构化阶段生成；已接收回执不等于已公开，绝不在这里升级成「投稿成功」。
+      return { ...r, msg: r.msg || (r.mode === 'manual' ? '只准备了成片包，未投递' : '已提交，尚未确认公开') };
     }
 
     case 'reject': {

@@ -272,6 +272,8 @@ function pet(argv) {
 // 只读约定：全部分组都不发真实消息、不登录、不冷启模型；假后端只监听 127.0.0.1 随机端口。
 const SUITES = [
   // core
+  { file: 'selftest-strata-control.mjs', group: 'core', note: '浮窗 Strata 卸载回读、暂停与恢复' },
+  { file: 'selftest-busy-merge.mjs', group: 'core', note: '长任务多次超时保留同批，合并回复后整批确认' },
   { file: 'selftest-queue-meme.mjs',           group: 'core',    note: '排队/去重/合并/梗信号/风格/违禁词' },
   { file: 'selftest-safety.mjs',               group: 'core',    note: '伤人话识别与出站闸' },
   { file: 'selftest-relationship-review.mjs',  group: 'core',    note: '称呼、关系断言、行为指派及中性改写' },
@@ -499,6 +501,13 @@ const SUITES = [
   { file: 'selftest-hot-tree.mjs', group: 'core', note: '二级依赖十连更新与失败保留' },
   { file: 'selftest-care-dock.mjs', group: 'core', note: '特别关心名单读写及星标' },
   { file: 'selftest-v23.mjs',                 group: 'core',    note: 'v23 发布阻断：摘要消费写失败/并发领取；承接状态写失败不报完整成功与侧车一次恢复；附件唯一隔离/超限不拉取/流式限额' },
+  { file: 'selftest-chat-voice-lock.mjs', group: 'local', note:'旧配置、群语音和主动语音的严格音色限制' },
+  { file: 'selftest-douyin-upload.mjs', group: 'core', note:'抖音空白页上传与群聊音色限制' },
+  { file:'selftest-resource-inbound.mjs', group:'core', note:'模拟 2GB 下真实入站至回合结束' },
+  { file: 'selftest-resource-guard.mjs', group:'core', note:'浮窗开关、过载救援、进程外卡死恢复与冷却' },
+  { file: 'selftest-low-resource.mjs', group:'core', note:'低配用户入站、附件和跨会话模型并发' },
+  { file: 'selftest-comment-watch.mjs', group: 'core', note: '双平台评论归属、去重、配额和登录失效' },
+  { file: 'selftest-publish-center.mjs',      group: 'core',    note: 'v24 双平台投稿隔离夹具：唯一母版/清单、账号与授权绑定、提交意图/未知只查、并发防重、旧稿迁移、抖音授权发布' },
   { file: 'selftest-interview-data-v20.mjs',   group: 'core',    note: '面试资料 v20 P0：增量合并/空题组隔离/快照占位/资料冲突与显式选择/评分表配套' },
   { file: 'selftest-v19-companion.mjs',        group: 'core',    note: 'v19/v20 陪伴素材统一解析/远程白名单/手机自检与证据回传' },
   { file: 'selftest-scenario-share.mjs',       group: 'core',    note: 'C 分享链接不得算本地路径（https 的 s:// 被当盘符）' },

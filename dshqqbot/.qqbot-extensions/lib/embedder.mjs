@@ -21,7 +21,9 @@ export const EMBED_DEFAULTS = {
   embeddingModel: 'local',
   stickerEmbeddingModel: '',
   ollamaBase: 'http://127.0.0.1:11434',
-  timeoutMs: 90000,
+  // 2026-12-26：Ollama embed 模型冷启动实测可达 15~40s；原来配置 20s 会在冷启动边界 abort，
+  //   会话召回直接退化成词频。下限 60s，热起来后单次约 0.8s。
+  timeoutMs: 60000,
   batch: 16,
 };
 
@@ -59,6 +61,7 @@ export function loadRetrieval(dataRoot) {
     ...r,
     embeddingModel: String(r.embeddingModel || EMBED_DEFAULTS.embeddingModel),
     stickerEmbeddingModel: String(r.stickerEmbeddingModel || r.embeddingModel || EMBED_DEFAULTS.embeddingModel),
+    timeoutMs: Math.max(60000, Number(r.timeoutMs) || EMBED_DEFAULTS.timeoutMs),
   };
 }
 
@@ -91,6 +94,8 @@ function getLocal() {
 
 // ── Ollama ──────────────────────────────────────────────────────────────
 const _ollamaWarned = new Set();
+// 失败冷却：Ollama 超时/断连后 60s 内直接走本地/词频，避免每条消息都卡 20s 再退化
+let _ollamaStallUntil = 0;
 
 async function ollamaEmbed(base, model, input, timeoutMs) {
   const url = String(base || EMBED_DEFAULTS.ollamaBase).replace(/\/+$/, '') + '/api/embed';
@@ -156,16 +161,20 @@ export async function embedTexts(dataRoot, texts, { role = 'memory', kind = 'pas
   const raw = role === 'sticker' ? c.stickerEmbeddingModel : c.embeddingModel;
   const model = modelTagOf(raw);
 
-  if (model.startsWith('ollama:')) {
+  if (model.startsWith('ollama:') && Date.now() >= _ollamaStallUntil) {
     const name = model.slice('ollama:'.length);
     try {
       const vecs = await ollamaEmbed(c.ollamaBase, name, list, c.timeoutMs);
       if (vecs.length === list.length && Array.isArray(vecs[0])) {
+        _ollamaStallUntil = 0;
         return { vecs, model, mode: 'ollama', error: '' };
       }
       throw new Error('返回数量不匹配');
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      if (/abort|timeout|fetch failed|ECONNREFUSED|ECONNRESET|socket/i.test(msg)) {
+        _ollamaStallUntil = Date.now() + 60000;
+      }
       if (!_ollamaWarned.has(model)) {
         _ollamaWarned.add(model);
         try { console.warn(`[embedder] ${model} 不可用，临时回退本地/词频：${msg}`); } catch { /* ignore */ }
@@ -240,4 +249,49 @@ export async function health(dataRoot) {
   return out;
 }
 
-export default { embedTexts, rankItems, loadRetrieval, modelTagOf, pluginDir, health };
+const KNOWN_DIMS = {
+  'onnx:bge-small-zh': 512,
+  'ollama:nomic-embed-text': 768,
+  'ollama:bge-m3': 1024,
+  'ollama:mxbai-embed-large': 1024,
+  'ollama:all-minilm': 384,
+};
+
+/**
+ * 2026-12-26：浮窗记忆页专用「轻量状态」——只查配置 + Ollama /api/tags（短超时），
+ * 绝不现场跑向量探测。原 GET 顺序 await 两次 embed（冷启动 20s×3），浏览器 12s 超时
+ * 直接拿不到 JSON，页面就报「接口没有返回」。
+ */
+export async function quickStatus(dataRoot, timeoutMs = 1500) {
+  const c = loadRetrieval(dataRoot);
+  const ollamaModels = [];
+  try {
+    const res = await fetch(String(c.ollamaBase).replace(/\/+$/, '') + '/api/tags', { signal: AbortSignal.timeout(Math.max(300, Number(timeoutMs) || 1500)) });
+    if (res.ok) {
+      const j = await res.json();
+      for (const m of (Array.isArray(j?.models) ? j.models : [])) {
+        const n = String(m?.name || '').trim();
+        if (n) ollamaModels.push(n);
+      }
+    }
+  } catch { /* Ollama 没开就按未就绪展示 */ }
+  const tag = modelTagOf(c.embeddingModel);
+  const isOllama = tag.startsWith('ollama:');
+  const wanted = tag.slice('ollama:'.length).replace(/:latest$/, '');
+  const found = !isOllama || ollamaModels.some((n) => n.replace(/:latest$/, '') === wanted);
+  const dim = KNOWN_DIMS[tag] || KNOWN_DIMS[tag.replace(/:latest$/, '')] || 0;
+  let error = '';
+  if (isOllama && !found) error = ollamaModels.length ? `Ollama 里没有 ${wanted}，召回暂退词频/本地` : 'Ollama 未就绪，召回暂退词频/本地';
+  const embedder = { model: tag, mode: isOllama ? 'ollama' : 'local', dim, available: found, error };
+  const health = {
+    ok: true,
+    local: { available: false, model: 'onnx:bge-small-zh' },
+    retrieval: c,
+    embedding: { model: tag, mode: embedder.mode, error, available: found },
+    sticker: null,
+    ollamaModels,
+  };
+  return { embedder, health };
+}
+
+export default { embedTexts, rankItems, loadRetrieval, modelTagOf, pluginDir, health, quickStatus };

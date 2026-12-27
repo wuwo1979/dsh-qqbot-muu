@@ -1,3 +1,4 @@
+import { chatVoice } from '../lib/tts-core.mjs';
 /**
  * tts-voice.mjs — 出站语音：把小蓝的某几句回复变成真·语音条
  *
@@ -173,10 +174,10 @@ function shouldSpeak(ctx, text, cfg, scopeKey, forced) {
 function ttsOpts(cfg, dataRoot) {
   return {
     dataRoot,
-    voice: cfg.voice,
-    provider: cfg.provider || 'edge',
+    ...chatVoice,
+    speed: cfg.speed,
     endpoint: cfg.endpoint || '',
-    model: cfg.model || '',
+
     rate: cfg.rate,
     pitch: cfg.pitch,
     rateJitter: num(cfg.rateJitter, 4),

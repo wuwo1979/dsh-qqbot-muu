@@ -20,6 +20,15 @@
  *
  * dsh 里填一个固定地址：http://127.0.0.1:8081/v1（模型名从下拉框里选）。
  */
+import { homedir } from 'node:os';
+function pausedStrata(entry) {
+  return (Number(entry?.port)===8180 || /strata/i.test(entry?.start||'')) && existsSync(join(homedir(),'.qqbot-strata-paused'));
+}
+function rejectPaused(entry,res) {
+  if (!pausedStrata(entry)) return false;
+  res.writeHead(503,{'content-type':'application/json'});
+  res.end(JSON.stringify({ok:false,error:'strata_manually_paused'})); return true;
+}
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
@@ -292,6 +301,7 @@ function vramHold() {
 
 /** 拉起某个模型；并发请求共用同一份等待 */
 function wake(entry) {
+  if (pausedStrata(entry)) return Promise.resolve(false);
   if (starting.has(entry.id)) return starting.get(entry.id);
   const held = vramHold();
   if (held) {
@@ -320,6 +330,7 @@ function wake(entry) {
         }
       } catch { /* TTS 没起就不管 */ }
     }
+    if (pausedStrata(entry)) return false;
     const cmd = entry.start.replace(/\{context\}/g, entry.context);
     log(`[${entry.id}] ${entry.port} 不在，拉起：${cmd}`);
     let launchFailed = false;
@@ -553,6 +564,7 @@ const server = http.createServer((req, res) => {
           port: entry.port,
           context: entry.context,
           up,
+          paused: pausedStrata(entry),
           state: up ? 'ready' : warming ? 'warming' : 'cold',
           etaMs,
           lastBootMs: b?.lastMs || null,
@@ -586,6 +598,7 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ ok: false, error: 'no_model' }));
         return;
       }
+      if (rejectPaused(entry,res)) return;
       const up = await probe(entry.port);
       // 已经就绪：刷新 lastUse = 「人还在这里用」，不让它 30 分钟一到就卸掉。
       // 注意这不等于常驻：预热门只在「前台是 WorkBuddy 且 60s 内有键鼠输入」时才调这里，
@@ -659,6 +672,7 @@ const server = http.createServer((req, res) => {
       } catch { /* 非 JSON / 流式体，用默认模型 */ }
     }
 
+    if (rejectPaused(entry,res)) return;
     // 端口活着 ≠ 上面就是我们想要的那个模型：同一端口只能驻一个模型，
     // 请求换了模型就得先把旧 model 停掉再拉新的（否则上游会回 404 unknown model）。
     const ids = await upstreamModels(entry.port);

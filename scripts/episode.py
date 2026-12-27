@@ -10,7 +10,7 @@
   images   每镜出 1 张底图（ComfyUI / FLUX.1-schnell，固定 seed）
   enhance  每张图过 media-enhance（去噪 + 局部对比 + 锐化 + 2x）
   tts      每句旁白过 LocalAI /tts（VoxCPM2，默认音色）
-  clips    每镜做「缓慢推拉」动态片段（ffmpeg zoompan），并把配音压进该镜时长
+  clips    每镜做「缓慢推拉」动态片段（亚像素运镜），并把配音压进该镜时长
   final    拼接 + 烧字幕 + 响度归一 + 首尾淡入淡出
 
 用法:
@@ -31,7 +31,10 @@ import sys
 import time
 import urllib.request
 
-CREATE_NO_WINDOW = 0x08000000
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import episode_media as media
 
 
 def _resolve_root():
@@ -41,6 +44,8 @@ def _resolve_root():
         v = (os.environ.get(k) or "").strip()
         if v:
             cands.append(os.path.abspath(v))
+    hint = media.project_hint(here)
+    if hint: cands.append(hint)
     d = here
     for _ in range(8):
         cands.append(d)
@@ -155,6 +160,8 @@ def http_post(path, body, timeout=900, raw=False):
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read()
+        if path == "/tts/clone" and "seed" in body and r.headers.get("X-TTS-Seed") != str(body["seed"]):
+            log("当前语音服务未确认随机种子，请更新并重启 LocalAI 和 TTS worker")
         return data if raw else json.loads(data.decode("utf-8", "replace"))
 
 
@@ -261,25 +268,7 @@ def step_enhance(story, work, force=False):
 
 
 def ensure_voice_ref(story, work):
-    """固定一条参考音，用 clone 模式配音。
-
-    为什么必须这样：VoxCPM2 没有 speaker id，/tts 是「按文字描述现场生成音色」，
-    每调一次音色都会漂（主人听出来的「前后不一致」）。clone 模式把参考音的音色锁住。
-    """
-    vdir = os.path.join(work, "voices")
-    os.makedirs(vdir, exist_ok=True)
-    voice = story.get("voice") or "zh_female"
-    ref = os.path.join(vdir, "_ref-%s.wav" % re.sub(r"[^A-Za-z0-9_-]", "", voice))
-    text = story.get("voice_ref_text") or "今天风不大，我把桌子挪到了窗边。"
-    if os.path.exists(ref) and os.path.getsize(ref) > 1024:
-        return ref, text
-    body = {"text": text, "format": "wav", "speed": 1.0,
-            "voice": voice}
-    raw = http_post("/tts", body, timeout=1800, raw=True)
-    with open(ref, "wb") as f:
-        f.write(raw)
-    log("voice ref 已生成 %.2fs（%d KB）" % (probe_dur(ref), len(raw) // 1024))
-    return ref, text
+    return media.narration_ref(os.path.join(ROOT,'out','episodes','_shared'))
 
 
 def step_tts(story, work, force=False):
@@ -287,17 +276,24 @@ def step_tts(story, work, force=False):
     vdir = os.path.join(work, "voices")
     os.makedirs(vdir, exist_ok=True)
     ref, ref_text = ensure_voice_ref(story, work)
+    checker = media.voice_checker(ROOT,story,ref,log)
+    reference = media.file_hash(ref)
     for s in story["shots"]:
         dst = os.path.join(vdir, "line-%s.wav" % s["id"])
         raw_path = os.path.join(vdir, "line-%s.raw.wav" % s["id"])
-        if os.path.exists(dst) and not force:
+        if media.file_hash(ref)!=reference:
+            raise RuntimeError("参考音发生变化，请重新配音")
+        params = media.voice_settings(story, reference)
+        key = media.signature(["voice-v3", bool(checker), story.get("voice_min_similarity",0.55), reference, ref_text, s["line"], params, story.get("speed")])
+        if not force and media.current(dst, key):
             out.append({"id": s["id"], "path": dst, "cached": True, "dur": round(probe_dur(dst), 2)})
             log("tts %s 已存在，跳过" % s["id"])
             continue
         t0 = time.time()
         body = {"text": s["line"], "format": "wav", "speed": story.get("speed") or 1.0,
-                "ref_audio_path": ref, "prompt_text": ref_text}
-        raw = http_post("/tts/clone", body, timeout=1800, raw=True)
+                "ref_audio_path": ref}
+        body.update(params)
+        raw,score,used_seed = media.take_voice(http_post,body,checker,story,vdir,"镜头 "+str(s["id"]),log)
         with open(raw_path, "wb") as f:
             f.write(raw)
         # 每句单独做响度归一：否则「同一段旁白里有的句子响、有的句子轻」
@@ -307,6 +303,7 @@ def step_tts(story, work, force=False):
         if not j.get("ok"):
             raise RuntimeError("配音归一失败 shot=%s: %s" % (s["id"], j.get("error")))
         d = probe_dur(dst)
+        media.remember(dst,key,reference=reference,seed=used_seed,similarity=score)
         out.append({"id": s["id"], "path": dst, "bytes": len(raw), "dur": round(d, 2),
                     "seconds": round(time.time() - t0, 1), "text": s["line"],
                     "loudness": [j.get("loudness_before"), j.get("loudness_after")],
@@ -314,26 +311,6 @@ def step_tts(story, work, force=False):
         log("tts %s -> %.2fs 音频，响度 %s -> %s LUFS"
             % (s["id"], d, j.get("loudness_before"), j.get("loudness_after")))
     return out
-
-
-def kb_filter(motion, frames, w, h):
-    """Ken Burns：先把图放大到 2x 目标再推拉，避免 zoompan 在 720p 上放大的糊。"""
-    pre_w, pre_h = w * 2, h * 2
-    if motion == "out":
-        z = "max(1.12-0.12*on/%d,1.0)" % frames
-        x, y = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
-    elif motion == "left":
-        z = "1.10"
-        x, y = "(iw-iw/zoom)*on/%d" % frames, "ih/2-(ih/zoom/2)"
-    elif motion == "right":
-        z = "1.10"
-        x, y = "(iw-iw/zoom)*(1-on/%d)" % frames, "ih/2-(ih/zoom/2)"
-    else:
-        z = "min(1.0+0.12*on/%d,1.12)" % frames
-        x, y = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
-    return ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-            "zoompan=z='%s':x='%s':y='%s':d=%d:s=%dx%d:fps=%d"
-            % (pre_w, pre_h, pre_w, pre_h, z, x, y, frames, w, h, 30))
 
 
 def step_clips(story, work, force=False, with_video=False, video_shot="04"):
@@ -367,7 +344,10 @@ def step_clips(story, work, force=False, with_video=False, video_shot="04"):
         adur = probe_dur(voice) if os.path.exists(voice) else 0.0
         dur = max(float(s.get("dur") or 5.0), round(adur + 0.7, 2))
         frames = int(round(dur * fps))
-        if os.path.exists(dst) and not force:
+        source = gen_video if gen_video and s["id"] == video_shot else img
+        key = media.signature(["motion-v2", w, h, fps, frames, s.get("motion","in")],
+                              [source]+([voice] if adur>0 else []))
+        if not force and media.current(dst,key):
             out.append({"id": s["id"], "path": dst, "cached": True, "dur": round(probe_dur(dst), 2),
                         "uses_gen_video": bool(gen_video and s["id"] == video_shot)})
             if gen_video and s["id"] == video_shot and video_meta:
@@ -383,12 +363,9 @@ def step_clips(story, work, force=False, with_video=False, video_shot="04"):
                   % (w, h, w, h, fps, dur))
             args = [FFMPEG, "-y", "-i", src, "-vf", vf, "-t", "%.2f" % dur,
                     "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-an", dst]
+            r = run(args, 900)
         else:
-            args = [FFMPEG, "-y", "-loop", "1", "-framerate", str(fps), "-i", img,
-                    "-t", "%.2f" % dur, "-vf", kb_filter(s.get("motion", "in"), frames, w, h),
-                    "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
-                    "-an", dst]
-        r = run(args, 900)
+            r = media.render(FFMPEG, img, dst, s.get("motion","in"), frames, w, h, fps)
         if r["rc"] != 0:
             raise RuntimeError("片段生成失败 shot=%s: %s" % (s["id"], r["stderr_tail"]))
         # 配音压进该镜：先补静音到整镜时长，再与视频合流
@@ -407,6 +384,7 @@ def step_clips(story, work, force=False, with_video=False, video_shot="04"):
         if r2["rc"] != 0:
             raise RuntimeError("音轨合成失败 shot=%s: %s" % (s["id"], r2["stderr_tail"]))
         os.replace(mix, dst)
+        media.remember(dst,key)
         out.append({"id": s["id"], "path": dst, "dur": round(probe_dur(dst), 2),
                     "audio_dur": round(adur, 2), "uses_gen_video": bool(use_video), "call": r})
         if use_video and video_meta:
@@ -451,7 +429,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 def step_final(story, work, clips, force=False, bgm=""):
     final = os.path.join(work, "final.mp4")
-    if os.path.exists(final) and not force:
+    bgm_path = ""
+    for cand in ([bgm] if bgm else []) + [
+            os.path.join(ROOT, "data", "bili-ops", "bgm", "underwater.m4a")]:
+        if story.get("bgm_enabled", True) and cand and os.path.exists(cand):
+            bgm_path = cand
+            break
+    final_key = media.signature(["final-v2",story,None,[(c["id"],c["dur"],c.get("lines")) for c in clips]],
+                                [c["path"] for c in clips]+([bgm_path] if bgm_path else []))
+    if not force and media.current(final,final_key):
         log("final 已存在，跳过（要重做加 --force final）")
         return {"path": final, "cached": True, "dur": round(probe_dur(final), 2)}
     lst = os.path.join(work, "concat.txt")
@@ -465,12 +451,6 @@ def step_final(story, work, clips, force=False, bgm=""):
     ass, total = write_ass(story, work, clips)
     fade_out = max(0.0, total - 0.8)
     vf = "ass=subs.ass,fade=t=in:st=0:d=0.6,fade=t=out:st=%.2f:d=0.8" % fade_out
-    bgm_path = ""
-    for cand in ([bgm] if bgm else []) + [
-            os.path.join(ROOT, "data", "bili-ops", "bgm", "underwater.m4a")]:
-        if cand and os.path.exists(cand):
-            bgm_path = cand
-            break
     if bgm_path:
         # BGM 铺底：循环到片长、按 story.bgm_gain 抬到人声之下的垫底位（源曲很轻，
         # data/bili-ops/bgm/underwater 实测 mean -39dB、peak -30dB，所以要抬不要压）。
@@ -495,6 +475,7 @@ def step_final(story, work, clips, force=False, bgm=""):
     r2 = run(args, 1800, cwd=work)
     if r2["rc"] != 0:
         raise RuntimeError("终混失败: %s" % r2["stderr_tail"])
+    media.remember(final,final_key)
     return {"path": final, "cached": False, "dur": round(probe_dur(final), 2),
             "subs_seconds": total, "bgm": bgm_path, "call": r2}
 

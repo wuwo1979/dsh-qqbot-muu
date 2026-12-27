@@ -415,6 +415,8 @@ export const EditableConfigSchema = Schema.object({
     schedule: scheduleSchema,
     enableApprovals: Schema.boolean().default(false).description('QQ 远程审批: dsh 权限申请发到 QQ, 用 /approve CODE 放行(保存后对新请求生效)'),
     approvalTimeoutMs: Schema.number().default(120000).description('QQ 权限申请等待时长(ms), 超时自动拒绝'),
+    resourceGuard: Schema.boolean().default(true).description('低配服务器并发保护(默认开): 按 CPU/物理内存自动限定同时进行的模型回合/入站准备/附件下载数, 关=不限制并发'),
+    selfHeal: Schema.boolean().default(true).description('卡死自愈(默认开): 内存吃紧或事件循环长时间无响应时先取消卡住的回合, 仍不恢复则自动重启宿主; 关=不启用'),
     outboundMode: Schema.union(['adaptive', 'detail', 'active', 'passive', 'silent', 'nothink']).default('adaptive').description('出站模式: 适配主动(默认)=收到新消息后前5次带msg_id被动回复, 超出/无新消息自动转主动(保连发); 详细主动=与适配主动相同 + 额外把工具调用/工具结果也推到QQ(看进度用, 会更啰嗦); 被动=全程带回复id(连发受QQ上限); 完全不出站=思考但不发(静默); 完全不思考=QQ入站不唤醒LLM(仅记录, 仅设置页可配)'),
     botplayEvents: Schema.array(botplayEventSchema).default(DEMO_BOTPLAY_EVENTS).description('botplay 互动事件(dock🎮装配器编辑, 保存即热更; /botplay 触发发卡)'),
 });
@@ -577,6 +579,8 @@ const ConfigSchemaRaw = Schema.object({
     enableApprovals: Schema.boolean().default(false).description('通过 QQ 接收并处理 dsh 一次性权限申请(远程审批: 发起者用 /approve CODE 放行)'),
     approvalTimeoutMs: Schema.number().default(120000).description('QQ 权限申请超时(ms), 超时自动拒绝'),
     questionsMode: Schema.union(['async', 'blocking']).default('async').description('提问卡片怎么等答案: 后台(async, 默认)=卡片发出后工具立刻返回, 她能继续聊天/干活, 对方答完的答案会自动作为一条回执消息送回来(她忙就插进当前回合、空闲就唤醒她处理); 阻塞(blocking)=旧行为, 工具一直挂到对方作答或超时才继续(期间她动不了)'),
+    resourceGuard: Schema.boolean().default(true).description('低配服务器并发保护(默认开): 按 CPU/物理内存自动限定同时进行的模型回合/入站准备/附件下载数, 关=不限制并发; 可在浮窗「低配保护」页关闭'),
+    selfHeal: Schema.boolean().default(true).description('卡死自愈(默认开): 内存吃紧或事件循环长时间无响应时先取消卡住的回合, 仍不恢复则自动重启宿主(进程外 guardian 兜底); 可在浮窗「低配保护」页关闭'),
     outboundMode: Schema.union(['adaptive', 'detail', 'active', 'passive', 'silent', 'nothink']).default('adaptive').description('出站模式: 适配主动(默认)=收到新消息后前5次带msg_id被动回复, 超出/无新消息自动转主动(连发不受限); 详细主动=同适配主动 + 额外推送工具调用/工具结果到QQ(看进度, 消息更多); 被动=携带msg_id回复(连发受QQ回复同一消息上限); 完全不出站=思考但不发(静默); 完全不思考=QQ入站不唤醒LLM, 仅记录上下文(仅设置页可配, 防机器人自锁)'),
     botplayEvents: Schema.array(botplayEventSchema).default(DEMO_BOTPLAY_EVENTS).description('botplay 互动事件(装配器编辑; /botplay 触发发卡)'),
 });

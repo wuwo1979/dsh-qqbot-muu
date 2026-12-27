@@ -22,6 +22,7 @@ void runQrSetup;
 void persistCredentialsToProfile;
 import { setOutboundModeWriter } from './features/outbound-mode-switch.js';
 import { setLexicalFallback } from './features/local-embed.js';
+import { bindProtection } from './features/self-guard.js';
 // ⚠️ @deepseek-ai/dsh-settings 的"注册 Web 可视化设置"入口在 harness 各版本间有差异：
 //   - rc.2 及更早：模块顶层具名导出 installSettingsSection(ctx, ns, schema, entry, hooks)
 //   - alpha / 0.1.2 线：改为 ctx.settings 服务，方法 installSection(ctx, ns, schema, entry, hooks)
@@ -184,6 +185,14 @@ export async function apply(ctx, config) {
         Object.assign(resolvedConfig, mergeDeep(resolvedConfig, ownSettings));
         logger.info(`已加载插件自有设置(${Object.keys(ownSettings).length} 项): ${ownSettingsFile}`);
     }
+    // ── 低配服务器保护（默认开启，可在浮窗「低配保护」页关闭）──
+    //   resourceGuard: 进程级并发限制（按 CPU/内存自动定上限，关=不限制）；
+    //   selfHeal: 卡死自愈（内存/事件循环吃紧先取消回合，仍不恢复则自重启 + 进程外 guardian 兜底）。
+    //   两项都走插件自有设置热更新（qqbot/settings-changed），保存后无需重启。
+    const protection=bindProtection(ns,logger);
+    ctx.effect?.(()=>()=>protection.dispose());
+    const applyProtectionSettings=()=>protection.update(resolvedConfig);
+    applyProtectionSettings();
     // ── 2026-10-11 新增：settingsNs 冲突自检（判据与修法见 features/ns-guard.ts 顶部注释）──
     // ns 是"全局唯一"的设置槽名，而设置文件路径 {DSH_HOME}/qqbot-settings/<ns>.json 里**没有 profile 维度**：
     // 两个 profile 各挂一个实例却填了同一个 ns 时，两边共用一份文件 → 谁最后保存谁生效，凭据/preset/cwd
@@ -264,6 +273,7 @@ export async function apply(ctx, config) {
                 Object.assign(resolvedConfig, mergeDeep(resolvedConfig, next));
                 logger.info(`设置已热更新(${ns}): ${Object.keys(next).length} 项`);
                 setLexicalFallback((resolvedConfig.localModel?.lexicalFallback) === true); // 兜底开关热生效
+                applyProtectionSettings(); // 低配保护/自愈 开关热生效
                 // ★ 2026-10-12：**连接相关字段变了就拆旧建新**。
                 //   不加这步的话，下面的 tryStartGateway() 会被 `gatewayStarted` 守卫直接挡回
                 //   ⇒ 表现成"改了 appSecret/preset 却永远不重连，非得重启宿主"（主人 2026-10-12 实测反馈：
@@ -288,7 +298,7 @@ export async function apply(ctx, config) {
     // 用户层存 ~/.dsh/settings.yaml; 变更经 watch 原地覆盖 resolvedConfig 对应字段,
     // 下游消费点(middleware/inbound)每次读取 config → 热生效。settings 服务缺失则跳过(纯 yml 模式)。
     try {
-        await installLiveSettings(ctx, resolvedConfig, logger, ns);
+        await installLiveSettings(ctx, resolvedConfig, logger, ns, applyProtectionSettings, readOwnSettings);
     }
     catch (err) {
         logger.warn?.(`im-qqbot: settings 注册跳过: ${err instanceof Error ? err.message : String(err)}`);
@@ -380,9 +390,10 @@ export async function apply(ctx, config) {
     await tryStartGateway();
 }
 /** 把 settings 用户层合并进 live 运行时配置(原地字段替换; schema 解析值含默认, 可整体覆盖) */
-async function installLiveSettings(ctx, live, logger, nsOverride) {
+async function installLiveSettings(ctx, live, logger, nsOverride, applyProtectionSettings, readOwnSettings) {
     const ns = nsOverride || (live.settingsNs ?? '').trim() || 'im-qqbot';
     const entry = {
+        resourceGuard: live.resourceGuard, selfHeal: live.selfHeal,
         dataRoot: live.dataRoot,
         behavior: live.behavior,
         sticker: {
@@ -410,6 +421,12 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
             const next = source();
             if (!next)
                 return;
+            const saved=readOwnSettings();
+            for(const key of ['resourceGuard','selfHeal']) {
+                const value=saved[key] ?? next[key];
+                if(typeof value==='boolean')live[key]=value;
+            }
+            applyProtectionSettings();
             if (next.behavior)
                 live.behavior = next.behavior;
             if (next.sticker)

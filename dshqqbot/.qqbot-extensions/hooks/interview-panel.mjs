@@ -28,7 +28,7 @@ import * as core from '../lib/interview-core.mjs';
 import * as auth from '../lib/interview-auth.mjs';
 import * as media from '../lib/media-tools.mjs';
 import * as llm from '../lib/local-llm.mjs';
-import { synthesize } from '../lib/tts-core.mjs';
+import { synthesize, chatVoice } from '../lib/tts-core.mjs';
 import { toLocalFull } from '../lib/timefmt.mjs';
 import { createModuleGate } from '../lib/module-gate.mjs';
 import * as face from '../lib/face-core.mjs';
@@ -502,10 +502,8 @@ function ttsOpts(cfg, outDir) {
   return {
     dataRoot: DATA_ROOT,
     outDir,
-    provider: pick(ov.provider, vc.provider, 'edge'),
-    voice: pick(ov.voice, vc.voice, 'zh-CN-XiaoyiNeural'),
-    model: pick(ov.model, vc.model, ''),
-    endpoint: pick(ov.endpoint, vc.endpoint, ''),
+    ...chatVoice,
+    endpoint: pick(ov.endpoint, vc.endpoint, 'http://127.0.0.1:9881/v1/audio/speech'),
     speed,
     rate: vc.rate,
     pitch: vc.pitch,

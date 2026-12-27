@@ -1,3 +1,4 @@
+import {budget,prepFull,releaseTurn} from '../features/resource-budget.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dataRootOf } from './data-root.js';
 import { handleInbound } from '../transport/inbound.js';
@@ -46,8 +47,8 @@ function probeAgentIdle(agent, waitMs) {
     });
     const idle = Promise.resolve()
         .then(() => agent.whenIdle())
-        .then(() => true)
-        .catch(() => true);
+        .then(result => result !== false)
+        .catch(() => false);
     return Promise.race([idle, timeout]).finally(() => {
         if (timer)
             clearTimeout(timer);
@@ -458,9 +459,7 @@ function clearTimer(w) {
                         }
                         dbg(`flush 插话不可用(无 inject 能力) → 回落排队 key=${key} n=${pre.length}`);
                     }
-                    // 回合忙：本来"一直等到 turn/end"。2026-09-15 起加**超时兜底** ——
-                    //   卡死的回合会把该会话的消息通道永久堵住（主人实测"发完语音后消息全不进"），
-                    //   超过 BUSY_MAX_WAIT_MS 就强制放行（warn 留痕），宁可挤一点也不能哑掉。
+                    // 长工具任务可以跨越多个窗口，超时只检查空闲状态。
                     const since = w.busySince ?? (w.busySince = Date.now());
                     const waitedMs = Date.now() - since;
                     if (waitedMs < BUSY_MAX_WAIT_MS) {
@@ -477,13 +476,18 @@ function clearTimer(w) {
                     const idleNow = await probeAgentIdle(busyRec.agent, 300);
                     if (idleNow === true) {
                         busyRec.turnActive = false;
+                        releaseTurn(busyRec);
                         w.busySince = undefined;
                         logger.info(`[debounce] turnActive 卡住但 agent 已空闲（${Math.round(waitedMs / 1000)}s）→ 纠正标记并正常派发 key=${key} n=${pre.length}`);
                     }
                     else {
-                        logger.warn(`[debounce] 回合忙等超时(${Math.round(waitedMs / 1000)}s ≥ ${BUSY_MAX_WAIT_MS / 1000}s) → 合并强制放行 ` +
-                            `key=${key} n=${pre.length}（该会话的回合疑似卡死，消息不能一直堵着；宿主只会排一条）`);
-                        w.busySince = undefined; // 放行后复位，下一轮重新计时
+                        logger.warn(`[debounce] 宿主仍忙，保留窗口继续合并 n=${pre.length}`);
+                        w.busySince = Date.now();
+                        w.turnDeferred = true;
+                        clearTimer(w);
+                        w.timer = setTimeout(() => void flush(key, w), 800);
+                        w.timer.unref?.();
+                        return;
                     }
                     // 不 return —— 落到下面照常走冷却/派发链
                 }
@@ -510,6 +514,12 @@ function clearTimer(w) {
                     return; // 窗口保留, 不派发
                 }
             }
+        }
+        if (prepFull()) {
+            clearTimer(w);
+            w.timer = setTimeout(()=>void flush(key,w),1000);
+            w.timer.unref?.();
+            return;
         }
         clearTimer(w);
         if (windows.get(key) === w)
@@ -647,7 +657,7 @@ function clearTimer(w) {
                     };
                 }
                 logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
-                await handleInbound(curMsg, manager, config, logger, state);
+                await handleInbound(curMsg, manager, config, logger, {...state,resourceWindow:true});
             }
             else {
                 // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息
@@ -669,6 +679,7 @@ function clearTimer(w) {
                 };
                 logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
                 await handleInbound(merged, manager, config, logger, {
+                    resourceWindow:true,
                     aggregated: w.turnDeferred === true,
                     ...(w.quote ? { quote: w.quote } : {}),
                     ...(moodHint ? { qqMoodHint: moodHint } : {}),
@@ -679,6 +690,21 @@ function clearTimer(w) {
         }
         catch (err) {
             releaseDispatchedIds(batchIds);
+            // A group history lookup can yield between the precheck and submission.
+            if (err?.code==='QQBOT_BUSY') {
+                const current=windows.get(key) || w;
+                if (current!==w) {
+                    current.entries=entries.concat(current.entries).slice(-100);
+                    current.quoteByMsg=new Map([...(w.quoteByMsg || []),...(current.quoteByMsg || [])]);
+                    const ids=new Set(current.entries.map(e=>String(e.msg.messageId)));
+                    for (const id of current.quoteByMsg.keys()) if (!ids.has(id)) current.quoteByMsg.delete(id);
+                }
+                windows.set(key,current);
+                clearTimer(current);
+                current.timer=setTimeout(()=>void flush(key,current),1000);
+                current.timer.unref?.();
+                return;
+            }
             logger.error(`[debounce] flush 失败: ${err instanceof Error ? err.message : String(err)}`);
         }
     }
@@ -705,10 +731,12 @@ function clearTimer(w) {
             // 聚合启用 → 塞进同一窗口(标 wasMentioned 以绕过"无@冷却"推迟, 保证这批能派发)
             let w = windows.get(key);
             if (!w) {
+                if (windows.size>=budget.backlog*4) return false;
                 w = { entries: [], timer: null };
                 windows.set(key, w);
             }
             const ts = Date.now();
+            if (w.entries.length>=100) w.entries.splice(0,20);
             w.entries.push({ msg: fake, wasMentioned: opts?.wasMentioned !== false, ts });
             clearTimer(w);
             w.timer = setTimeout(() => void flush(key, w), silenceMs);
@@ -718,7 +746,9 @@ function clearTimer(w) {
             return true;
         }
         // 聚合未启用 → 退化: 立即唤醒一轮(不再聚合)
-        void handleInbound(fake, manager, config, logger, { mention: { wasMentioned: true } });
+        if (prepFull()) return false;
+        void handleInbound(fake, manager, config, logger, { mention: { wasMentioned: true } })
+            .catch(err=>logger.warn?.('[resource] 合成消息派发失败 '+String(err.code||'unknown')));
         logger.debug(`[debounce] 合成消息(聚合未启用) → handleInbound 立即唤醒: ${text.slice(0, 40)}`);
         return true;
     });
@@ -772,12 +802,17 @@ function clearTimer(w) {
             return next(); // 0=不停顿: 保持原链路立即派发
         let w = windows.get(key);
         if (!w) {
+            if (windows.size>=budget.backlog*4) {
+                logger.warn?.('[resource] 聚合窗口已满，交回 SDK 排队');
+                return next();
+            }
             w = { entries: [], timer: null };
             windows.set(key, w);
         }
         // 防御: 窗口保留等冷却期间可能持续进消息 → 超上限丢最老(只留最近 100 条)
         if (w.entries.length >= 100) {
-            w.entries.splice(0, w.entries.length - 80);
+            for (const removed of w.entries.splice(0, w.entries.length - 80))
+                w.quoteByMsg?.delete(String(removed.msg?.messageId ?? ''));
         }
         const ts = msgTs(msg);
         const arrivedAt = Date.now();

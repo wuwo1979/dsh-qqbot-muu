@@ -1,95 +1,68 @@
-/**
- * hooks/comment-watch.mjs — 评论巡检定时任务（2026-10-28 主人需求）
- *
- * 有人在我们视频下评论 → 回复；回复过的不二次回复。
- *   · B 站：auto=true 且 QQBOT_ALLOW_PUBLIC_REPLY=1 时直接回复；
- *     任一不满足都只出草稿。开关在 bili-ops-config.json 的 commentReply.auto（默认 false）。
- *   · 每 30 分钟巡检一次；单次最多回 maxReply 条；已回复的 rpid 记进
- *     {storage}/comment-replied.json —— 这是防二次回复的唯一判据。
- */
 import * as Ops from '../lib/bili-ops.mjs';
 import * as CW from '../lib/comment-watch.mjs';
+import {mkdirSync,writeFileSync,renameSync} from 'node:fs';
+import {join} from 'node:path';
 
-function dataRootOf() {
-  const env = String(process.env.QQBOT_MEMORY_DATA_ROOT || '').trim();
-  return env;
+function mode(cfg,id) {
+  const bili=id==='bili';
+  const x=(bili?cfg.commentReply:cfg.douyinPatrol)||{};
+  const ack=x.autoAck===true;
+  const enabled=(bili?x.enabled!==false:x.enabled===true) && (cfg.enabled!==false || ack);
+  const auto=enabled && x.auto===true && (ack || process.env.QQBOT_ALLOW_PUBLIC_REPLY==='1');
+  return {enabled,auto,via:x.via==='cloud'?'cloud':'local',limit:x.limit,
+    cap:Math.max(1,Math.min(5,Number(bili?x.maxReply:x.maxNew)||3))};
 }
 
-export async function run(env = {}) {
-  const logger = env.logger;
-  const dataRoot = String(env?.caps?.dataRoot || dataRootOf());
-  if (!dataRoot) { logger?.warn?.('[comment-watch] 拿不到 dataRoot，跳过'); return { skipped: 'no-data-root' }; }
-
-  let stopped = false;
-  let busy = false;
-  let lastRunAt = 0;
-  // [qqbot-mod] dy-patrol 2026-10-30：抖音巡检独立计时（默认关，主人明确「点运行再搞」）
-  let lastDyAt = 0;
-
-  async function tick() {
-    if (stopped || busy) return;
-    busy = true;
-    try {
-      const cfg = Ops.loadOpsConfig(dataRoot);
-      if (cfg.enabled === false) return;
-      const cr = cfg.commentReply || {};
-      if (cr.enabled === false) return;             // 总开关（默认开）
-      // 至少间隔 25 分钟（interval 30min，这里防手动触发后连跑）
-      if (Date.now() - lastRunAt < 25 * 60_000) return;
-      lastRunAt = Date.now();
-      // P0-1：默认只出草稿。真发需要「配置显式 auto=true」+「环境变量放行」双开关，
-      // 缺任何一项都降级为草稿（dry-run 断言：绝不会在默认部署下发出公开评论）。
-      const autoRequested = cr.auto === true;
-      const envAllow = String(process.env.QQBOT_ALLOW_PUBLIC_REPLY || '').trim() === '1';
-      const auto = autoRequested && envAllow;
-      if (autoRequested && !envAllow) {
-        logger?.warn?.('[comment-watch] commentReply.auto=true 但未设 QQBOT_ALLOW_PUBLIC_REPLY=1，本轮降级为草稿');
-      }
-      const r = await CW.biliCheck(dataRoot, {
-        auto,
-        maxReply: Number(cr.maxReply) || 3,
-        limit: Number(cr.limit) || 10,
-      });
-      if (r.ok && (r.replied > 0 || (r.results || []).length)) {
-        logger?.info?.(`[comment-watch] B站巡检：${r.videos} 个视频，新评论 ${(r.results || []).length} 条，已回复 ${r.replied} 条${auto ? '' : '（草稿）'}`);
-      }
-      // 抖音互动巡检：**默认关闭**；要开在 bili-ops-config.json 加
-      //   "douyinPatrol": { "enabled": true, "maxNew": 3 }  → 每 45 分钟一轮
-      // 想让她真的回（评论/@我），再加 "auto": true，并设环境变量 QQBOT_ALLOW_PUBLIC_REPLY=1，
-      // 与 B 站同一套双开关；缺任一项都只出草稿。
-      const dp = cfg.douyinPatrol || {};
-      if (dp.enabled === true && Date.now() - lastDyAt >= 45 * 60_000) {
-        lastDyAt = Date.now();
-        const dyAuto = dp.auto === true && String(process.env.QQBOT_ALLOW_PUBLIC_REPLY || '').trim() === '1';
-        if (dp.auto === true && !dyAuto) logger?.warn?.('[comment-watch] douyinPatrol.auto=true 但未设 QQBOT_ALLOW_PUBLIC_REPLY=1，本轮只出草稿');
-        for (const grp of ['2', '601']) {
-          const d = await CW.douyinPatrol(dataRoot, { group: grp, maxNew: Number(dp.maxNew) || 3, auto: dyAuto });
-          if (d.ok) {
-            logger?.info?.(`[comment-watch] 抖音巡检(${grp})：互动 ${d.checked} 条，新草稿 ${d.drafted} 条，真发 ${d.sent || 0} 条`);
-          }
-        }
-      }
-    } catch (e) {
-      logger?.warn?.(`[comment-watch] 出错：${e?.message || String(e)}`);
-    } finally {
-      busy = false;
-    }
-  }
-
-  // 启动后 2 分钟跑第一轮（避开宿主启动高峰），之后每 30 分钟一轮
-  const first = setTimeout(() => { tick().catch(() => {}); }, 2 * 60_000);
-  const timer = setInterval(() => { tick().catch(() => {}); }, 30 * 60_000);
-  try { first.unref?.(); } catch { /* ignore */ }
+// 每个平台独立计时、独立留最近一次结果。只保存统计，禁止把原始评论和接口响应写进状态。
+export async function cycle(root,id,{load=Ops.loadOpsConfig,cw=CW,alive=()=>true,logger}={}) {
+  const m=mode(load(root),id);
+  if (!alive() || !m.enabled) return;
+  const active=()=>alive() && JSON.stringify(mode(load(root),id))===JSON.stringify(m);
+  const status={auto:m.auto,state:'ok',checked:0,sent:0,drafts:0,errors:0};
+  const opts={active,auto:m.auto,via:m.via,maxAgeHours:m.auto?48:0};
+  let remaining=m.cap;
   try {
-    if (typeof env.registerDispose === 'function') {
-      env.registerDispose(() => {
-        stopped = true;
-        clearInterval(timer);
-        clearTimeout(first);
-      });
+    for (const group of (id==='bili'?['bili']:['2','601'])) {
+      if (remaining<=0 || !active()) break;
+      const r=id==='bili'?await cw.biliCheck(root,{...opts,maxReply:m.cap,limit:m.limit}):
+        await cw.douyinPatrol(root,{...opts,group,maxNew:remaining});
+      const items=r.results||[];
+      remaining-=items.length;
+      status.checked+=r.checked||0;
+      status.sent+=r.replied||r.sent||0;
+      status.drafts+=items.filter(x=>x.drafted || (x.reply && !x.sent && id==='douyin')).length;
+      status.errors+=items.filter(x=>x.error).length+(r.ok?0:1);
+      if (r.needLogin || r.needCookie || items.some(x=>x.needLogin)) {status.state='login_required';break;}
+      if (status.errors) status.state='partial';
+      if (!r.ok) {status.state='read_failed';break;}
     }
-  } catch { /* ignore */ }
-  return { started: true };
+  } catch {status.state='failed';status.errors++;}
+  if (!active()) return;
+  status.checkedAt=Date.now();
+  const dir=join(root,'data','comment-watch'), file=join(dir,id+'.json');
+  mkdirSync(dir,{recursive:true});
+  const tmp=file+'.'+process.pid+'.tmp';
+  writeFileSync(tmp,JSON.stringify(status));renameSync(tmp,file);
+  logger?.[status.state==='ok'?'info':'warn']?.('[comment-watch] '+id+' '+JSON.stringify(status));
+  return status;
 }
 
+export async function run(env={}) {
+  const root=env.caps?.dataRoot || env.dataRoot || process.env.QQBOT_MEMORY_DATA_ROOT;
+  if (!root) return {skipped:'no-data-root'};
+  let stopped=false;
+  const timers=new Map();
+  function schedule(id,delay) {
+    const t=setTimeout(async()=>{
+      if (stopped) return;
+      try {await cycle(root,id,{alive:()=>!stopped,logger:env.logger});}
+      catch {env.logger?.warn?.('[comment-watch] '+id+' 巡检或状态写入失败');}
+      finally {if (!stopped) schedule(id,(id==='bili'?30:45)*60000);}
+    },delay);
+    timers.set(id,t);t.unref?.();
+  }
+  for (const id of ['bili','douyin']) schedule(id,120000);
+  env.registerDispose?.(()=>{stopped=true;for(const t of timers.values())clearTimeout(t);});
+  return {started:true};
+}
 export default run;

@@ -7,7 +7,7 @@ import { extHookTimeoutMs, shouldSkipOutboundText } from '../features/runtime-tu
 import { softenOutbound } from '../features/style-layer.js';
 import { dataRootOf } from '../gateway/data-root.js';
 import { reviewFinalCopy, StreamingReviewBuffer } from '../features/outbound-review.js';
-import { confirmReply,confirmBatch,receiptForBatch,validDelivery } from '../features/catchup.js';
+import { mergedMessages,confirmReply,confirmBatch,receiptForBatch,validDelivery } from '../features/catchup.js';
 /** 流式输出节流间隔(ms)：连续 chunk 累积后停顿该间隔才推送 */
 const STREAM_THROTTLE_MS = 200;
 /**
@@ -270,7 +270,7 @@ export class OutboundBuffer {
                     if(this.delivery) confirmBatch({...this.delivery,uncertain:!complete});
                     else if (t?.msgId && this.config?.appId && this.config.catchup?.enabled !== false)
                         confirmReply({dataRoot:dataRootOf(this.config),appId:this.config.appId,
-                            scope:t.scope,peerId:t.targetId,id:t.msgId,uncertain:!complete,logger:this.logger});
+                            scope:t.scope,peerId:t.targetId,id:t.msgId,mergedIds:t[mergedMessages],uncertain:!complete,logger:this.logger});
                     return;
                 }
             }

@@ -1,4 +1,4 @@
-﻿// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
+// P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
 // 保留 __repoRoot 这个名字，调用点不用改。
 import { existsSync as __existsSync } from 'node:fs'
 const __repoRoot = repoRoot
@@ -35,8 +35,6 @@ import { spawn } from 'node:child_process';
 import * as B from './bili-api.mjs';
 import { writeJsonAtomic } from './atomic-write.mjs';
 import { loadConfig as loadDrawConfig, draw, translatePrompt, stopServer as stopDrawServer } from './draw-core.mjs';
-import { synthesize } from './tts-core.mjs';
-import { synthesizeWarm } from './tts-polish.mjs';
 import { writeScript, writeText, sanitizeTopic } from './script-writer.mjs';
 import * as SFX from './sfx-lib.mjs';
 import { planStoryboard } from './shot-planner.mjs';
@@ -113,13 +111,6 @@ export const DEFAULT_OPS_CONFIG = {
     // 视频配音走"温柔档"：比默认慢一点、低一点，配合 tts-polish 的分段呼吸
     ttsRate: '-4%',
     bgm: true,
-    // 配音：留空 = 跟 voice-config.json 走（本地 GPT-SoVITS 的可爱音色），
-    // 想给视频单独指定再在这里写（2026-10-27：以前默认写死 edge 的
-    // zh-CN-XiaoxiaoNeural，导致成片永远是那个"成熟女声"，本地语音根本没被唤醒）。
-    ttsVoice: '',
-    ttsProvider: '',
-    ttsEndpoint: '',
-    ttsModel: '',
     tid: 21,
     copyright: 1,
   },
@@ -312,21 +303,8 @@ export function paths(dataRoot) {
   };
 }
 
-/**
- * [qqbot-mod] dubbing-hint 2026-10-29：从选题/脚本文本里识别主人指定的配音引擎。
- *
- * 背景（主人实测抱怨）：工单里明写「最好能全程用 Index/Breeze 配音」，结果成片还是 GSV ——
- * 因为主模型常把这句留在 topic 正文里，忘了翻译成 plan 的 dubbing 参数。
- * 这里做兜底：显式参数永远优先；没传时扫文本提及。两者都没提 → ''（跟随全局）。
- * 同时提 Index 和 Breeze（如「Index/Breeze」）→ 取 index（情感最足，主人偏好）。
- */
-export function detectDubbing(...texts) {
-  const s = texts.filter(Boolean).join('\n').toLowerCase();
-  if (/indextts|index[\s/／\-|·]?tts|(^|[^a-z])index(?![a-z])/.test(s)) return 'index';
-  if (/breeze/.test(s)) return 'breeze';
-  if (/gsv|gpt-?sovits/.test(s)) return 'gsv';
-  return '';
-}
+// 兼容旧调用者，不再从选题文字推断配音引擎。
+export function detectDubbing() { return 'voxcpm' }
 
 /**
  * 音效库根目录（SFX 模块会自己在根下建「音效/」）。
@@ -412,27 +390,28 @@ export function resolvePlan(ops = {}) {
   return { mode, imageProvider, videoStyle, endpoint, cloudAvailable: !!endpoint };
 }
 
-/**
- * 成片配音参数：config 里没写就跟着 voice-config.json 走。
- * 这样主人换一次音色（面板试听/切引擎），视频配音也跟着换，不用两边各配一遍。
- * @returns {{provider:string, voice:string, endpoint:string, model:string}}
- */
-export function resolveTts(dataRoot, ops = {}) {
-  let vc = {};
-  try {
-    vc = JSON.parse(readFileSync(join(String(dataRoot), '.qqbot-extensions', 'voice-config.json'), 'utf8'));
-  } catch { /* 没配置就走默认 */ }
-  const v = ops.video || {};
-  // [qqbot-mod] 2026-10-28 主人明确：视频配音不要用 edge，默认走本地最佳音色链路
-  //   （voice-config provider=http + 适配层梯队降级，GSV 挂了自动划到下一档）
-  const provider = String(v.ttsProvider || vc.provider || 'http').trim().toLowerCase();
-  const voice = String(v.ttsVoice || vc.voice || 'xiaolan_cute').trim();
-  const endpoint = String(v.ttsEndpoint || vc.endpoint || 'http://127.0.0.1:9881/v1/audio/speech').trim();
-  const model = String(v.ttsModel || vc.model || (provider === 'http' ? 'gsv' : '')).trim();
-  // [qqbot-mod] vram-soft 2026-10-28：成片配音是 IndexTTS-2.5 的主场（离线、不抢答），
-  // 显存不够也得能起 —— 跟随 voice-config.json 的 vramSoft 开关。
-  const vramSoft = vc.vramSoft === true || vc.vramSoft === 'true';
-  return { provider, voice, endpoint, model, vramSoft };
+export function resolveTts() {
+  return {provider:'localai',model:'voxcpm',voice:'zh_female',strict:true};
+}
+
+/** 一次传入全片台词，共用 episode2 的参考音、缓存、质检与有限重录。 */
+export async function narrateShots(shots, audioDir) {
+  const entry=join(repoRoot(),'scripts','episode_narration.py');
+  const lines=shots.map(s=>String(s.narration||'').trim());
+  if (!lines.length || lines.some(t=>!t)) throw new Error('旁白为空，请核对分镜');
+  await new Promise((resolve,reject)=>{
+    const child=spawn(process.env.QQBOT_EPISODE_PYTHON || 'python',[entry,audioDir],{
+      windowsHide:true,stdio:['pipe','ignore','pipe'],env:{...process.env,PYTHONUTF8:'1'}
+    });
+    let error='';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data',c=>{error=(error+c).slice(-500)});
+    child.once('error',reject);
+    child.stdin.on('error',reject);
+    child.on('close',code=>code===0?resolve():reject(new Error('视频旁白未完成：'+error)));
+    child.stdin.end(JSON.stringify(lines));
+  });
+  return lines.map((_,i)=>join(audioDir,'voices','line-'+String(i+1).padStart(2,'0')+'-01.wav'));
 }
 
 export function maskKey(k) {
@@ -669,12 +648,7 @@ export async function planAndRender(dataRoot, cfg = {}, opt = {}) {
   job.title = topic.slice(0, 30);
   job.orientation = String(opt.orientation || cfg.video?.orientation || '').toLowerCase() === 'vertical'
     ? 'vertical' : 'horizontal';
-  // [qqbot-mod] 2026-10-28：任务级配音引擎（opt.dubbing = gsv|breeze|index）。
-  // [qqbot-mod] 2026-10-29：没显式传时，从选题/脚本里拈主人提及的引擎（Index/Breeze 兑底）。
-  const dub = ['gsv', 'breeze', 'index'].includes(String(opt.dubbing || '').toLowerCase())
-    ? String(opt.dubbing).toLowerCase()
-    : detectDubbing(opt.topic, opt.scriptJson);
-  if (dub) job.dubbing = dub;
+  job.dubbing = 'voxcpm';
   job.status = 'scripting';
   job.stage = 'script';
   saveJob(job);
@@ -1107,40 +1081,13 @@ export async function renderJob(job, cfg = {}, deps = {}) {
   const drawFn = deps.draw || (useCloud ? ((p, o) => cloudDraw(p, o, ops)) : draw);
   // 锁脸必须走本地 img2img（云端 flux 不吃 init_image），所以单独留一个本地出图函数
   const localDraw = deps.draw || draw;
-  // 默认走 synthesizeWarm：分段合成 + 句间呼吸 + ffmpeg 人声后处理，
-  // 而不是整段丢给 edge-tts 一口气念完。
-  const ttsFn = deps.tts || synthesizeWarm;
+  const ttsFn = deps.tts;
   const frameFn = deps.textFrames || TV.renderFrames;
   const exe = deps.ffmpeg || (await import('../tools/storyboard.mjs')).findFfmpeg();
   const detail = { panels: [], warnings: [], plan: { ...plan, videoStyle } };
-  // 配音：跟 voice-config.json 走（主人换音色，成片配音一起换）
-  const ttsCfg = resolveTts(dataRoot, ops);
-  // [qqbot-mod] 2026-10-28：任务级配音引擎（job.dubbing = gsv|breeze|index）。
-  //   工具/工单里指定了就覆盖全局配置——离线长片用 breeze/index（慢但效果好，
-  //   反正不抢答），聊天短片用 gsv。同时把最终引擎回写进 detail.tts 供台账展示。
-  // [qqbot-mod] dubbing-override 2026-10-29 主人拍板：「哪怕砍掉非必要占显存的东西，
-  //   也一定要用 Index 生成」——主管型 LLM 经常怕超时自作主张传 gsv（bb-201438 实锤：
-  //   预热链为空、直接 gsv）。现在 ops.video.dubbingOverride（默认 index）强制改判，
-  //   预热梯队 index→breeze 兑底，gsv 只做最后保险。传 "off" 可关掉强制。
-  const dubOverride = String((ops.video && ops.video.dubbingOverride) || 'index').toLowerCase();
-  if (['index', 'breeze'].includes(dubOverride)) {
-    if (job && job.dubbing !== dubOverride) detail.warnings.push(`配音引擎强制改判：${job.dubbing || '(未指定)'} → ${dubOverride}（dubbingOverride）`);
-    if (job) job.dubbing = dubOverride;
-    ttsCfg.model = dubOverride;
-  } else if (job && job.dubbing) {
-    ttsCfg.model = String(job.dubbing).toLowerCase();
-  }
+  const ttsCfg = resolveTts();
+  job.dubbing = ttsCfg.model;
   detail.tts = ttsCfg;
-
-  // [qqbot-mod] vram-evict 2026-10-31：index 门槛 5300MB，ollama 常驻 4~5GB 时 index
-  //   起不来/被挤 → 每句都付一次 7~12min 冷启动（实测 23 字 977s）。整单配音前主动
-  //   请 ollama 出显存，配合适配层 30min 空闲地板，16 句只付一次冷启动。
-  if (ttsCfg.model === 'index' || ttsCfg.model === 'breeze') {
-    try {
-      const { evictOllamaVram } = await import('./tts-core.mjs');
-      if (await evictOllamaVram()) detail.warnings.push('配音前已请 ollama 让出显存（给 ' + ttsCfg.model + ' 腾地方）');
-    } catch { /* ignore */ }
-  }
 
   // 尺寸：每单自己按 job.orientation 设一遍（缺省横屏 1280×720，竖屏 1080×1920）。
   // 串行出片，所以不需要还原；并发时必须改成传参。
@@ -1566,96 +1513,14 @@ export async function renderJob(job, cfg = {}, deps = {}) {
     job.panels = detail.panels;
   } // ── 阶段 1 完：全部分镜图就位（two-phase 2026-10-29）──────────────
 
-  // ── 阶段 1.5：还显存 ────────────────────────────────────────────────
-  // 出图完第一件事是把 SD 服务停掉（sd_server 按需拉起，停了下次自动重拉），
-  // 再把「非目标」的本地 TTS 后端停掉 —— breeze-server 常驻 4.8GB+ 也是
-  // index 起不来的帮凶（10-29 实锤：SD 占卡时 free=354MB，15GB 权重靠共享
-  // 显存分页 900s 都载不完 → 预热超时 → 滑 GSV）。
-  if (ttsCfg.provider === 'http' && /^(index|breeze)$/i.test(String(ttsCfg.model || ''))) {
-    const target = String(ttsCfg.model).toLowerCase();
-    try {
-      await stopDrawServer(drawCfg);
-      detail.warnings.push('已停本地 SD 服务还显存（配音阶段不用卡）');
-    } catch (e) {
-      detail.warnings.push('停 SD 服务异常：' + (e?.message || String(e)));
+  // 出图结束后一次生成合格旁白，禁止逐镜头静默切换声音。
+  let narration;
+  if (!ttsFn) {
+    if (!useCloud && !deps.draw) {
+      try { await stopDrawServer(drawCfg); } catch { detail.warnings.push('出图服务未确认释放显存'); }
     }
-    try {
-      const ab = String(ttsCfg.endpoint || '').replace(/\/v1\/.*$/, '').replace(/\/+$/, '');
-      if (/^https?:\/\/(127\.0\.0\.1|localhost)/.test(ab)) {
-        for (const other of ['gsv', 'breeze', 'index']) {
-          if (other === target) continue;
-          try {
-            const rr = await fetch(ab + '/admin/stop-backend', {
-              method: 'POST', headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ name: other }), signal: AbortSignal.timeout(4000),
-            });
-            const j = await rr.json().catch(() => ({}));
-            if (j && j.stopped) detail.warnings.push(`已停 ${other}（给 ${target} 让显存）`);
-          } catch { /* 适配层不在就算了 */ }
-        }
-      }
-    } catch (e) {
-      detail.warnings.push('停闲置 TTS 后端异常：' + (e?.message || String(e)));
-    }
+    narration = await narrateShots(shots,audioDir);
   }
-
-  // ── 阶段 1.6：预热目标引擎（梯队按离线出片偏好重排）─────────────────
-  // 出片场景 index → breeze → gsv（适配层通用梯队 gsv 抢跑，是 10-29 滑档主因）。
-  // 预热成功把 ttsCfg.model 固定在「真的热了的引擎」，后续配音全走它。
-  if (ttsCfg.provider === 'http') {
-    const want = String(ttsCfg.model || '').toLowerCase();
-    const chain = /^(index|breeze)$/.test(want)
-      ? [want, ...['index', 'breeze'].filter((x) => x !== want)]
-      : [];
-    for (const engName of chain) {
-      const t0w = Date.now();
-      try {
-        const w = await synthesize('好。', {
-          dataRoot, voice: ttsCfg.voice, provider: 'http', endpoint: ttsCfg.endpoint,
-          model: engName, vramSoft: ttsCfg.vramSoft === true,
-          strict: true,   // [qqbot-mod] strict-engine：预热必须真用目标引擎，不许被梯队降级骗过
-          speak: false, jitter: false, keep: 0, timeoutMs: 900000,
-        });
-        if (w && w.ok) {
-          if (ttsCfg.model !== engName) {
-            ttsCfg.model = engName;
-            detail.warnings.push(`已切换配音引擎 ${ttsCfg.model} → ${engName}`);
-          }
-          detail.warnings.push(`${engName} 预热完成（${Math.round((Date.now() - t0w) / 1000)}s），全片配音走 ${engName}`);
-          break;
-        }
-        // [qqbot-mod] warmup-retry 2026-10-29：重启适配层后第一发可能撞上连接重置
-        //   （bb-201438 疑似），失败隔 3s 重试一次再判死刑。
-        const w2 = (w && w.ok) ? w : await new Promise((r) => setTimeout(r, 3000)).then(() => synthesize('好。', {
-          dataRoot, voice: ttsCfg.voice, provider: 'http', endpoint: ttsCfg.endpoint,
-          model: engName, vramSoft: ttsCfg.vramSoft === true,
-          strict: true,
-          speak: false, jitter: false, keep: 0, timeoutMs: 900000,
-        })).catch((e2) => ({ ok: false, error: e2?.message || String(e2) }));
-        if (w2 && w2.ok) {
-          if (ttsCfg.model !== engName) {
-            ttsCfg.model = engName;
-            detail.warnings.push(`已切换配音引擎 ${ttsCfg.model} → ${engName}`);
-          }
-          detail.warnings.push(`${engName} 预热完成（重试后成功，共 ${Math.round((Date.now() - t0w) / 1000)}s），全片配音走 ${engName}`);
-          break;
-        }
-        detail.warnings.push(`${engName} 预热失败（${String((w2 && w2.error) || (w && w.error) || '?').slice(0, 80)}），试下一梯队`);
-      } catch (e) {
-        detail.warnings.push(`${engName} 预热异常：${String(e?.message || e).slice(0, 80)}，试下一梯队`);
-      }
-    }
-    // [qqbot-mod] 全梯队预热都失败：明确落到 gsv（秒出、必成），别让配音请求
-    //   再去适配层走一遍冷启动 + 梯队（那会整单超时、每屏 5 分钟重试）。
-    if (chain.length && !/^(index|breeze)$/.test(String(ttsCfg.model || '').toLowerCase())) {
-      ttsCfg.model = 'gsv';
-      detail.warnings.push('index/breeze 都没能热起来，本单配音改走 gsv（速度优先）');
-    }
-  }
-  // [qqbot-mod] 2026-10-29：把实际用的引擎回写 job.dubbing —— meta/台账不能说谎
-  if (job && ttsCfg.model && job.dubbing !== ttsCfg.model) job.dubbing = String(ttsCfg.model).toLowerCase();
-
-  // ── 阶段 2：配音 + 文字帧 + 时间轴（SD 已停、引擎已热）──────────────
   cursor = 0;
   for (let i = 0; i < shots.length; i += 1) {
     const shot = shots[i];
@@ -1668,37 +1533,10 @@ export async function renderJob(job, cfg = {}, deps = {}) {
     let audioPath = '';
     let dur = secondsPer;
     try {
-      // [qqbot-mod] tts-resilient 2026-10-29 主人要求「不要出现语音拼接失败」：
-      //   以前单屏配音失败 = 该屏静音 → 后续时间轴全乱、听感断掉。
-      //   现在三连保险：①同引擎重试一次（网络抖动）②换 gsv 单屏兜底（秒出必成）③真全败才静音+警告。
-      const ttsOpts = (modelOverride) => ({
-        outDir: audioDir,
-        dataRoot,
-        voice: ttsCfg.voice,
-        rate: ops.video.ttsRate || '-4%',
-        pitch: ops.video.ttsPitch || '-1Hz',
-        provider: ttsCfg.provider,
-        endpoint: ttsCfg.endpoint,
-        model: modelOverride || ttsCfg.model,
-        vramSoft: ttsCfg.vramSoft === true,
-        speak: false,
-        jitter: false,
-        keep: 200,
-        timeoutMs: 600000,
-      });
-      let r = null;
-      try { r = await ttsFn(p.narration, ttsOpts()); } catch (e0) { r = { ok: false, error: e0?.message || String(e0) }; }
-      if (!(r?.ok && r.path)) {
-        await new Promise((res) => setTimeout(res, 2000));
-        try { r = await ttsFn(p.narration, ttsOpts()); } catch (e1) { r = { ok: false, error: e1?.message || String(e1) }; }
-        if (r?.ok && r.path) detail.warnings.push('第' + (i + 1) + '屏配音重试成功（首次失败：' + String(r.error || '').slice(0, 60) + '）');
-      }
-      if (!(r?.ok && r.path) && String(ttsCfg.model || '').toLowerCase() !== 'gsv') {
-        detail.warnings.push('第' + (i + 1) + '屏 ' + ttsCfg.model + ' 两连败，本屏用 gsv 兜底（不留静音屏）');
-        try { r = await ttsFn(p.narration, ttsOpts('gsv')); } catch (e2) { r = { ok: false, error: e2?.message || String(e2) }; }
-      }
+      const r = ttsFn ? await ttsFn(p.narration,{...ttsCfg,outDir:audioDir,dataRoot}) :
+        {ok:true,path:narration[i]};
       if (r?.ok && r.path) {
-        const dest = join(audioDir, idx + '.mp3');
+        const dest = ttsFn ? join(audioDir, idx + '.mp3') : r.path;
         try {
           if (r.path !== dest) renameSync(r.path, dest);
           audioPath = dest;
@@ -1724,6 +1562,7 @@ export async function renderJob(job, cfg = {}, deps = {}) {
       detail.warnings.push('第' + (i + 1) + '屏配音异常：' + (e?.message || String(e)));
     }
 
+    if (!audioPath || !existsSync(audioPath)) throw new Error('缺少合格旁白，停止合成：镜头 '+idx);
     // 文字动效帧（text 形态）：用配音时长决定帧数，画面和声音天然对齐
     if (shotMode === 'text') {
       const tc = ops.video?.text || {};
@@ -2436,7 +2275,7 @@ function decodeBiliError(j) {
   return map[String(code)] || j?.message || ('code ' + code);
 }
 
-async function uploadVideoFile(dataRoot, filePath, filename) {
+export async function uploadVideoFile(dataRoot, filePath, filename) {
   const c = B.loadCookie(dataRoot);
   if (!c) return { ok: false, needLogin: true, error: '还没登录 B 站', stage: 'cookie' };
   const size = statSync(filePath).size;
@@ -2575,7 +2414,7 @@ async function uploadVideoFile(dataRoot, filePath, filename) {
   return { ok: true, uposUri: String(d.upos_uri || ''), endpoint, bizId, size, chunks, addFilename };
 }
 
-async function uploadCover(dataRoot, coverPath) {
+export async function uploadCover(dataRoot, coverPath) {
   try {
     const c = B.loadCookie(dataRoot);
     if (!c) return { ok: false, error: '未登录' };
@@ -2598,7 +2437,7 @@ async function uploadCover(dataRoot, coverPath) {
   }
 }
 
-async function submitVideo(dataRoot, { title, desc, tags, coverUrl, uposUri, addFilename, tid, copyright }) {
+export async function submitVideo(dataRoot, { title, desc, tags, coverUrl, uposUri, addFilename, tid, copyright }) {
   const c = B.loadCookie(dataRoot);
   if (!c) return { ok: false, needLogin: true, error: '还没登录 B 站' };
   if (!c.cookies.bili_jct) return { ok: false, error: 'Cookie 缺 bili_jct（csrf）' };
@@ -2634,23 +2473,22 @@ async function submitVideo(dataRoot, { title, desc, tags, coverUrl, uposUri, add
     return { status: res.status, j };
   };
   try {
-    // 先走 biliup 用的老入口；21015 之类再退回 add/v3
-    let r = await post('/x/vu/web/add');
-    if (!r.j) return { ok: false, error: `投稿返回不是 JSON（HTTP ${r.status}）` };
-    if (Number(r.j.code) !== 0) {
-      const r2 = await post('/x/vu/web/add/v3');
-      if (r2.j && Number(r2.j.code) === 0) r = r2;
-    }
+    // 只调用一次提交入口：第一请求结果不明（断线/5xx/非 JSON）时绝不能换入口重投。
+    const r = await post('/x/vu/web/add');
+    if (!r.j) return { ok: false, uncertain: true, error: `投稿返回不是 JSON（HTTP ${r.status}），结果不明`, stage: 'submit' };
     const j = r.j;
-    if (Number(j.code) !== 0) return { ok: false, error: decodeBiliError(j), raw: j };
-    return { ok: true, bvid: j.data?.bvid || '', aid: j.data?.aid || '', filename };
+    if (Number(j.code) !== 0) return { ok: false, error: decodeBiliError(j), raw: { code: j.code, message: j.message || j.msg || '' }, uncertain: false, stage: 'submit' };
+    if (!j.data?.bvid) return { ok: false, uncertain: true, error: '投稿接口返回成功但没有 bvid，结果不明', stage: 'submit' };
+    return { ok: true, bvid: j.data.bvid, aid: j.data.aid || '', filename };
   } catch (e) {
-    return { ok: false, error: e?.message || String(e) };
+    return { ok: false, uncertain: true, error: e?.message || String(e), stage: 'submit' };
   }
 }
 
 /**
  * 发布任务：默认 web 投稿（需 approved）；manual 只返回成片包。
+ * 真正提交走 publish-center：唯一母版清单 + 账号绑定 + 服务端授权 + 提交意图 + 防重。
+ * 这里保留旧 API 形状给任务卡/工具，不再自己直接上传/提交，也不再把接口回执写成已公开。
  */
 export async function publishJob(dataRoot, jobId, { mode, force = false } = {}, cfg = {}) {
   const ops = deepMerge(DEFAULT_OPS_CONFIG, cfg || {});
@@ -2664,75 +2502,64 @@ export async function publishJob(dataRoot, jobId, { mode, force = false } = {}, 
   // manual 只是把本地产物交回给主人，不算写操作，不过审核闸
   if (useMode === 'manual') {
     appendRecord(dataRoot, { type: 'publish-manual', jobId: job.id, title: job.title });
-    return {
-      ok: true,
-      mode: 'manual',
-      jobId: job.id,
-      video: job.video,
-      cover: job.cover,
-      srt: job.srt,
-      dir: job.dir,
-      pkg: join(job.dir, 'README.txt'),
-      msg: '成片和素材包已就绪（人工上传模式）',
-    };
+    return { ok: true, mode: 'manual', jobId: job.id, video: job.video, cover: job.cover, srt: job.srt, dir: job.dir, pkg: join(job.dir, 'README.txt'), msg: '成片和素材包已就绪（人工上传模式，未投递）' };
   }
-
-  if (ops.publish.requireApproval !== false && !gateOpen) {
-    return { ok: false, error: '未审核，不能上传（先让主人 approve）', status: job.status };
+  if (ops.publish.requireApproval !== false && !gateOpen) return { ok: false, error: '未审核，不能上传（先让主人 approve）', status: job.status };
+  // 旧任务已有任何平台回执/提交意图：永不再走上传/提交，先去 publish-center 对账或查询。
+  if (job.published?.bvid || job.publishTaskId || ['submitted', 'submission_unknown'].includes(job.status)) {
+    return { ok: false, error: '该任务已有投稿回执或提交记录，按防重禁止再次投稿；如结果未知先查询', bvid: job.published?.bvid || '', taskId: job.publishTaskId || '' };
   }
   const q = checkQuota(dataRoot, 'video', ops.limits);
   if (!q.ok) return q;
-
-  const filename = `${job.id}.mp4`;
-  const up = await uploadVideoFile(dataRoot, job.video, filename);
-  if (!up.ok) {
-    appendRecord(dataRoot, { type: 'publish-failed', jobId: job.id, stage: up.stage, error: up.error });
-    if (ops.publish.fallbackManual) {
-      updateJob(dataRoot, job.id, { status: 'awaiting_review', error: '投稿失败：' + up.error });
-      return { ok: false, error: '投稿失败（' + up.stage + '）：' + up.error, fallback: 'manual', dir: job.dir };
-    }
-    return { ok: false, error: '投稿失败（' + up.stage + '）：' + up.error };
+  let PC, acct
+  try { PC = await import('./publish-center.mjs'); acct = await B.nav(dataRoot) } catch (e) { return { ok: false, error: '投稿中心不可用：' + String(e?.message || e) } }
+  if (!acct.ok || !acct.data?.mid) return { ok: false, error: 'B站登录态不可用，不能安全绑定账号：' + (acct.error || '没有 mid'), needLogin: true };
+  const auth = { internal: true, actorId: 'bili-ops:' + job.id, botId: 'bili-ops' };
+  const prep = await PC.prepareDraft({ dataRoot, platform: 'bili', jobId: job.id, expectedAccountId: String(acct.data.mid), auth }, {});
+  if (!prep.ok) {
+    appendRecord(dataRoot, { type: 'publish-failed', jobId: job.id, stage: 'prepare', error: prep.error || prep.code });
+    return { ok: false, error: '投稿准备失败：' + (prep.error || prep.code), code: prep.code || '', taskId: prep.task?.id || '' };
   }
-
-  let coverUrl = '';
-  if (job.cover) {
-    const cv = await uploadCover(dataRoot, job.cover);
-    coverUrl = cv.ok ? cv.url : '';
+  let authorized = prep.task.authorized
+  if (!authorized && ['prepared', 'uploaded', 'upload_failed', 'failed'].includes(prep.task.phase)) {
+    const au = await PC.authorizeSubmit({ dataRoot, taskId: prep.task.id, summaryHash: prep.task.copyHash, confirm: true, auth }, {});
+    if (!au.ok) return { ok: false, error: au.error || au.code, code: au.code || '', taskId: prep.task.id };
   }
-  const sub = await submitVideo(dataRoot, {
-    title: job.title,
-    desc: job.desc,
-    tags: job.tags,
-    coverUrl,
-    uposUri: up.uposUri,
-    addFilename: up.addFilename,
-    tid: ops.video.tid,
-    copyright: ops.video.copyright,
-  });
-  if (!sub.ok) {
-    appendRecord(dataRoot, { type: 'publish-failed', jobId: job.id, stage: 'submit', error: sub.error });
-    if (ops.publish.fallbackManual) {
-      updateJob(dataRoot, job.id, { status: 'awaiting_review', error: '投稿提交失败：' + sub.error });
-      return { ok: false, error: '投稿提交失败：' + sub.error, fallback: 'manual', dir: job.dir };
-    }
-    return { ok: false, error: '投稿提交失败：' + sub.error };
+  const sub = await PC.submitTask({ dataRoot, taskId: prep.task.id, confirm: true, auth }, {});
+  const task = sub.task || prep.task;
+  const phase = task?.phase || 'failed';
+  if (sub.ok && sub.accepted) {
+    const bvid = String(task.platformId || ''), aid = task.adapterData?.aid || '';
+    const isPublic = task.phase === 'public' && task.publicVerified === true;
+    const receipt = { bvid, aid, at: task.submittedAt || Date.now(), publicVerified: isPublic, pendingPublic: !isPublic, platformStatus: task.reviewStatus || 'submitted' };
+    const patch = { publishTaskId: task.id, publishPhase: phase, published: receipt, error: '' };
+    patch.status = isPublic ? 'published' : 'submitted';
+    updateJob(dataRoot, job.id, patch);
+    bumpQuota(dataRoot, 'video');
+    appendRecord(dataRoot, { type: isPublic ? 'publish' : 'publish-received', jobId: job.id, title: job.title, bvid, aid, taskId: task.id, publicVerified: isPublic });
+    return { ok: true, mode: 'web', jobId: job.id, bvid, aid, taskId: task.id, status: patch.status, publicVerified: isPublic, msg: isPublic ? 'B站已公开：BV' + String(bvid).replace(/^BV/, '') : 'B站已接收稿件，审核中；尚未确认公开（BV' + String(bvid).replace(/^BV/, '') + '，任务 ' + task.id + '）' };
   }
-
-  bumpQuota(dataRoot, 'video');
-  updateJob(dataRoot, job.id, { status: 'published', published: { bvid: sub.bvid, aid: sub.aid, at: Date.now() } });
-  appendRecord(dataRoot, { type: 'publish', jobId: job.id, title: job.title, bvid: sub.bvid, aid: sub.aid });
-  return { ok: true, mode: 'web', jobId: job.id, bvid: sub.bvid, aid: sub.aid, msg: '已投稿：BV' + String(sub.bvid || '').replace(/^BV/, '') };
+  // 失败：区分未提交的上传失败、平台明确拒绝、结果未知。未知只准查询，绝不自动重提。
+  const unknown = phase === 'unknown' || sub.code === 'outcome_unknown'
+  const patch = { publishTaskId: task.id, publishPhase: phase, error: String(sub.error || sub.msg || sub.code || '投稿失败').slice(0, 500) }
+  if (unknown) patch.status = 'submission_unknown'
+  else if (phase === 'upload_failed' || phase === 'submit_failed' || phase === 'failed') patch.status = 'publish_failed'
+  else patch.status = job.status || 'approved'
+  updateJob(dataRoot, job.id, patch)
+  appendRecord(dataRoot, { type: unknown ? 'publish-unknown' : 'publish-failed', jobId: job.id, title: job.title, taskId: task.id, phase, error: patch.error })
+  return { ok: false, error: unknown ? 'B站提交结果未知：只可查询，禁止重复提交' : '投稿未完成：' + (sub.error || sub.msg || sub.code), code: sub.code || phase, taskId: task.id, phase, status: patch.status, needsQuery: unknown }
 }
 
-/** 审核通过 → 自动上传（web） */
+/** 审核通过 → 进入 publish-center 授权提交（web）；人工模式只返回包。 */
 export async function approveJob(dataRoot, jobId, cfg = {}) {
   const job = getJob(dataRoot, jobId);
   if (!job) return { ok: false, error: '找不到任务 ' + jobId };
-  if (job.status === 'published') return { ok: false, error: '这个任务已经发布过了' };
-  updateJob(dataRoot, jobId, { status: 'approved' });
+  if (job.published?.bvid || job.publishTaskId || ['published', 'submitted', 'submission_unknown'].includes(job.status)) return { ok: false, error: '这个任务已经提交过或结果待查询，不能重复处理' };
   const ops = deepMerge(DEFAULT_OPS_CONFIG, cfg || {});
   if (String(ops.publish.mode || 'web') === 'manual') {
+    updateJob(dataRoot, jobId, { status: 'approved' });
     return { ok: true, mode: 'manual', msg: '已标记通过（人工上传模式，成片在 ' + job.dir + '）', dir: job.dir };
   }
+  updateJob(dataRoot, jobId, { status: 'approved' });
   return publishJob(dataRoot, jobId, { mode: 'web' }, ops);
 }

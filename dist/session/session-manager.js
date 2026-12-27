@@ -1,3 +1,4 @@
+import {budget,releaseTurn,retireRecord} from '../features/resource-budget.js';
 /**
  * SessionManager — 管理 QQ peer → dsh Agent 的映射和生命周期
  *
@@ -169,9 +170,10 @@ export class SessionManager {
         this.config = config;
         this.logger = logger;
         this.modelResolver = new ModelResolver(ctx, config, logger);
+        this.logger.info?.(`[resource] turns=${budget.turns} prep=${budget.prep} backlog=${budget.backlog} small=${budget.small}`);
         this.evictor = new IdleEvictor(this.sessions, config.sessionIdleTimeout, (key, record) => {
             this.logger.info(`evicting idle session: key=${key}`);
-            this.sessions.delete(key);
+            retireRecord(record); this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });
             void record.handle.dispose().catch(() => { });
         });
@@ -493,7 +495,7 @@ export class SessionManager {
         const sessionsService = this.getSessionsService();
         if (!sessionsService) {
             this.logger.warn(`fork unavailable, fallback to dispose: key=${key}`);
-            this.sessions.delete(key);
+            retireRecord(record); this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });
             await record.handle.dispose().catch(() => { });
             return;
@@ -505,7 +507,7 @@ export class SessionManager {
             }
             catch (err) {
                 this.logger.warn(`fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
-                this.sessions.delete(key);
+                retireRecord(record); this.sessions.delete(key);
                 record.agent.cancel({ kind: 'user' });
                 await record.handle.dispose().catch(() => { });
                 return;
@@ -530,6 +532,9 @@ export class SessionManager {
         });
         this.modelResolver.setSessionId(key, childId);
         const oldHandle = record.handle;
+        releaseTurn(record);
+        record.turnActive=false;
+        record.turnStartedAt=undefined;
         record.sessionId = childId;
         record.agent = created.agent;
         record.handle = created;
@@ -761,7 +766,7 @@ export class SessionManager {
         }
         const existing = this.sessions.get(key);
         if (existing) {
-            existing.replyTarget = replyTarget;
+            if (!existing.turnActive && !existing.queuedFollowupPending) existing.replyTarget = replyTarget;
             existing.lastActivity = Date.now();
             // ★ 活会话也校正一次标题：旧版只在新建/恢复时命名，进程内已经存在的私聊会话
             //   永远停在第一次的「私聊·…尾号」上；nameSession 会保留用户手改的标题。
@@ -1779,7 +1784,7 @@ export class SessionManager {
                 // 跨会话/定时消息去重窗口稍长：同一句提醒 2 分钟内不重复触发
                 dedupeMs: 120_000,
             });
-            if (r === 'no-followup' || r === 'no-key' || (sourceKind === 'catchup' && r === 'dup'))
+            if (r === 'overloaded' || r === 'no-followup' || r === 'no-key' || (sourceKind === 'catchup' && r === 'dup'))
                 return false;
             record.lastActivity = Date.now();
             this.logger.info(`injectToPeer: ${key} ${r === 'dup' ? '重复已忽略' : '已入合并队列'}`);
@@ -1828,7 +1833,7 @@ export class SessionManager {
         }
         // 文件已提交：若同 key 已被别的路径替换成新记录，绝不能误删新记录/释放新句柄。
         if (this.sessions.get(key) === record) {
-            this.sessions.delete(key);
+            retireRecord(record); this.sessions.delete(key);
             try {
                 record.agent?.cancel?.({ kind: 'user' });
             }
@@ -1849,7 +1854,7 @@ export class SessionManager {
         const record = this.sessions.get(key);
         if (!record)
             return;
-        this.sessions.delete(key);
+        retireRecord(record); this.sessions.delete(key);
         this.modelResolver.clearSessionId(key);
         record.agent.cancel({ kind: 'user' });
         await record.handle.dispose().catch(() => { });
@@ -1860,6 +1865,7 @@ export class SessionManager {
         const records = [...this.sessions.values()];
         this.sessions.clear();
         for (const record of records) {
+            retireRecord(record);
             record.agent.cancel({ kind: 'user' });
         }
         await Promise.allSettled(records.map((r) => r.handle.dispose()));

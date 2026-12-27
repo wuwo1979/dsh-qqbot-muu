@@ -4,7 +4,7 @@
 //   1) 给出可以扫的码（官方登录页）与登录状态检测；
 //   2) 把"要上传什么"准备好，交给创作者中心网页上传（一键打开）；
 //   3) 所有写操作都过 pacing 闸门，绝不并发刷。
-import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
+import { renameSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
@@ -342,12 +342,12 @@ export async function interactFeed(root, { group = '2', count = 15, minTime = 0 
     }
   }
   if (!r) return { ok: false, error: lastErr || '请求失败' }
-  if (!r.ok) return { ok: false, error: lastErr || ('HTTP ' + r.httpStatus) }
+  if (!r.ok) return { ok: false, needLogin:!!r.needCookie || r.httpStatus===401, error: r.error || lastErr || ('HTTP ' + r.httpStatus) }
   let j
   try { j = JSON.parse(r.text) } catch { return { ok: false, error: '接口回了非 JSON（可能被风控或 cookie 失效）' } }
   if (Number(j.status_code ?? 0) !== 0) {
     // status_code=8 用户未登录 → 让上层如实引导去重新粘 cookie
-    return { ok: false, needCookie: Number(j.status_code) === 8, error: j.status_msg || ('code ' + j.status_code) }
+    return { ok: false, needLogin: Number(j.status_code) === 8 || /未登录/.test(j.status_msg), needCookie: Number(j.status_code) === 8, error: j.status_msg || ('code ' + j.status_code) }
   }
   const list = j.notice_list_v2 || j.notice_list || []
   const rows = list.map((n) => {
@@ -361,6 +361,7 @@ export async function interactFeed(root, { group = '2', count = 15, minTime = 0 
       nid: String(n.nid || ''),
       group: String(n.notice_group || group),
       type: Number(n.type || 0),
+      isSelf: u.is_self===true || n.is_self===true,
       user: String(u.nickname || n.nickname || '').slice(0, 40),
       text: String(c.text ?? n.text ?? n.content ?? '').slice(0, 200),
       awemeId,
@@ -653,7 +654,7 @@ export async function publishComment(root, { awemeId, text, replyId = '', replyT
     try { j = JSON.parse(r.text) } catch { /* 非 JSON 当失败 */ }
     if (!j) return { ok: false, error: '抖音没返回 JSON（多半是登录失效/被风控）', raw: String(r.text || '').slice(0, 200) }
     const code = Number(j.status_code ?? 0)
-    if (code !== 0) return { ok: false, error: '抖音拒了（status_code=' + code + (j.status_msg ? '：' + j.status_msg : '') + '）', raw: String(r.text).slice(0, 300) }
+    if (code !== 0) return { ok: false, needLogin: code===8 || /未登录/.test(j.status_msg), error: '抖音拒了（status_code=' + code + (j.status_msg ? '：' + j.status_msg : '') + '）', raw: String(r.text).slice(0, 300) }
     const cmt = j.comment || {}
     const cid = String(cmt.cid || cmt.comment_id || '')
     try { opsLog(root, 'comment-publish', { awemeId: id, cid, replyId: replyId || undefined, text: t }) } catch { /* 记账失败不影响结果 */ }
@@ -941,22 +942,26 @@ const REPLIES_FILE = (root) => join(root, 'data', 'douyin-ops', 'replies.jsonl')
 function __repliesRead(root) {
   try {
     return readFileSync(REPLIES_FILE(root), 'utf8').split('\n').filter((s) => s.trim())
-      .map((s) => { try { return JSON.parse(s) } catch { return null } }).filter(Boolean)
-  } catch { return [] }
+      .map(s => JSON.parse(s))
+  } catch (err) {
+    if (err.code==='ENOENT') return []
+    throw new Error('抖音回复台账不可读，暂停写入')
+  }
 }
 
 /** 起草一条回复进待审（同一评论重复起草会更新原草稿而不是堆重复）。 */
-export function replyDraft(root, { awemeId, nickname, comment, text, videoUrl } = {}) {
+export function replyDraft(root, { awemeId, cid, nickname, comment, text, videoUrl } = {}) {
   const list = __repliesRead(root)
-  const key = String(awemeId || '') + '|' + String(comment || '').slice(0, 60)
+  const key = String(awemeId || '') + '|' + (cid ? 'cid:'+cid : String(comment || '').slice(0, 60))
   const prev = list.find((r) => r.key === key && r.status === 'pending')
   if (prev) {
     if (text) prev.text = String(text).slice(0, 300)
+    delete prev.retryLogin
     prev.updatedAt = Date.now()
   } else {
     list.push({
       id: 'dy-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5),
-      key,
+      key, cid: String(cid || ''),
       awemeId: String(awemeId || ''),
       nickname: String(nickname || ''),
       comment: String(comment || '').slice(0, 300),
@@ -968,29 +973,38 @@ export function replyDraft(root, { awemeId, nickname, comment, text, videoUrl } 
   }
   try {
     mkdirSync(join(root, 'data', 'douyin-ops'), { recursive: true })
-    writeFileSync(REPLIES_FILE(root), list.slice(-200).map((r) => JSON.stringify(r)).join('\n'))
-    return { ok: true }
+    saveReplies(root,list)
+    return { ok: true, id:(prev || list.at(-1)).id }
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) }
   }
 }
 
-export function replyList(root) {
+function saveReplies(root,list) {
+  const f=REPLIES_FILE(root), tmp=f+'.'+process.pid+'.tmp'
+  writeFileSync(tmp,list.slice(-1000).map(x=>JSON.stringify(x)).join('\n'))
+  renameSync(tmp,f)
+}
+
+export function replyList(root, {all=false}={}) {
   const list = __repliesRead(root)
-  return { ok: true, replies: list.slice(-60).reverse(), total: list.length }
+  return { ok: true, replies: list.slice(all?-1000:-60).reverse(), total: list.length }
 }
 
 /** 更新待审回复：改文字 / 标记已发 / 删除。 */
-export function replyUpdate(root, { id, text, status } = {}) {
+export function replyUpdate(root, { id, text, status, retryLogin, receipt } = {}) {
   const list = __repliesRead(root)
   const r = list.find((x) => x.id === id)
   if (!r) return { ok: false, error: '找不到这条待审回复' }
+  if (retryLogin===true && r.status==='pending') r.retryLogin=true
+  else delete r.retryLogin
+  if (receipt && status==='sent') r.receipt=String(receipt)
   if (text != null) r.text = String(text).slice(0, 300)
   if (status != null) r.status = String(status)
   if (status === 'sent') r.sentAt = Date.now()
   r.updatedAt = Date.now()
   try {
-    writeFileSync(REPLIES_FILE(root), list.map((x) => JSON.stringify(x)).join('\n'))
+    saveReplies(root,list)
     return { ok: true }
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) }
@@ -1004,8 +1018,15 @@ export async function gateAction(root, kind, opts = {}) {
 
 export const CAPABILITIES = {
   login: { auto: false, how: '官方登录页 + 二维码 + 手工粘 Cookie' },
-  upload: { auto: false, how: '生成成片后一键打开创作者中心上传页（抖音要签名，不做自动投稿）' },
-  publish: { auto: false, how: '同上' },
+  // 投稿链路按真实能力拆开：诊断/准备/查询可自动且只读；上传需运营者已登录的受支持浏览器页面；
+  // 提交保留网页人工终审。publish-center 不把「草稿已备好」误记为已公开。
+  diagnose: { auto: true, how: '只读检查明确绑定的创作者页面、登录态、上传/转码/封面/文案状态' },
+  prepare: { auto: true, how: '在已绑定的草稿页核对/填写标题、正文与原生话题，不打开其它标签页' },
+  upload: { auto: 'configurable', assisted: true, how: '已有绑定草稿的上传/转码状态由 publish-center 核验；从零上传尚未产品化，不重启上传浏览器' },
+  submit: { auto: 'configurable', operatorFinal: false, modes: ['draft_only', 'confirm_after_upload', 'auto_after_authorization'], defaultMode: 'confirm_after_upload', how: '由运营者配置三种模式；运营者授权并确认后，服务在绑定的创作者页面真实点击发布；平台本人验证（短信/扫码/刷脸）由运营者完成，绝不绕过' },
+  query: { auto: true, readOnly: true, how: '只读回读绑定页面状态；自动接口受签名/权限限制' },
+  upload_legacy: { auto: false, how: '仅打开上传页，由运营者选择母版' },
+  publish: { auto: 'configurable', how: '同 submit：是否自动提交由运营者模式配置与任务授权共同决定' },
   comment: { auto: true, how: '只读评论（本地 a_bogus 签名，粘贴视频链接即读）；回复仍走手工，不做自动评论' },
   analytics: { auto: false, how: '登录态与账号统计可见；作品级数据要设备票，暂不自动拉' },
 }

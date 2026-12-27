@@ -12,14 +12,28 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-qqbot-muu)](https://www.npmjs.com/package/dsh-qqbot-muu)
 [![CI](https://github.com/wuwo1979/dsh-qqbot-muu/actions/workflows/ci.yml/badge.svg)](https://github.com/wuwo1979/dsh-qqbot-muu/actions/workflows/ci.yml)
-[![LICENSE](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![LICENSE](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 ![node](https://img.shields.io/badge/node-%E2%89%A522.5-blue)
 
-`Node ≥ 22.5` · `MIT` · `DSH 桌面端插件` · `独立插件 dsh-qqbot-muu`
+`Node ≥ 22.5` · [MITNC-1.0](LICENSE) · `DSH 桌面端插件` · `独立插件 dsh-qqbot-muu`
 
 </div>
 
 ---
+
+## 小规格云服务器
+
+插件在启动日志中输出 `[resource]`。可用 CPU 不超过 2 核或有效内存不超过 2.5 GiB 时，默认同时处理 1 个入站准备任务、1 个附件下载任务和 1 个模型回合。多个机器人共享当前进程的额度。Linux 同时考虑容器 CPU 和内存限额。
+
+模型回合在宿主确认结束后释放名额。跨会话排队，同会话继续合并。小规格实例最多等待 32 个入站准备任务；聚合窗口满载时延后重试，直达请求超限会返回 `QQBOT_BUSY`，符合既有补答规则的文本登记待补答。队列有容量上限，不能保证超载时保留每个附件或完整刷屏历史。
+
+默认自动估算，其他环境可在启动 DSH 前设置 `QQBOT_TURN_CONCURRENCY=1` 到 `16`，重启生效。2 核 2 GB 建议保留自动档或 1，并使用远程模型。每个独立宿主进程都有自己的额度。此配置不会限制其他程序的内存或 CPU。
+
+浮窗设置「⑱ 低配服务器保护」提供并发保护、卡死自愈两个开关，默认都开。保存后查看进程实际状态。多账号共用进程时只要有账号开启就保留对应保护。关闭并发保护会放开同时运行的回合，建议小服务器保持开启。运维可用 `QQBOT_SELF_HEAL=0` 或 `QQBOT_RESOURCE_GUARD=0` 强制关闭对应功能。
+
+自愈每 5 秒检测一次。进程内存或事件循环告急时先暂缓派发，持续异常再尝试取消回合。独立 Node 宿主支持外部守护，心跳失联约 120 秒后再次探测，确认无响应才尝试重启宿主；30 分钟内最多 3 次。正常退出、手动关闭插件均不重拉。进程退出和整机故障仍需服务管理器和云监控处理。桌面、嵌入式宿主只做软救援。
+
+Linux 上已由 systemd 管理的服务，先配置 `Restart=on-failure` 和 `RestartSec=10s`，再给服务添加 `Environment=QQBOT_GUARD_MODE=supervised`。此时检测到硬卡死后由管理器重拉，避免启动两份。未配置上述模式时，带 systemd 或 PM2 标识的进程默认不启动外部守护。可用 `QQBOT_GUARD_EXTERNAL=0` 单独禁用。首次安装或升级本版应完整重启一次宿主。
 
 ## 当前状态（2026-12-14）
 
@@ -416,4 +430,4 @@ submission/                   插件市场提交条目
 ## 致谢与许可
 
 - 底盘血统来自 `@zaofan/dsh-qqbot`（1.10.39），本包在其基础上深度改造并**已完全独立**（无运行时依赖），与原作者无隶属关系，感谢上游的开源工作
-- MIT © wuwo1979
+- [MITNC-1.0](LICENSE) © wuwo1979。第三方依赖及独立子项目保留各自许可。

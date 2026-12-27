@@ -362,15 +362,9 @@ const BITRATE = 48000;        // edge-tts 默认 mp3 码率 bps，用来估算�
 
 const FALLBACK_PYTHON = String(process.env.QQBOT_PYTHON || 'python');
 
-/** 写死的常用中文音色（不联网查，够用就行） */
-const VOICES = [
-  { id: 'zh-CN-XiaoyiNeural',   name: '晓伊',  tag: '女声·偏幼·可爱' },
-  { id: 'zh-CN-XiaoxiaoNeural', name: '晓晓',  tag: '女声·温柔·通用' },
-  { id: 'zh-CN-YunxiNeural',    name: '云希',  tag: '男声·年轻·清爽' },
-  { id: 'zh-CN-YunyangNeural',  name: '云扬',  tag: '男声·播音·稳重' },
-  { id: 'zh-CN-XiaomoNeural',   name: '晓墨',  tag: '女声·清冷·叙事' },
-  { id: 'zh-CN-YunxiaNeural',   name: '云夏',  tag: '男声·少年·元气' },
-];
+// 群聊只提供已确认的 VoxCPM2 音色，不让适配器在失败时换嗓。
+export const chatVoice = Object.freeze({voice:'xiaolan_vox',provider:'http',model:'voxcpm',strict:true,wslIndex:null});
+const VOICES = [{id:chatVoice.voice,name:'小蓝',tag:'群聊默认 · VoxCPM2'}];
 
 export function listVoices() {
   return VOICES.map((v) => ({ ...v }));
@@ -622,7 +616,7 @@ export async function synthesize(text, opts = {}) {
         return await synthWslIndex(say, { wsl: _wsl, dir, outPath, timeoutMs });
       }
       const endpoint = String(
-        opts.endpoint || process.env.QQBOT_TTS_ENDPOINT || 'http://127.0.0.1:9880/v1/audio/speech',
+        opts.endpoint || process.env.QQBOT_TTS_ENDPOINT || (opts.voice===chatVoice.voice && 'http://127.0.0.1:9881/v1/audio/speech') || 'http://127.0.0.1:9880/v1/audio/speech',
       ).trim();
       const body = {
         // 2026-11-12：原来缺省写 'cosyvoice2'，但适配层只认 breeze/gsv/index，

@@ -1101,6 +1101,8 @@ class ComputeManager:
     def start(self, name: str, timeout: Optional[int] = None) -> Dict[str, Any]:
         self._check_name(name)
         self._check_maintenance(f"start:{name}")
+        if name == "strata" and os.path.exists(os.path.expanduser("~/.qqbot-strata-paused")):
+            raise BackendDisabled("Strata 已手动暂停，请在 QQBot 浮窗恢复按需唤醒")
         b = self.cfg["backends"][name]
         if not b.get("enabled", True):
             raise BackendDisabled(f"{name} 已停用，先在面板启用")
@@ -2341,6 +2343,8 @@ class ComputeManager:
         """请求到达前调用：没起就拉起并等就绪。短租约只覆盖启动过程。"""
         self._check_name(name)
         self._check_maintenance(f"ensure:{name}")
+        if name == "strata" and os.path.exists(os.path.expanduser("~/.qqbot-strata-paused")):
+            raise BackendDisabled("Strata 已手动暂停，请在 QQBot 浮窗恢复按需唤醒")
         b = self.cfg["backends"][name]
         with self.cv:
             # 等别的操作（启动/释放）结束

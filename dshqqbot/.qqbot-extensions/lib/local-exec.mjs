@@ -195,6 +195,7 @@ async function waitWarm(deadlineAt) {
 
 /** 向 compute manager 申请 LLM 资源：ensure（没起就起）+ 租约（防止被人当闲置回收） */
 export async function leaseLlm({ needGb = 16.0, waitMs = 120_000 } = {}) {
+  if ((await import('./strata-control.mjs')).paused()) return {ok:false,error:'Strata 已手动暂停'};
   const ens = await httpJson(`${PANEL}/api/ensure/strata`, {
     method: 'POST', body: { need_gb: needGb, timeout: Math.ceil(waitMs / 1000) }, timeoutMs: waitMs,
   });

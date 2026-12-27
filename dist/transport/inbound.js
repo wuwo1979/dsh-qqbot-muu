@@ -1,3 +1,4 @@
+import {budget, prepareInbound, reserveTurn, submitTurn, releaseTurn} from '../features/resource-budget.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -41,7 +42,8 @@ import { queueFollowup, shouldQueueInbound } from '../features/queued-followup.j
  */
 const DISPATCH_GUARD_TTL_MS = 10 * 60 * 1000;
 const dispatchedKeys = new Map();
-function dispatchKeyOf(scope, peerId, msg) {
+function dispatchKeyOf(scope, peerId, msg, appId) {
+    scope = JSON.stringify([appId,scope]);
     const id = String(msg?.messageId ?? '').trim();
     if (id)
         return `${scope}:${peerId}:id:${id}`;
@@ -106,6 +108,25 @@ export function groupTimeHead(cache, scope, peerId, now = new Date()) {
  * 处理 QQ 入站消息（已经过 SDK 中间件链）
  */
 export async function handleInbound(rawMsg, manager, config, logger, state) {
+    const peer = rawMsg.kind==='group' ? rawMsg.groupOpenid ?? rawMsg.senderId : rawMsg.senderId;
+    const key = JSON.stringify([config.appId,rawMsg.kind,peer]);
+    try {return await prepareInbound(key,()=>processInbound(rawMsg, manager, config, logger, state));}
+    catch (error) {
+        if (error?.code==='QQBOT_BUSY') {
+            logger.warn?.('[resource] 入站已满，请延后重试');
+            // 聚合窗仍有自己的重试，不在这里重复落库。直达的真人文本沿用既有补答准入。
+            if (!state?.resourceWindow && !rawMsg.attachments?.length && catchupEnabled(config)
+                && rawMsg.messageId && rawMsg.senderId && rawMsg.content) {
+                trackInbound({dataRoot:dataRootOf(config),appId:config.appId,scope:rawMsg.kind,peerId:peer,
+                    senderId:rawMsg.senderId,id:rawMsg.messageId,text:String(rawMsg.content),bot:rawMsg.senderIsBot,
+                    mentioned:state?.mention?.wasMentioned===true,logger});
+            }
+        }
+        throw error;
+    }
+}
+
+async function processInbound(rawMsg, manager, config, logger, state) {
     const msg = rawMsg;
     const scope = msg.kind === 'group' ? 'group' : 'c2c';
     const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;
@@ -396,6 +417,20 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
     }
     // v22：只在消息被宿主确认接收（followup / append / 入队）后消费；失败保留待下次安全入站恢复
+    const dispatch = async () => {
+        const agent=record.agent;
+        const lease=await reserveTurn(record,agent,true);
+        if (!lease) throw Error('会话已释放');
+        if (record.turnActive) {
+            releaseTurn(record,lease);
+            throw Error('会话已被其他入口唤醒');
+        }
+        try {
+            record.replyTarget=replyTarget;
+            record.lastInboundAt=Date.now();
+            submitTurn(lease,message,logger);
+        } catch (e) {releaseTurn(record,lease);throw e;}
+    };
     const consumeIntro = () => {
         if (!_introClaim || !_introSessionKey)
             return false;
@@ -686,7 +721,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                     // 2026-09-15: 窗口里任一条 @ 过她 → 本轮算被点名(供下面 !mentioned 豁免与面板标记共用)
                     if (extras.some((e) => e.mentioned))
                         aggMentioned = true;
-                    const others = await Promise.all(extras.map((e) => scorer.score(e.text)));
+                    const others = [];
+                    for (let i=0;i<extras.length;i+=budget.prep)
+                        others.push(...await Promise.all(extras.slice(i,i+budget.prep).map(e=>scorer.score(e.text))));
                     // 候选池 = 当前那条 + 窗口里那几条（每条都带着"是谁说的"）
                     const pool = [
                         { text: scText, score: sc?.score, senderId: msg.senderId, senderName: msg.senderName, mention: mentioned, fromWindow: false },
@@ -1010,7 +1047,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         // 无 append 能力 → 兜底照常 followup(保证消息不丢, 但会唤醒; 罕见路径)
         {
-            const _dk0 = dispatchKeyOf(scope, peerId, msg);
+            const _dk0 = dispatchKeyOf(scope, peerId, msg, config.appId);
             if (alreadyDispatched(_dk0)) {
                 logger.warn(`[dispatch-guard] 同一消息已派发过，跳过重复回合(nothink 兜底): key=${scope}:${peerId}`);
                 discardForRecovery('duplicate-dispatch');
@@ -1018,14 +1055,13 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             }
         }
         record.lastInboundAt = Date.now();
-        record.turnActive = true;
-        record.agent.followup(message);
+        await dispatch();
         consumeIntro();
         logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
         return;
     }
     // 最后一道路径幂等闸：同一条消息（同 messageId，或同会话同内容同时间戳）只叫醒一次。
-    const _dispatchKey = dispatchKeyOf(scope, peerId, msg);
+    const _dispatchKey = dispatchKeyOf(scope, peerId, msg, config.appId);
     if (alreadyDispatched(_dispatchKey)) {
         logger.warn(`[dispatch-guard] 同一消息已派发过，跳过重复回合 key=${scope}:${peerId} id=${String(msg.messageId ?? '').slice(0, 14) || '(无)'}`);
         discardForRecovery('duplicate-dispatch');
@@ -1042,14 +1078,16 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         let _idleTimer;
         try {
             const idle = await Promise.race([
-                Promise.resolve().then(() => record.agent.whenIdle()).then(() => true).catch(() => true),
+                Promise.resolve().then(() => record.agent.whenIdle()).then(result => result !== false).catch(() => false),
                 new Promise((resolve) => {
                     _idleTimer = setTimeout(() => resolve(false), 300);
                     _idleTimer.unref?.();
                 }),
             ]);
-            if (idle === true)
+            if (idle === true) {
                 record.turnActive = false;
+                releaseTurn(record);
+            }
         }
         catch { /* 探测失败按忙处理 */ }
         finally {
@@ -1067,6 +1105,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             record,
             key: _queueKey,
             text: agentBody,
+            replyTarget,
             dedupeMs: 0,
             windowMs: 500,
             makeMessage: createUserMessage,
@@ -1082,11 +1121,14 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             logger.debug(`→ queued(回合忙/待发合并): key=${scope}:${peerId} res=${_qres} turnActive=${record.turnActive === true}`);
             return;
         }
+        if (_qres === 'overloaded') {
+            logger.warn('[resource] 待发队列满，符合条件的文本交给补答巡检');
+            return;
+        }
         logger.warn(`[queued-followup] 入队失败(${_qres})，回落直接 followup: key=${scope}:${peerId}`);
     }
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
-    record.turnActive = true;
-    record.agent.followup(message);
+    await dispatch();
     consumeIntro();
     logger.debug(`→ followup sent: key=${scope}:${peerId}`);
     // 群消息回复后清空历史缓存（避免下次 @ 时重复组包，对齐 openclaw-qqbot dispatch）

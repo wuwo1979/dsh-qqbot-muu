@@ -1,3 +1,4 @@
+import {withDownload} from '../features/resource-budget.js';
 import { downloadFileAttachments } from '../transport/attachment.js';
 import { dataRootOf } from '../gateway/data-root.js';
 export function attachmentProcessor(config, logger) {
@@ -6,7 +7,7 @@ export function attachmentProcessor(config, logger) {
         const cwd = dataRootOf(config); // 附件缓存落数据根(dataRoot || cwd)
         const messageId = msg.messageId ?? 'unknown';
         try {
-            const downloaded = await downloadFileAttachments(msg.attachments, cwd, messageId, logger);
+            const downloaded = msg.attachments?.length ? await withDownload(()=>downloadFileAttachments(msg.attachments, cwd, messageId, logger)) : [];
             ctx.state.downloadedFiles = downloaded;
         }
         catch (err) {

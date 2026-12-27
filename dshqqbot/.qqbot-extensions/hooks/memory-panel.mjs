@@ -17,9 +17,9 @@ import { existsSync, readFileSync, writeFileSync, copyFileSync, appendFileSync, 
 import { join } from 'node:path';
 import { collectMemoryPanel } from '../lib/memory-panel-core.mjs';
 import { digestPerson, digestAll, listTargets } from '../lib/profile-digest.mjs';
-import { rebuildEmbeddings, currentEmbedderInfo, dbHealth, maintainDb, readAudit, exportScope, purgeScope, privacyState, setEncryption } from '../lib/memory.mjs';
+import { rebuildEmbeddings, dbHealth, maintainDb, readAudit, exportScope, purgeScope, privacyState, setEncryption } from '../lib/memory.mjs';
 import { readShares } from '../lib/bili-share.mjs';
-import { health as embedderHealth, loadRetrieval } from '../lib/embedder.mjs';
+import { quickStatus as embedderQuickStatus } from '../lib/embedder.mjs';
 import { loadConfig as loadMemoryConfig } from '../lib/memory.mjs';
 import { loadConfig as loadLlmConfig } from '../lib/local-llm.mjs';
 import { loadGroupTiers, setGroupTier, clearGroupTier, setPersonTier, clearPersonTier, nameMapFor, resolveTierTargets, nickIndexOf } from '../lib/group-tiers.mjs';
@@ -112,11 +112,43 @@ function jobView() {
   return { digest: view(jobs.digest), rebuild: view(jobs.rebuild) };
 }
 
+// 模块级生命周期：宿主热重载 / inject 重复触发时只允许一条路由存活。
+// 2026-12-26 修「记忆页失联」：旧代码每次 run/attach 都注册，且 inject 定时器没随 dispose 清理；
+//   新实例先于旧实例 dispose 挂载会撞 `duplicate exact route`，随后旧实例卸载把路由摘走 → 接口 404。
+let _gen = 0;
+let _attached = false;
+let _disposed = false;
+let _routeDispose = null;
+let _attachTimer = null;
+let _attachRetry = 0;
+let _digestFirst = null;
+let _digestTimer = null;
+
+function _dropRoute() {
+  const d = _routeDispose;
+  _routeDispose = null;
+  if (typeof d === 'function') {
+    try { d(); } catch { /* ignore */ }
+  }
+}
+
 export async function run(env = {}) {
   const { ctx, dataRoot, logger } = env;
+  const gen = ++_gen;
+  // 接管上一代遗留：旧路由先摘、旧定时器先停（旧 dispose 因 gen 不匹配会自动让位）
+  _disposed = false;
+  _attached = false;
+  _attachRetry = 0;
+  _dropRoute();
+  try { clearTimeout(_attachTimer); } catch { /* ignore */ }
+  _attachTimer = null;
+  try { clearTimeout(_digestFirst); clearInterval(_digestTimer); } catch { /* ignore */ }
+  _digestFirst = null;
+  _digestTimer = null;
 
   const attach = (serverCtx, from) => {
     try {
+      if (gen !== _gen || _disposed || _attached) return;
       const ws = serverCtx && serverCtx.webServer;
       if (!ws || typeof ws.register !== 'function') {
         logger?.warn?.('[memory-panel] 宿主没有 webServer，浮窗记忆页不可用');
@@ -143,8 +175,12 @@ export async function run(env = {}) {
               data.config = loadMemoryConfig(dataRoot) || {};
               // 印象保鲜（主人 2026-10-27）：卡片年龄 / 新切片未消化 / 心情是否过期。纯读，不花 token。
               try { data.freshness = personaFreshness(dataRoot, data.config || {}); } catch { /* ignore */ }
-              try { data.embedder = await currentEmbedderInfo(dataRoot); } catch { /* ignore */ }
-              try { data.health = await embedderHealth(dataRoot); } catch { /* ignore */ }
+              // 2026-12-26：改成轻量状态（最多等 1.5s 的 /api/tags），不再现场跑向量探测拖超 12s
+              try {
+                const qs = await embedderQuickStatus(dataRoot);
+                data.embedder = qs.embedder;
+                data.health = qs.health;
+              } catch { /* ignore */ }
               try { data.llm = loadLlmConfig(dataRoot) || {}; } catch { /* ignore */ }
               data.targets = listTargets(dataRoot, { limit: 20 });
               data.tiers = loadGroupTiers(dataRoot, (data.config || {}).groupTiers);
@@ -381,19 +417,26 @@ export async function run(env = {}) {
           }
         },
       });
-      try {
-        if (typeof env.registerDispose === 'function') env.registerDispose(dispose);
-      } catch { /* ignore */ }
+      if (typeof dispose === 'function') _routeDispose = dispose;
+      else if (dispose && typeof dispose.dispose === 'function') _routeDispose = () => dispose.dispose();
+      _attached = true;
+      _attachRetry = 0;
       logger?.info?.(`[memory-panel] 已挂载 /api/qqbot-settings/memory-panel（${from}）`);
     } catch (err) {
-      logger?.warn?.(`[memory-panel] 注册路由失败: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      logger?.warn?.(`[memory-panel] 注册路由失败: ${msg}`);
+      // 热重载时旧实例可能还没卸载完：短暂退避重试，避免新路由直接放弃、旧路由一摘就 404
+      if (gen === _gen && !_disposed && _attachRetry < 8 && /duplicate/i.test(msg)) {
+        _attachRetry += 1;
+        _attachTimer = setTimeout(() => { _attachTimer = null; attach(serverCtx, from); }, 350);
+        try { _attachTimer.unref?.(); } catch { /* ignore */ }
+      }
     }
   };
 
   // 每天把主人的全库历史重建成印象卡（低优先级：只跑一次，失败只记日志，不挡聊天）
-  let digestFirst = null;
-  let digestTimer = null;
   const digestTick = async () => {
+    if (gen !== _gen || _disposed) return;
     if (!dataRoot || jobs.digest) return;
     try {
       const { pickOwner, digestPerson: dp } = await import('../lib/profile-digest.mjs');
@@ -434,15 +477,30 @@ export async function run(env = {}) {
     }
   };
   try {
-    digestFirst = setTimeout(() => { digestTick().catch(() => {}); }, Math.max(5000, Number(env.digestAfterMs) || 60000));
-    digestFirst.unref?.();
-    digestTimer = setInterval(() => { digestTick().catch(() => {}); }, 6 * 3600_000);
-    digestTimer.unref?.();
+    _digestFirst = setTimeout(() => {
+      _digestFirst = null;
+      if (gen !== _gen || _disposed) return;
+      digestTick().catch(() => {});
+    }, Math.max(5000, Number(env.digestAfterMs) || 60000));
+    _digestFirst.unref?.();
+    _digestTimer = setInterval(() => {
+      if (gen !== _gen || _disposed) return;
+      digestTick().catch(() => {});
+    }, 6 * 3600_000);
+    _digestTimer.unref?.();
   } catch { /* ignore */ }
   if (typeof env.registerDispose === 'function') {
     try {
       env.registerDispose(() => {
-        try { clearTimeout(digestFirst); clearInterval(digestTimer); } catch { /* ignore */ }
+        if (gen !== _gen) return; // 已被新一代接管，别误摘新路由
+        _disposed = true;
+        _attached = false;
+        try { clearTimeout(_attachTimer); } catch { /* ignore */ }
+        _attachTimer = null;
+        try { clearTimeout(_digestFirst); clearInterval(_digestTimer); } catch { /* ignore */ }
+        _digestFirst = null;
+        _digestTimer = null;
+        _dropRoute();
       });
     } catch { /* ignore */ }
   }
@@ -451,17 +509,27 @@ export async function run(env = {}) {
   if (ctx && typeof ctx.inject === 'function') {
     const delay = Number(env.injectDelayMs);
     const doInject = () => {
+      _attachTimer = null;
+      if (gen !== _gen || _disposed || _attached) return;
       try {
-        ctx.inject(['webServer'], (serverCtx) => attach(serverCtx, 'inject'));
+        ctx.inject(['webServer'], (serverCtx) => {
+          if (gen !== _gen || _disposed || _attached) return;
+          attach(serverCtx, 'inject');
+        });
       } catch (err) {
         logger?.warn?.(`[memory-panel] inject 失败，尝试直接挂载: ${err instanceof Error ? err.message : String(err)}`);
         attach(ctx, 'direct');
       }
     };
-    try {
-      setTimeout(doInject, Number.isFinite(delay) && delay >= 0 ? delay : 1500);
-    } catch {
-      doInject();
+    // webServer 已经就绪时直接挂（Proxy 拒绝访问时静默走定时 inject）
+    try { if (ctx.webServer) attach(ctx, 'direct'); } catch { /* 需要 inject 后才能读 */ }
+    if (!_attached) {
+      try {
+        _attachTimer = setTimeout(doInject, Number.isFinite(delay) && delay >= 0 ? delay : 1500);
+        try { _attachTimer.unref?.(); } catch { /* ignore */ }
+      } catch {
+        doInject();
+      }
     }
     return { mounted: 'scheduled-inject' };
   }

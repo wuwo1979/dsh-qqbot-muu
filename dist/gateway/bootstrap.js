@@ -50,7 +50,7 @@ const QQBOT_SCRIPTS_ROOT = SCRIPTS_ROOT;
 import { SCRIPTS_ROOT } from '../shared/paths.js';
 import { readCareLists, accessScopeOf } from './access-care.js';
 import { reviewFinalCopy } from '../features/outbound-review.js';
-import { confirmReply, receiptForBatch, originalMessage, catchupEnabled } from '../features/catchup.js';
+import { mergedMessages, confirmReply, receiptForBatch, originalMessage, catchupEnabled } from '../features/catchup.js';
 
 /** 允许出站的本地媒体根目录（P0-4）：[MEDIA]/send_media 只能引用这些目录内的文件
  *  2026-11-28 加 'out'：统一产出目录（图/视频/音频/文本）在 out/ 下，不再走 media/。
@@ -705,7 +705,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             // Only the exact outbound turn may collect this receipt.
             if (target[receiptForBatch]) target[receiptForBatch](id);
             else if (replyId) confirmReply({dataRoot:dataRootOf(config),appId:config.appId,scope:target.scope,
-                peerId:target.targetId,id:replyId,logger});
+                peerId:target.targetId,id:replyId,mergedIds:target[mergedMessages],logger});
         }
         const k = keyOf(target);
         let arr = sentByPeer.get(k);

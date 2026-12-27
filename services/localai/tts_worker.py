@@ -53,6 +53,10 @@ MAX_TEXT = 2000
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+# 2026-12-26: librosa 首次导入时 numba 默认把临时缓存文件写进 site-packages/__pycache__；
+# 本机由算力面板拉起的 worker 在那里 os.open 一直被拒，tempfile 在 except PermissionError
+# 分支反复重试（实测空转 5 分钟仍卡在 librosa→numba 缓存初始化）。改到仓库下可写缓存目录。
+os.environ.setdefault("NUMBA_CACHE_DIR", _ROOT + "/tmp/numba_cache")
 
 sys.path.insert(0, BASE_DIR)
 from tts_voices import DEFAULT_VOICE, list_voices, voice_prefix  # noqa: E402
@@ -239,6 +243,9 @@ def _synth(
     cfg_value: float = 2.0,
     timesteps: int = 10,
     normalize: bool = False,
+    max_len: Optional[int] = None,
+    retry_badcase: bool = True,
+    seed: Optional[int] = None,
 ) -> tuple[np.ndarray, int, float]:
     text = (text or "").strip()
     if not text:
@@ -249,12 +256,20 @@ def _synth(
     model = ensure_loaded(wait=True)
     prefix = "" if reference else voice_prefix(voice)
     full_text = (prefix + text) if prefix else text
+    # 2026-12-26: 防止漏 EOS 时一路生成到默认的 4096 token（可达数分钟并触发多次 badcase 重试）。
+    # 中文正常约 0.1s/字；给足 2 倍以上余量再封顶，长句也不会被截断。
+    if max_len is None:
+        max_len = max(128, min(1024, len(text) * 10 + 24))
+    else:
+        max_len = max(64, min(4096, int(max_len)))
 
     kwargs: Dict[str, Any] = {
         "text": full_text,
         "cfg_value": float(cfg_value),
         "inference_timesteps": int(timesteps),
         "normalize": bool(normalize),
+        "max_len": max_len,
+        "retry_badcase": bool(retry_badcase),
     }
     if reference:
         kwargs["reference_wav_path"] = reference
@@ -265,7 +280,17 @@ def _synth(
 
     with _gen_lock:
         t0 = time.time()
-        wav = model.generate(**kwargs)
+        if seed is None:
+            wav = model.generate(**kwargs)
+        else:
+            # 只在本句生成期间固定噪声，恢复普通语音请求的随机流。
+            torch = _torch()
+            devices = [torch.cuda.current_device()] if DEVICE.startswith("cuda") else []
+            with torch.random.fork_rng(devices=devices):
+                torch.random.default_generator.manual_seed(int(seed) % 2**32)
+                for index in devices:
+                    torch.cuda.default_generators[index].manual_seed(int(seed) % 2**32)
+                wav = model.generate(**kwargs)
         elapsed = time.time() - t0
 
     wav = np.asarray(wav, dtype=np.float32).reshape(-1)
@@ -474,6 +499,9 @@ async def tts(request: Request) -> Response:
             cfg_value=float(body.get("cfg_value") or 2.0),
             timesteps=int(body.get("timesteps") or 10),
             normalize=bool(body.get("normalize")),
+            max_len=body.get("max_len"),
+            retry_badcase=body.get("retry_badcase") is not False,
+            seed=body.get("seed"),
         )
     except HTTPException:
         raise
@@ -522,6 +550,9 @@ async def tts_clone(request: Request) -> Response:
             cfg_value=float(body.get("cfg_value") or 2.0),
             timesteps=int(body.get("timesteps") or 10),
             normalize=bool(body.get("normalize")),
+            max_len=body.get("max_len"),
+            retry_badcase=body.get("retry_badcase") is not False,
+            seed=body.get("seed"),
         )
     except HTTPException:
         raise
@@ -537,7 +568,10 @@ async def tts_clone(request: Request) -> Response:
                 os.remove(p)
             except OSError:
                 pass
-    return _audio_response(wav, sr, fmt, elapsed, "clone", "clone", ref_path=src)
+    response = _audio_response(wav, sr, fmt, elapsed, "clone", "clone", ref_path=src)
+    if body.get("seed") is not None:
+        response.headers["X-TTS-Seed"] = str(int(body["seed"]) % 2**32)
+    return response
 
 if __name__ == "__main__":
     import uvicorn

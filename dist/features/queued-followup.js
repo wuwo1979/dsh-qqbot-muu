@@ -1,3 +1,4 @@
+import {budget,reserveTurn,submitTurn,releaseTurn,retired} from './resource-budget.js';
 /**
  * queued-followup.js — 跨入口「排队消息合并」（2026-12-13）
  *
@@ -13,7 +14,7 @@
  * 这个模块把「同会话的待发消息」合成一条：
  *   · 短窗口（默认 700ms）内进来的多条 → 按顺序拼成一条 followup；
  *   · 回合还在跑 → 不硬塞，等回合结束（有 record.turnActive / agent.whenIdle 两种判据）；
- *   · 等待上限（默认 90s）内一直合并，超时才强制发**一条**（宁可晚，也不能堆 N 条）；
+ *   · 忙碌超过 90 秒只告警，继续合并到 turn/end；
  *   · 相同正文在去重窗口（默认 30s）内只发一次（定时/跨会话重复触发不会叠）。
  *
  * 纪律：
@@ -37,12 +38,12 @@ async function loadCreateUserMessage() {
 const DEFAULT_WINDOW_MS = 700;
 /** 去重窗口：同一段正文在这段时间内只发一次 */
 const DEFAULT_DEDUPE_MS = 30_000;
-/** 回合忙时最多等多久；超时强制发一条（不再等，也绝不把 N 条一次塞给宿主） */
+/** 忙碌告警周期，不是强制发送期限 */
 const DEFAULT_MAX_WAIT_MS = 90_000;
 /** 忙/失败后的重试间隔 */
 const RETRY_MS = 1200;
 /** 单条正文上限，避免把整段上下文塞进队列 */
-import { validDelivery, deferBeforeDispatch } from './catchup.js';
+import { mergedMessages, validDelivery, deferBeforeDispatch } from './catchup.js';
 const MAX_ITEM_CHARS = 4000;
 /** 合并后正文上限 */
 const MAX_MERGED_CHARS = 8000;
@@ -66,8 +67,9 @@ function pruneSeen(q, now) {
       q.seen.delete(text);
   }
   // 条数封顶：极端刷屏时别让去重表无限长
-  if (q.seen.size > 500) {
-    const oldest = [...q.seen.entries()].sort((a, b) => a[1] - b[1]).slice(0, q.seen.size - 400);
+  const cap=budget.small?64:500;
+  if (q.seen.size >= cap) {
+    const oldest = [...q.seen.entries()].sort((a, b) => a[1] - b[1]).slice(0, q.seen.size - Math.floor(cap*.8));
     for (const [text] of oldest)
       q.seen.delete(text);
   }
@@ -94,8 +96,8 @@ function probeIdle(agent, waitMs) {
   });
   const idle = Promise.resolve()
     .then(() => agent.whenIdle())
-    .then(() => true)
-    .catch(() => true);
+    .then(result => result !== false)
+    .catch(() => false);
   return Promise.race([idle, timeout]).finally(() => {
     if (timer)
       clearTimeout(timer);
@@ -112,10 +114,33 @@ async function buildMessage(text, sourceKind, factory) {
   });
 }
 
+// 给每条消息保留首尾（纠正、取消往往在结尾），不要让前两条占满整个窗口。
+function mergeTexts(items) {
+  if (items.length === 1) return items[0].text;
+  const intro = '[待回复消息，按时间先后] 请综合成一次回复，以后续更正或取消为准，避免分条重复回答。';
+  let left = MAX_MERGED_CHARS - intro.length - items.length;
+  const texts = items.map(item => item.text);
+  const order = texts.map((_,i)=>i).sort((a,b)=>texts[a].length-texts[b].length);
+  for (const [pos,i] of order.entries()) {
+    const budget = Math.floor(left/(items.length-pos));
+    if (texts[i].length > budget) {
+      const tail = Math.floor((budget-1)*.6);
+      texts[i] = texts[i].slice(0,budget-tail-1)+'…'+texts[i].slice(-tail);
+    }
+    left -= texts[i].length;
+  }
+  return [intro,...texts].join('\n');
+}
+
 async function drain(key) {
   const q = queues.get(key);
   if (!q || q.sending)
     return;
+  if (retired(q.record)) {
+    clearTimeout(q.timer);
+    queues.delete(key);
+    return;
+  }
   q.sending = true;
   try {
     while (q.items.length > 0) {
@@ -145,41 +170,77 @@ async function drain(key) {
       if (busy) {
         const waited = Date.now() - (q.firstAt || Date.now());
         const maxWait = Math.max(RETRY_MS, Number(q.opts?.maxWaitMs ?? DEFAULT_MAX_WAIT_MS));
-        if (waited < maxWait) {
-          schedule(q, key, RETRY_MS);
-          return;
+        if (waited >= maxWait && Date.now()-(q.warnAt||0)>=maxWait) {
+          q.warnAt=Date.now();
+          if (rec && typeof agent.whenIdle==='function') {
+            const stamp=rec.lastInboundAt, sid=rec.sessionId, target=rec.replyTarget;
+            const idle=await probeIdle(agent,300);
+            if (idle===true && rec===q.record && q.agent===agent && queues.get(key)===q &&
+                rec.sessionId===sid && rec.lastInboundAt===stamp && rec.replyTarget===target) {
+              rec.turnActive=false;
+              releaseTurn(rec);
+              continue;
+            }
+          }
+          q.opts?.logger?.warn?.(`[queued-followup] 回合仍忙，继续合并，未提交宿主 n=${q.items.length}`);
         }
-        // 超时：合并成**一条**强制发。宿主最多排一条，不会堆成 N 个回合。
-        q.opts?.logger?.warn?.(`[queued-followup] 回合忙等超时(${Math.round(waited / 1000)}s)，合并强制发送 key=${key} n=${q.items.length}`);
+        schedule(q,key,RETRY_MS);
+        return;
       }
-      const items = q.items.splice(0, q.items.length);
-      let text = items.join('\n').trim();
-      if (text.length > MAX_MERGED_CHARS)
-        text = text.slice(0, MAX_MERGED_CHARS) + '\n…（后略）';
-      if (!text)
-        continue;
+      // 极端刷屏仍需给每一项留出有效内容。剩余项等本轮结束。
+      // Wait before taking the batch so messages arriving under load still merge.
+      const lease=await reserveTurn(rec,agent);
+      if (!lease || rec?.turnActive || q.agent!==agent || q.record!==rec || queues.get(key)!==q) {
+        if (lease) releaseTurn(lease.owner,lease);
+        if (queues.get(key)===q) {
+          if (retired(q.record)) queues.delete(key);
+          else schedule(q,key,RETRY_MS);
+        }
+        return;
+      }
+      const items = q.items.splice(0, 80);
+      const text = mergeTexts(items);
+      const oldTarget = rec?.replyTarget, oldRetry = rec?.retryCatchup;
       try {
         const options=q.opts;
         const retry=items.length===1 && options.sourceKind==='catchup' ? options.retryCatchup : undefined;
         const message = await buildMessage(text, options.sourceKind, options.makeMessage);
         if(retry?.delivery && (!validDelivery(retry.delivery) || q.items.length)){
+          releaseTurn(lease.owner,lease);
           deferBeforeDispatch(retry.delivery);
           continue;
         }
-        if (rec) rec.retryCatchup=retry;
-        agent.followup(message);
+        if (rec?.turnActive || q.agent!==agent || q.record!==rec || queues.get(key)!==q) {
+          releaseTurn(lease.owner,lease);
+          q.items.unshift(...items);
+          if (queues.get(key)===q) schedule(q,key,RETRY_MS);
+          return;
+        }
+        if (rec) {
+          rec.retryCatchup=retry;
+          const targets=items.flatMap(x=>x.targets || [x.target]).filter(Boolean);
+          const last=targets.at(-1);
+          if (last) {
+            const ids=targets.filter(t=>t.scope===last.scope && t.targetId===last.targetId).map(t=>t.msgId).filter(Boolean);
+            rec.replyTarget={...last,[mergedMessages]:[...new Set(ids)]};
+          }
+        }
+        submitTurn(lease,message,q.opts?.logger);
         if (rec) {
           // 与真人入站同语义：发出去即算回合开始，debounce 见忙会继续攒消息
-          rec.queuedFollowupPending = false;
-          rec.queuedFollowupKey = undefined;
-          rec.turnActive = true;
+          rec.queuedFollowupPending = q.items.length>0;
+          rec.queuedFollowupKey = q.items.length ? key : undefined;
+
           rec.lastInboundAt = Date.now();
         }
-        q.firstAt = 0;
+        q.firstAt = q.items.length ? Date.now() : 0;
+        q.warnAt = 0;
         q.lastSentAt = Date.now();
         q.opts?.logger?.info?.(`[queued-followup] 已合并发送 key=${key} n=${items.length} chars=${text.length}`);
       }
       catch (err) {
+        releaseTurn(lease.owner,lease);
+        if (rec) {rec.replyTarget=oldTarget; rec.retryCatchup=oldRetry}
         // 发送失败：放回队首，等重试（消息不丢）
         q.items.unshift(...items);
         q.opts?.logger?.warn?.(`[queued-followup] followup 失败，稍后重试 key=${key}: ${err instanceof Error ? err.message : String(err)}`);
@@ -199,6 +260,14 @@ async function drain(key) {
   }
   finally {
     q.sending = false;
+    if (queues.get(key)===q && !q.items.length) {
+      clearTimeout(q.timer);
+      const ttl=Math.max(0,Number(q.opts?.dedupeMs ?? DEFAULT_DEDUPE_MS));
+      q.timer=setTimeout(()=>{
+        if (queues.get(key)===q && !q.items.length && !q.sending) queues.delete(key);
+      },ttl);
+      q.timer.unref?.();
+    }
   }
 }
 
@@ -213,9 +282,9 @@ async function drain(key) {
  * @param {object} [opts.logger]
  * @param {number} [opts.windowMs]   攒批窗口（默认 700ms）
  * @param {number} [opts.dedupeMs]   相同正文去重窗口（默认 30s，0=不去重）
- * @param {number} [opts.maxWaitMs]  回合忙时最长等待（默认 90s）
+ * @param {number} [opts.maxWaitMs]  回合忙时告警间隔（默认 90s）
  * @param {Function} [opts.makeMessage] 建 UserMessage 的工厂（默认动态 import 宿主的 createUserMessage）
- * @returns {'queued'|'dup'|'no-followup'|'no-key'}
+ * @returns {'queued'|'dup'|'no-followup'|'no-key'|'overloaded'}
  */
 export function queueFollowup(opts = {}) {
   const agent = opts.agent;
@@ -225,11 +294,24 @@ export function queueFollowup(opts = {}) {
   if (!text)
     return 'queued';
   const record = opts.record;
+  if (retired(record)) return 'no-followup';
   const key = String(opts.key || record?.sessionKey || agent?.session?.id || agent?.id || '');
   if (!key)
     return 'no-key';
   const now = Date.now();
   let q = queues.get(key);
+  if (!q && queues.size >= budget.backlog*2) {
+    for (const [id,old] of queues) {
+      if (!old.sending && !old.items.length) {
+        clearTimeout(old.timer);
+        queues.delete(id);
+      }
+    }
+    if (queues.size >= budget.backlog*2) {
+      opts.logger?.warn?.('[resource] 待发会话已满，拒绝新增会话');
+      return 'overloaded';
+    }
+  }
   if (!q) {
     q = {
       items: [], agent, record, timer: null, sending: false,
@@ -245,26 +327,32 @@ export function queueFollowup(opts = {}) {
     deferBeforeDispatch(q.opts.retryCatchup.delivery);
     q.items.length=0;
   }
-  q.opts = { ...q.opts, ...opts, retryCatchup:opts.retryCatchup };
+  q.opts = { ...opts, text:undefined };
   pruneSeen(q, now);
   const dedupeMs = opts.retryCatchup?.delivery ? 0 : Number(q.opts?.dedupeMs ?? DEFAULT_DEDUPE_MS);
+  const itemText = text.length > MAX_ITEM_CHARS ? text.slice(0, 1999) + '…' + text.slice(-2000) : text;
   if (dedupeMs > 0) {
-    const hit = q.seen.get(text);
+    const hit = q.seen.get(itemText);
     if (typeof hit === 'number' && now - hit < dedupeMs) {
       q.opts?.logger?.debug?.(`[queued-followup] 去重丢弃 key=${key}: ${text.slice(0, 30)}`);
       return 'dup';
     }
   }
   if (dedupeMs > 0)
-    q.seen.set(text, now);
-  const itemText = text.length > MAX_ITEM_CHARS ? text.slice(0, MAX_ITEM_CHARS) + '\n…（后略）' : text;
+    q.seen.set(itemText, now);
   // 已在队列里的一模一样正文不再塞第二份：dedupeMs 只拦“发出去之后”的重复，
   // 这条拦“还没发出去就被重复入队”（多入口/重试帧进来时常见）。
-  if (q.items.includes(itemText)) {
+  if (q.items.some(x=>opts.replyTarget?.msgId ? x.target?.msgId===opts.replyTarget.msgId : x.text===itemText)) {
     q.opts?.logger?.debug?.(`[queued-followup] 队列内同文去重 key=${key}: ${text.slice(0, 30)}`);
     return 'dup';
   }
-  q.items.push(itemText);
+  if (q.items.length>=80) {
+    // Preserve bounded context and all delivery ids while compacting a burst.
+    const first=q.items.splice(0,40);
+    q.items.unshift({text:mergeTexts(first),target:first.at(-1).target,
+      targets:first.flatMap(x=>x.targets || [x.target]).filter(Boolean).slice(-160)});
+  }
+  q.items.push({text:itemText,target:opts.replyTarget});
   if (!q.firstAt)
     q.firstAt = now;
   // ★ 不直接置 turnActive：那会让 drain 自己以为回合已经开始，永远等不到 turn/end。
@@ -309,6 +397,7 @@ export function shouldQueueInbound(record, key) {
 /** 清空内存状态（测试隔离用） */
 export function resetQueuedFollowups() {
   for (const q of queues.values()) {
+    releaseTurn(q.record || q.agent);
     if (q.timer)
       clearTimeout(q.timer);
   }

@@ -19,7 +19,8 @@
  * 返回的是**正斜杠**路径：Windows 上拼 URL / 正则 / 跨平台分支都省事，
  * 而 node 的 fs/path 在 Windows 上接受正斜杠，所以不需要再转回去。
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
 
 let cached = ''
 
@@ -55,6 +56,14 @@ export function repoRoot() {
     let d = here
     for (let i = 0; i < 6; i += 1) {
       if (!d) break
+      // 已安装副本也有 dshqqbot/，须先读取安装时记录的真实仓库。
+      if (looksLikeRepo(d) && existsSync(d + '/config/repo-root.json')) {
+        try {
+          const hint=JSON.parse(readFileSync(d+'/config/repo-root.json','utf8').replace(/^\uFEFF/,'')).root
+          if (typeof hint==='string' && isAbsolute(hint) && looksLikeRepo(norm(hint)) &&
+              existsSync(resolve(hint,'package.json'))) cands.push(norm(resolve(hint)))
+        } catch { /* 损坏指针只回退当前候选 */ }
+      }
       cands.push(d)
       const k = d.lastIndexOf('/')
       d = k > 0 ? d.slice(0, k) : ''

@@ -650,7 +650,9 @@ function llmTimeout(opts) {
  * 这里在连接失败时拉一次启动脚本；3 分钟内只拉一次，避免每次失败都开一个进程。
  */
 let _strataWakeAt = 0;
+import { homedir as localHome } from 'node:os';
 async function wakeStrata() {
+    if (existsSync(join(localHome(), '.qqbot-strata-paused'))) return false;
     const cmd = String(CFG.strataStartCmd || '').trim();
     if (!cmd) return false;
     const now = Date.now();

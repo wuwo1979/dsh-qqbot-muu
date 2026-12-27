@@ -14,6 +14,7 @@ import { stripInjectedBlocks, stripToolMarkup } from './msg-history.js';
 import { decideRetry, serviceRefOf } from './model-recovery.js';
 const require = createRequire(import.meta.url);
 const DAY = 86400000, GRACE = 120000, LEASE_MS = 120000;
+export const mergedMessages = Symbol('catchup.mergedMessages');
 export const originalMessage = Symbol('catchup.originalMessage');
 const digest = s => createHash('sha256').update(s).digest('hex');
 // Each claim owns a fresh receipt identity, including operator retries.
@@ -114,18 +115,21 @@ export function confirmReply(m){
   try {
     db=open(m.dataRoot,m.appId);
     transaction(db,()=>{
-      const args=[m.scope,String(m.peerId),digest(String(m.id))];
-      const row=db.prepare('SELECT batch,state FROM pending WHERE scope=? AND peer=? AND id=?').get(...args);
-      if(!row || !['waiting','claimed','submitted','uncertain'].includes(row.state)) return;
-      const state=m.uncertain?'uncertain':'ack';
-      db.prepare("UPDATE pending SET state=?,body=CASE WHEN ?='ack' THEN '' ELSE body END,reason=? WHERE scope=? AND peer=? AND id=?")
-        .run(state,state,state,...args);
-      if (!row.batch) return;
-      const b=db.prepare('SELECT * FROM batches WHERE batch=?').get(row.batch);
-      if (!b || !['claimed','submitted','uncertain'].includes(b.state)) return;
-      const remaining=db.prepare("SELECT 1 FROM pending WHERE batch=? AND state IN ('waiting','claimed','submitted','uncertain') AND id<>?").get(row.batch,args[2]);
-      if(!remaining) closeBatch(db,b,state,state);
-      else if(m.uncertain) db.prepare("UPDATE batches SET state='uncertain',version=version+1,reason='partial-unknown',updatedAt=? WHERE batch=?").run(Date.now(),b.batch);
+      const ids=Array.isArray(m.mergedIds) && m.mergedIds.includes(m.id) ? m.mergedIds : [m.id];
+      for (const id of new Set(ids)) {
+        const args=[m.scope,String(m.peerId),digest(String(id))];
+        const row=db.prepare('SELECT batch,state FROM pending WHERE scope=? AND peer=? AND id=?').get(...args);
+        if(!row || !['waiting','claimed','submitted','uncertain'].includes(row.state)) continue;
+        const state=m.uncertain?'uncertain':'ack';
+        db.prepare("UPDATE pending SET state=?,body=CASE WHEN ?='ack' THEN '' ELSE body END,reason=? WHERE scope=? AND peer=? AND id=?")
+          .run(state,state,state,...args);
+        if (!row.batch) continue;
+        const b=db.prepare('SELECT * FROM batches WHERE batch=?').get(row.batch);
+        if (!b || !['claimed','submitted','uncertain'].includes(b.state)) continue;
+        const remaining=db.prepare("SELECT 1 FROM pending WHERE batch=? AND state IN ('waiting','claimed','submitted','uncertain') AND id<>?").get(row.batch,args[2]);
+        if(!remaining) closeBatch(db,b,state,state);
+        else if(m.uncertain) db.prepare("UPDATE batches SET state='uncertain',version=version+1,reason='partial-unknown',updatedAt=? WHERE batch=?").run(Date.now(),b.batch);
+      }
     });
   } catch {m.logger?.warn?.('[catchup] QQ 回执写入失败')}
   finally {db?.close()}

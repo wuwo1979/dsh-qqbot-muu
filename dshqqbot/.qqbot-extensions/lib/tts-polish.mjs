@@ -338,7 +338,7 @@ export async function synthesizeWarm(text, opts = {}) {
         ? { ...whole, parts: 1, fallback: 'single-pass', rate, pitch, seconds: Number((whole.ms / 1000).toFixed(2)) }
         : { ok: false, error: 'seg ' + (i + 1) + ': ' + r.error + ' / whole: ' + whole.error };
     }
-    segs.push({ path: r.path, pauseMs: parts[i].pauseMs, text: parts[i].text });
+    segs.push({ path: r.path, bytes:r.bytes, ms:r.ms, pauseMs: parts[i].pauseMs, text: parts[i].text });
   }
 
   const ffmpeg = String(opts.ffmpeg || findFfmpeg());
@@ -347,8 +347,8 @@ export async function synthesizeWarm(text, opts = {}) {
     const one = segs.length === 1 ? segs[0] : null;
     if (one) {
       return {
-        ok: true, path: one.path, ms: 0, bytes: 0,
-        parts: 1, rate, pitch, engine: 'edge', post: false,
+        ok: true, path: one.path, ms: one.ms || 0, bytes: one.bytes || 0,
+        parts: 1, rate, pitch, engine: opts.model || opts.provider || 'edge', post: false,
         ms_elapsed: Date.now() - started,
       };
     }
@@ -417,7 +417,7 @@ export async function synthesizeWarm(text, opts = {}) {
     pitch,
     post: !!af,
     bytes: pcm.length,
-    engine: 'edge',
+    engine: opts.model || opts.provider || 'edge',
     ms_elapsed: Date.now() - started,
   };
 }

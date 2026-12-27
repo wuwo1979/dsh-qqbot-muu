@@ -1,3 +1,4 @@
+import {withDownload} from '../features/resource-budget.js';
 /**
  * 被引用消息里的**图片预取**（2026-10-01 主人要求：「为什么没尽可能地转换成本地路径」）。
  *
@@ -51,9 +52,9 @@ export async function prefetchQuoteImages(quote, dataRoot, logger) {
     const atts = Array.isArray(quote?.attachments) ? quote.attachments : [];
     if (!atts.length || !dataRoot)
         return 0;
-    let done = 0;
+    let done = 0, attempted=0;
     for (const a of atts) {
-        if (done >= MAX_IMAGES)
+        if (attempted >= MAX_IMAGES)
             break;
         const url = String(a?.url ?? '').trim();
         if (!/^https?:\/\//i.test(url))
@@ -63,16 +64,24 @@ export async function prefetchQuoteImages(quote, dataRoot, logger) {
         if (lookupImagePath(url))
             continue; // 缓存已有 → 同步侧本来就能命中
         try {
-            const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-            if (!res.ok) {
-                logger?.debug?.(`[引用图片预取] HTTP ${res.status}: ${url.slice(0, 80)}`);
-                continue;
-            }
-            const buf = Buffer.from(await res.arrayBuffer());
-            if (buf.length === 0 || buf.length > 12 * 1024 * 1024) {
-                logger?.debug?.(`[引用图片预取] 体积异常(${buf.length}B), 跳过`);
-                continue;
-            }
+            attempted++;
+            const buf=await withDownload(async()=>{
+                const res=await fetch(url,{signal:AbortSignal.timeout(TIMEOUT_MS)});
+                const cap=12*1024*1024;
+                if (!res.ok || Number(res.headers.get('content-length'))>cap) {
+                    await res.body?.cancel();
+                    return null;
+                }
+                const chunks=[];
+                let size=0;
+                for await (const chunk of res.body) {
+                    size+=chunk.length;
+                    if (size>cap) return null;
+                    chunks.push(chunk);
+                }
+                return size ? Buffer.concat(chunks,size) : null;
+            });
+            if (!buf) continue;
             const dir = join(dataRoot, '.qqbot', 'referenced');
             mkdirSync(dir, { recursive: true });
             const sha1 = createHash('sha1').update(buf).digest('hex').slice(0, 12);

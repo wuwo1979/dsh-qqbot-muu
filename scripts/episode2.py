@@ -27,12 +27,17 @@ import sys
 import time
 import urllib.request
 
-CREATE_NO_WINDOW = 0x08000000
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import episode_media as media
+import tempfile
+from pathlib import Path
 
 
 def _resolve_root():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for cand in [os.environ.get("QQBOT_ROOT"), here]:
+    for cand in [os.environ.get("QQBOT_ROOT"), os.environ.get("QQBOT_REPO_ROOT"), media.project_hint(here), here]:
         if cand and os.path.isdir(os.path.join(os.path.abspath(cand), ".models")):
             return os.path.abspath(cand)
     d = here
@@ -158,6 +163,8 @@ def http_post(path, body, timeout=900, raw=False):
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read()
+        if path == "/tts/clone" and "seed" in body and r.headers.get("X-TTS-Seed") != str(body["seed"]):
+            log("当前语音服务未确认随机种子，请更新并重启 LocalAI 和 TTS worker")
         return data if raw else json.loads(data.decode("utf-8", "replace"))
 
 
@@ -303,15 +310,19 @@ def step_refs(story, work, recipe, force=False, timeout=1800, dry=False):
     model = story.get("model_sheet") or story.get("model_bg") or "krea"
     steps = story.get("steps_bg") or 30
     guidance = story.get("guidance_bg") or 4.0
+    img_timeout = max(60, int(story.get("image_timeout") or 1800))
     args = [PY, "-u", os.path.join(SCRIPTS, "gen-image.py"), "-p", prompt,
             "--model", model, "--w", str(gw), "--h", str(gh),
             "--seed", str(story.get("character_sheet_seed") or 2026120601),
             "-o", dst, "--no-cool", "--json",
-            "--steps", str(steps), "--guidance", str(guidance)]
+            "--steps", str(steps), "--guidance", str(guidance),
+            "--timeout", str(img_timeout)]
     neg = story.get("negative") or recipe.get("negative") or ""
     if neg:
         args += ["-n", neg]
-    r = run_json(args, timeout)
+    # 外层等得比生图器久一点：让 gen-image 自己报告「等待超时」，
+    # 别在外层把还在正常轮询/release 的子进程直接砍掉。
+    r = run_json(args, max(timeout, img_timeout + 180))
     ok = bool(r.get("json") and r["json"].get("ok"))
     log("角色设定图 -> %s %ss" % ("ok" if ok else "FAIL", r["seconds"]))
     if not ok:
@@ -349,6 +360,7 @@ def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
     model_bg = story.get("model_bg") or "krea"
     negative = story.get("negative") or recipe.get("negative") or ""
     gw, gh = gen_size(story)
+    img_timeout = max(60, int(story.get("image_timeout") or 1800))
     out = []
     for s in story["shots"]:
         mode = shot_mode(story, s, ref, assume_ref=dry)
@@ -373,7 +385,8 @@ def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
             args = [PY, "-u", os.path.join(SCRIPTS, "gen-image.py"), "-p", prompt,
                     "--model", model, "--ref", ref,
                     "--seed", str(s["seed"]), "-o", dst, "--no-cool", "--json",
-                    "--steps", str(steps), "--guidance", str(guidance)]
+                    "--steps", str(steps), "--guidance", str(guidance),
+                    "--timeout", str(img_timeout)]
         else:
             model, steps = model_bg, (story.get("steps_bg") or 30)
             guidance = story.get("guidance_bg") or 4.0
@@ -383,7 +396,10 @@ def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
                     "--steps", str(steps), "--guidance", str(guidance)]
             if negative:
                 args += ["-n", negative]
-        r = run_json(args, timeout)
+            args += ["--timeout", str(img_timeout)]
+        # 2026-12-26: krea2 在 2080Ti 上单张可能超过 gen-image 默认 600s；
+        # 内层等待与外层子进程超时统一由 image_timeout 决定，外层留 180s 收尾余量。
+        r = run_json(args, max(timeout, img_timeout + 180))
         ok = bool(r.get("json") and r["json"].get("ok"))
         out.append({"id": s["id"], "path": dst, "ok": ok, "mode": mode, "prompt": prompt,
                     "params": {"model": model, "steps": steps, "guidance": guidance,
@@ -432,42 +448,18 @@ def step_enhance(story, work, force=False):
 
 
 def ensure_shared_ref(story, work, voice):
-    """参考音存到共享目录：所有片子共用同一个音色文件，音色不会一部一个样。
-
-    v3 改动：优先用 `scripts/voice-unify.py` 产出的统一音色（ref-<voice>.wav + 同名 .txt）。
-    那个文件是「VoxCPM2 念原文 → RVC 换成同一个嗓子」得到的，所以**短片说话和唱歌是同一个人**。
-    没有统一音色时才回落到「直接用 VoxCPM2 内置音色念一段」，但那会和唱歌不是一个嗓子，
-    所以只允许 VoxCPM2 自己的音色名；别的名字直接报错，不静默降级。
-    """
-    os.makedirs(SHARED, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9_-]", "", voice)
-    ref = os.path.join(SHARED, "ref-%s.wav" % safe)
-    txt = os.path.join(SHARED, "ref-%s.txt" % safe)
-    if os.path.exists(ref) and os.path.getsize(ref) > 4096:
-        if os.path.exists(txt):
-            with open(txt, "r", encoding="utf-8") as f:
-                return ref, f.read().strip()
-        return ref, (story.get("voice_ref_text") or "今天风不大，我把桌子挪到了窗边，先把显示器接好。")
-    if safe not in ("zh_female", "zh_male", "female", "male"):
-        raise RuntimeError(
-            "共享目录里没有统一音色 ref-%s.wav，而 %r 也不是 VoxCPM2 的内置音色名。\n"
-            "先跑：python scripts/voice-unify.py --voice %s   （让说话和唱歌用同一个嗓子）"
-            % (safe, voice, safe))
-    text = story.get("voice_ref_text") or "今天风不大，我把桌子挪到了窗边，先把显示器接好。"
-    raw = http_post("/tts", {"text": text, "format": "wav", "speed": 1.0, "voice": voice},
-                    timeout=1800, raw=True)
-    with open(ref, "wb") as f:
-        f.write(raw)
-    with open(txt, "w", encoding="utf-8") as f:
-        f.write(text)
-    log("共享参考音已生成: %s (%.2fs)" % (ref, probe_dur(ref)))
-    return ref, text
+    return media.narration_ref(SHARED)
 
 
-def step_tts(story, work, force=False):
+def step_tts(story, work, force=False, *, audit_only=False):
     """逐句配音：每个 shot 的 lines[] 各生成一条，句尾留 250ms 呼吸，字幕按句对齐。"""
-    voice = story.get("voice") or "zh_female"
+    voice = "zh_female"
     ref, ref_text = ensure_shared_ref(story, work, voice)
+    checker = media.voice_checker(ROOT,story,ref,log)
+    reference = media.file_hash(ref)
+    if story.get("voice_ref_sha256",reference).lower() != reference.lower():
+        raise RuntimeError("本片指定的旁白参考音指纹不匹配")
+    params = media.voice_settings(story, reference)
     vdir = os.path.join(work, "voices")
     os.makedirs(vdir, exist_ok=True)
     out = []
@@ -476,49 +468,60 @@ def step_tts(story, work, force=False):
         s_lines = []
         for i, text in enumerate(lines, 1):
             dst = os.path.join(vdir, "line-%s-%02d.wav" % (s["id"], i))
-            if os.path.exists(dst) and not force:
-                s_lines.append({"i": i, "path": dst, "dur": round(probe_dur(dst), 2),
-                                "text": text, "cached": True})
-                continue
             t0 = time.time()
-            raw = http_post("/tts/clone", {"text": text, "format": "wav",
-                                           "speed": story.get("speed") or 1.0,
-                                           "ref_audio_path": ref, "prompt_text": ref_text},
-                            timeout=1800, raw=True)
-            tmp = os.path.join(vdir, "_tmp.wav")
-            with open(tmp, "wb") as f:
-                f.write(raw)
-            # 句内归一：同一段旁白里每句一样响
-            r = run_json([PY, "-u", os.path.join(SCRIPTS, "media-enhance.py"), "audio",
-                          "-i", tmp, "-o", dst, "--json"], 300)
-            j = r.get("json") or {}
-            if not j.get("ok"):
-                raise RuntimeError("配音归一失败 %s-%02d: %s" % (s["id"], i, j.get("error")))
+            body = {"text": text, "format": "wav",
+                    "speed": story.get("speed") or 1.0,
+                    "ref_audio_path": ref,
+                    # 2026-12-26: 只拿参考音做零样本克隆；prompt_text 续写模式在本机曾出现
+                    # 漏 EOS、生成数分钟不返回。story.tts_prompt_text=false 时只传 reference。
+                    "max_len": int(story.get("tts_max_len") or max(128, min(1024, len(text) * 10 + 24))),
+                    "retry_badcase": story.get("tts_retry_badcase", True)}
+            if ref_text and story.get("tts_prompt_text", True):
+                body["prompt_text"] = ref_text
+            body.update(params)
+            if media.file_hash(ref) != reference:
+                raise RuntimeError("参考音在合成过程中发生变化，请从 tts 重新开始")
+            key = media.signature(["voice-v4-normalized", reference, body, bool(checker), story.get("voice_min_similarity",0.55)])
+            threshold = float(story.get("voice_min_similarity",0.55))
+            # 旧缓存只有在文本、参考音、参数、文件内容一致且能重新实测时才复用。
+            legacy = media.signature(["voice-v3", reference, body, True, story.get("voice_min_similarity",0.55)])
+            if not force and (media.current(dst, key) or (checker and media.current(dst, legacy))):
+                score = checker.score(Path(dst)) if checker else None
+                if not checker or score >= threshold:
+                    s_lines.append({"i": i, "path": dst, "dur": round(probe_dur(dst), 2),
+                                    "text": text, "similarity":score, "cached": True})
+                    continue
+            if audit_only:
+                raise RuntimeError("镜头 %s 第 %d 句配音已过期或音色不符，请先重跑 tts" % (s["id"],i))
+            # 每个候选先归一再测音色，所有尝试失败也不覆盖旧文件。
+            with tempfile.TemporaryDirectory(dir=vdir) as temp:
+                src, normalized = Path(temp)/"take.wav", Path(temp)/"normalized.wav"
+                j = {}
+                def normalized_take(*args, **kwargs):
+                    nonlocal j
+                    src.write_bytes(http_post(*args, **kwargs))
+                    normalized.unlink(missing_ok=True)
+                    r = run_json([PY, "-u", os.path.join(SCRIPTS, "media-enhance.py"), "audio",
+                                  "-i", str(src), "-o", str(normalized), "--json"], 300)
+                    j = r.get("json") or {}
+                    if not j.get("ok") or probe_dur(str(normalized)) <= 0:
+                        raise RuntimeError("配音归一失败 %s-%02d: %s" % (s["id"], i, j.get("error")))
+                    return normalized.read_bytes()
+                _,score,used_seed = media.take_voice(normalized_take,body,checker,story,vdir,
+                                                      "镜头 %s 第 %d 句" % (s["id"],i),log)
+                if media.file_hash(ref) != reference:
+                    raise RuntimeError("参考音已变化")
+                os.replace(normalized,dst)
+            media.remember(dst, key, reference=reference, seed=used_seed, similarity=score)
             s_lines.append({"i": i, "path": dst, "dur": round(probe_dur(dst), 2),
-                            "text": text, "seconds": round(time.time() - t0, 1),
+                            "text": text, "similarity": score, "seed":used_seed, "seconds": round(time.time() - t0, 1),
                             "loudness": [j.get("loudness_before"), j.get("loudness_after")]})
             log("tts %s-%02d -> %.2fs" % (s["id"], i, probe_dur(dst)))
         out.append({"id": s["id"], "lines": s_lines})
+    audit = {"reference":reference,"checked":bool(checker),"lines":[
+        {"file":os.path.basename(x["path"]),"score":x["similarity"]} for shot in out for x in shot["lines"]]}
+    Path(work,"voice-audit.json").write_text(json.dumps(audit,indent=2),"utf8")
     return out, ref
-
-
-def kb_filter(motion, frames, w, h):
-    pre_w, pre_h = w * 2, h * 2
-    if motion == "out":
-        z = "max(1.10-0.10*on/%d,1.0)" % frames
-        x, y = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
-    elif motion == "left":
-        z = "1.08"
-        x, y = "(iw-iw/zoom)*on/%d" % frames, "ih/2-(ih/zoom/2)"
-    elif motion == "right":
-        z = "1.08"
-        x, y = "(iw-iw/zoom)*(1-on/%d)" % frames, "ih/2-(ih/zoom/2)"
-    else:
-        z = "min(1.0+0.10*on/%d,1.10)" % frames
-        x, y = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
-    return ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-            "zoompan=z='%s':x='%s':y='%s':d=%d:s=%dx%d:fps=%d"
-            % (pre_w, pre_h, pre_w, pre_h, z, x, y, frames, w, h, 30))
 
 
 def step_clips(story, work, force=False):
@@ -538,17 +541,15 @@ def step_clips(story, work, force=False):
         frames = int(round(dur * fps))
         dst = os.path.join(cdir, "clip-%s.mp4" % s["id"])
         meta = {"id": s["id"], "dur": dur, "lines": [round(d, 2) for d in durs]}
-        if os.path.exists(dst) and not force:
+        if any(d <= 0 for d in durs):
+            raise RuntimeError("配音缺失，请先运行 tts")
+        key = media.signature(["motion-v2", w, h, fps, frames, s.get("motion","in")], [img]+line_paths)
+        if not force and media.current(dst, key):
             out.append(dict(meta, path=dst, cached=True))
             log("clip %s 已存在（%.2fs），跳过" % (s["id"], dur))
             continue
         # 画面
-        r = run([FFMPEG, "-y", "-loop", "1", "-framerate", str(fps), "-i", img,
-                 "-t", "%.2f" % dur, "-vf", kb_filter(s.get("motion", "in"), frames, w, h),
-                 "-c:v", "libx264", "-crf", "17", "-preset", "medium",
-                 "-pix_fmt", "yuv420p", "-an", dst], 900)
-        if r["rc"] != 0:
-            raise RuntimeError("片段生成失败 %s: %s" % (s["id"], r["stderr_tail"]))
+        r = media.render(FFMPEG, img, dst, s.get("motion","in"), frames, w, h, fps)
         # 音轨：逐句拼接，句间 250ms 静音，尾部补到整镜
         parts, delays = [], []
         t = 0.0
@@ -584,6 +585,7 @@ def step_clips(story, work, force=False):
         if r3["rc"] != 0:
             raise RuntimeError("合流失败 %s: %s" % (s["id"], r3["stderr_tail"]))
         os.replace(mix, dst)
+        media.remember(dst,key)
         out.append(dict(meta, path=dst, cached=False, call=r3))
         log("clip %s -> %.2fs（%d 句）" % (s["id"], dur, n))
     return out
@@ -631,7 +633,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 def step_final(story, work, clips, mix, force=False, bgm=""):
     final = os.path.join(work, "final.mp4")
-    if os.path.exists(final) and not force:
+    bgm_path = ""
+    for cand in ([bgm] if bgm else []) + [
+            os.path.join(ROOT, "data", "bili-ops", "bgm", "underwater.m4a")]:
+        if story.get("bgm_enabled", True) and cand and os.path.exists(cand):
+            bgm_path = cand
+            break
+    final_key = media.signature(["final-v2",story,mix,[(c["id"],c["dur"],c.get("lines")) for c in clips]],
+                                [c["path"] for c in clips]+([bgm_path] if bgm_path else []))
+    if not force and media.current(final,final_key):
         log("final 已存在，跳过（要重做加 --force final）")
         return {"path": final, "cached": True, "dur": round(probe_dur(final), 2)}
     lst = os.path.join(work, "concat.txt")
@@ -652,12 +662,6 @@ def step_final(story, work, clips, mix, force=False, bgm=""):
     vf = "ass=subs.ass,fade=t=in:st=0:d=%.2f,fade=t=out:st=%.2f:d=%.2f" % (
         float(mix["master"].get("fade_in_s") or 0.6), fade_out,
         float(mix["master"].get("fade_out_s") or 0.8))
-    bgm_path = ""
-    for cand in ([bgm] if bgm else []) + [
-            os.path.join(ROOT, "data", "bili-ops", "bgm", "underwater.m4a")]:
-        if cand and os.path.exists(cand):
-            bgm_path = cand
-            break
     if bgm_path:
         # 人声归一 → BGM 先归一（两遍先扫一遍还是单遍？这里用 loudnorm 单遍，误差 <1dB）
         # → sidechaincompress 让 BGM 在人声出现时自动压低 duck dB → 限幅收尾
@@ -702,6 +706,7 @@ def step_final(story, work, clips, mix, force=False, bgm=""):
         r2 = run(args, 1800, cwd=work)
     if r2["rc"] != 0:
         raise RuntimeError("终混失败: %s" % r2["stderr_tail"])
+    media.remember(final,final_key)
     return {"path": final, "cached": False, "dur": round(probe_dur(final), 2),
             "subs_seconds": total, "bgm": bgm_path, "mix": mix, "call": r2}
 
@@ -790,20 +795,14 @@ def main(argv=None):
             tts, ref = step_tts(story, work, force=("tts" in frc))
             report["steps"]["tts"] = tts
             report["voice_ref"] = ref
-        clips = report["steps"].get("clips") or []
-        if "clips" in todo:
+        if "tts" not in todo and ("clips" in todo or "final" in todo):
+            step_tts(story, work, audit_only=True)
+        clips = []
+        # 单独合片也校验各镜头内嵌的音轨，失效时只重建受影响的镜头。
+        if "clips" in todo or "final" in todo:
             clips = step_clips(story, work, force=("clips" in frc))
             report["steps"]["clips"] = clips
         if "final" in todo:
-            if not clips:
-                clips = [{"id": s["id"],
-                          "path": os.path.join(work, "clips", "clip-%s.mp4" % s["id"]),
-                          "dur": round(probe_dur(os.path.join(work, "clips",
-                                                              "clip-%s.mp4" % s["id"])), 2),
-                          "lines": [round(probe_dur(os.path.join(work, "voices",
-                                                                 "line-%s-%02d.wav" % (s["id"], i))), 2)
-                                    for i in range(1, len(s.get("lines") or [1]) + 1)]}
-                         for s in story["shots"]]
             report["steps"]["final"] = step_final(story, work, clips, mix,
                                                   force=("final" in frc), bgm=a.bgm)
     except Exception as e:

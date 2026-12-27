@@ -88,7 +88,7 @@ WORKER_START_TIMEOUT = float(os.environ.get("LOCALAI_WORKER_START_TIMEOUT", "90"
 _TTS_FWD_HEADERS = {
     "x-tts-mode", "x-tts-voice", "x-tts-sample-rate", "x-tts-duration-ms",
     "x-tts-elapsed-ms", "x-tts-format", "x-tts-vram-alloc-mb", "x-tts-vram-peak-mb",
-    "x-tts-note", "x-tts-ref",
+    "x-tts-note", "x-tts-ref", "x-tts-seed",
 }
 
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")

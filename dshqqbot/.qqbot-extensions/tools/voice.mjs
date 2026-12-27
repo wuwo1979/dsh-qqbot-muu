@@ -1,3 +1,4 @@
+import { chatVoice } from '../lib/tts-core.mjs';
 // P2（2026-12-21）：原来这里是 39 份一模一样的复制，已收进 lib/repo-root.mjs。
 // 保留 __repoRoot 这个名字，调用点不用改。
 const __repoRoot = repoRoot
@@ -40,7 +41,7 @@ function dataRoot(env) {
 }
 
 function voiceCfg(root) {
-  const def = { voice: 'zh-CN-XiaoyiNeural', rate: '+8%', pitch: '+10Hz', timeoutMs: 20000 };
+  const def = { ...chatVoice, rate: '+8%', pitch: '+10Hz', timeoutMs: 20000 };
   try {
     const p = join(root, '.qqbot-extensions', 'voice-config.json');
     if (!existsSync(p)) return def;
@@ -77,7 +78,7 @@ export default {
   inputSchema: {
     action: { type: 'string', description: 'say(默认，念出来) | list(列音色) | status(待发队列)' },
     text: { type: 'string', description: 'say 必填：要念的话，≤70 字，别带表情/markdown' },
-    voice: { type: 'string', description: '可选音色 id，默认用配置里的 zh-CN-XiaoyiNeural' },
+    voice: { type: 'string', description: '群聊固定 xiaolan_vox，省略即可' },
   },
 
   run: async (args, env) => {
@@ -116,7 +117,8 @@ export default {
       if (text.length > 120) return { ok: false, msg: `太长（${text.length} 字）—— 语音只念短句，压到 70 字内` };
 
       const cfg = voiceCfg(root);
-      const useVoice = String(args?.voice || cfg.voice);
+      if (args?.voice && args.voice !== chatVoice.voice) return {ok:false,msg:'仅支持群聊默认音色 xiaolan_vox，请省略 voice 参数'};
+      const useVoice = chatVoice.voice;
       const r = await synthesize(text, {
         dataRoot: root,
         voice: useVoice,
@@ -134,6 +136,7 @@ export default {
         wslIndex: cfg.wslIndex || null,
         apiKey: cfg.apiKey,
         speed: cfg.speed,
+        ...chatVoice,
       });
       if (!r.ok) return { ok: false, msg: `合成失败：${r.error}` };
 

@@ -3,34 +3,8 @@
   "_params": "每个 voice 可带 speed(基准语速,请求里的 speed 乘上去,夹在 0.5~2.0)、pitch(半音,ffmpeg 真变调)、temperature(仅 gsv/breeze 有意义)。想换个语速音高不用复制整段，写到下面的 custom 里派生即可。",
   "default": "xiaolan_vox",
   "default_backend": "gsv",
-  "_曲库说明": "curated 是浮窗「本地模型」页里给人试听的四个主力音色（主人 2026-10-27 定的四类：少女风 / 软糯 / 飒爽 / 呆萌机器人）。浮窗只列这四个，其余音色仍可手填 voice-config.json。",
-  "curated": [
-    {
-      "voice": "xiaolan_vox",
-      "label": "小女孩 · 软甜（默认）",
-      "hint": "VoxCPM2 文字描述音色，2026-12-18 爸爸定下的默认"
-    },
-    {
-      "voice": "xiaolan",
-      "label": "少女风 · 清亮",
-      "hint": "GSV 零样本克隆，最接近平时说话的腔调"
-    },
-    {
-      "voice": "xiaolan_cute",
-      "label": "软糯 · 奶音",
-      "hint": "同参考音升 4 个半音，黏糊糊那种"
-    },
-    {
-      "voice": "xiaolan_cool",
-      "label": "飒爽 · 干脆",
-      "hint": "主参考音降 2.5 半音 + 提速，尾音利落"
-    },
-    {
-      "voice": "robot_soft",
-      "label": "呆萌机器人",
-      "hint": "奶音升 2 半音 + 机械回声，呆呆的"
-    }
-  ],
+  "_曲库说明": "产品只展示小蓝群聊音色，保留底层模型资料供旧任务兼容。",
+  "curated": [{"voice":"xiaolan_vox","label":"小蓝 · 群聊默认","hint":"VoxCPM2"}],
   "engines": {
     "gsv": {
       "default_voice": "xiaolan",
