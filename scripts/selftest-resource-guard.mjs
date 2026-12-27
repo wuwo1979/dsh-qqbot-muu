@@ -200,6 +200,13 @@ try {
       process.exit(0)
     }
     configureSelfGuard({enabled:true,external:true})
+    if(process.argv[3]==='managed'){
+      const status=selfGuardStatus()
+      if(!status.enabled || status.externalPid || status.externalAlive)process.exit(4)
+      fs.writeFileSync(marker,'managed')
+      configureSelfGuard({enabled:false})
+      process.exit(0)
+    }
     const timer=setInterval(()=>{
       if(!selfGuardStatus().externalAlive)return
       fs.writeFileSync(marker,'ready')
@@ -214,9 +221,18 @@ try {
   const env={...process.env,QQBOT_GUARD_EXTERNAL:'1',QQBOT_GUARD_STALE_MS:'1000',
     QQBOT_GUARD_TICK_MS:'100',QQBOT_GUARD_MAX_RESTARTS:'1',QQBOT_GUARD_STATE_FILE:state,
     QQBOT_GUARD_LOG:join(dir,'guardian.log')}
+  // The CI runner may itself be a service. Only the fixture's environment
+  // should decide who owns restart, independently of the machine running it.
+  for(const key of ['INVOCATION_ID','pm_id','QQBOT_GUARD_MODE','QQBOT_SELF_HEAL']) delete env[key]
+  for (const key of ['INVOCATION_ID','pm_id']) {
+    const marker=mark+key
+    const child=spawn(process.execPath,[script,marker,'managed'],{env:{...env,[key]:'1'},timeout:5000,windowsHide:true,stdio:'inherit'})
+    assert.equal(await new Promise(resolve=>child.once('exit',resolve)),0,key)
+    assert.equal(readFileSync(marker,'utf8'),'managed')
+  }
   for(const mode of ['freeze','stop','exit','cooldown']){
     const file=mark+mode
-    const host=spawn(process.execPath,[script,file,mode],{env,stdio:'ignore',windowsHide:true})
+    const host=spawn(process.execPath,[script,file,mode],{env,stdio:'inherit',windowsHide:true})
     const ended=new Promise(resolve=>host.once('exit',resolve))
     try{
       for(let i=0;i<120 && !existsSync(file);i++) await sleep(50)
