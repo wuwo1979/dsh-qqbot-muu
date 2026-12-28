@@ -1,6 +1,7 @@
 // 抖音平台适配 —— 登录走"官方页面 + 二维码 + 手工确认"，不伪造登录、不爆破接口。
-// 现状说明（写死在代码里，免得以后有人以为能自动）：抖音网页端的写操作接口带 a_bogus / X-Bogus
-// 签名与设备指纹，纯 HTTP 硬闯既脆弱又容易被判成高危机器人。所以这里的定位是：
+// 写操作说明：旧版只有 a_bogus 的评论写请求会被 ticket-guard 拒绝（403）。现支持运营者从已登录
+// 浏览器导出一次 ticket-guard 材料到运行时 SIGNING_KEY_FILE，本机用短期票据 + HMAC/dtrait 重签；
+// 材料缺失时仍回退旧链路并如实报失败。所有写操作过 pacing 闸门，不并发刷。定位：
 //   1) 给出可以扫的码（官方登录页）与登录状态检测；
 //   2) 把"要上传什么"准备好，交给创作者中心网页上传（一键打开）；
 //   3) 所有写操作都过 pacing 闸门，绝不并发刷。
@@ -11,10 +12,119 @@ import { createRequire } from 'node:module'
 import https from 'node:https'
 import http from 'node:http'
 import http2 from 'node:http2'
+import { createHash, createHmac } from 'node:crypto'
 import { gate, noteRisk, looksLikeRisk, platformState } from './pacing.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const PLATFORM = 'douyin'
+
+// ── v39 统一结果分类：区分授权、权限、风控/限流、网络、非 JSON、结构变化、模型、结果未知等 ──
+// 兼容旧调用方：仍保留 ok / error / needLogin / needCookie / risk / cooling 等字段。
+export const DOUYIN_RESULT_META = {
+  ok: { retryable: false, action: '' },
+  missing_credential: { retryable: false, action: '去账号管理粘贴抖音 Cookie' },
+  not_logged_in: { retryable: false, action: '平台明确未登录：去账号管理重新授权' },
+  credential_changed: { retryable: true, action: '凭据在任务中变化，已暂停；确认同一账号后下一轮有限恢复' },
+  identity_unknown: { retryable: false, action: '无法确认仍是同一账号，已暂停；请到账号管理重新检测' },
+  account_mismatch: { retryable: false, action: '检测到账号已切换，已停止；旧账号内容不会发给新账号' },
+  no_permission: { retryable: false, action: '登录有效但评论请求被拒；查看账号评论权限或手动处理' },
+  risk_control: { retryable: true, action: '触发平台验证/风控，按官方流程处理并等待冷却' },
+  rate_limited: { retryable: true, action: '平台限流，等待冷却后再试' },
+  network: { retryable: true, action: '网络异常，稍后自动重试' },
+  non_json: { retryable: false, action: '接口返回非 JSON，可能触发验证或页面结构变化；先核对' },
+  schema_changed: { retryable: false, action: '接口结构变化，先核对' },
+  model_failed: { retryable: true, action: '模型生成失败，本轮未发送' },
+  result_unknown: { retryable: false, action: '已发未确认，先核对作品评论区，勿重复发送' },
+  missing_receipt: { retryable: false, action: '平台响应缺少评论回执，先核对，勿重复发送' },
+  draft_failed: { retryable: false, action: '草稿持久化失败，未发送；检查磁盘后重试' },
+  receipt_save_failed: { retryable: false, action: '已发送但回执写入失败；先核对台账，勿重复发送' },
+  invalid_input: { retryable: false, action: '参数不完整' },
+  signer_unavailable: { retryable: false, action: '本地签名库不可用' },
+  signer_precheck_failed: { retryable: false, action: '发送前的本地签名/预检失败，请求未发出；修复后可用原草稿重试' },
+  signer_account_mismatch: { retryable: false, action: '签名材料与当前 Cookie 账号不匹配，拒绝发送；请为当前账号重新导出材料' },
+  ticket_invalid: { retryable: false, action: '平台明确拒绝当前 ticket-guard 票据；重新授权并导出同一账号材料后再试，勿当作普通无权限' },
+  platform_error: { retryable: true, action: '平台暂时异常，稍后再试' },
+  unknown: { retryable: false, action: '无法确认状态，先核对' },
+}
+
+export function makeResult(reason, extra = {}) {
+  const key = String(reason || 'unknown')
+  const meta = DOUYIN_RESULT_META[key] || DOUYIN_RESULT_META.unknown
+  const ok = key === 'ok'
+  return {
+    ...extra,
+    ok,
+    reason: key,
+    stage: String(extra.stage || ''),
+    retryable: extra.retryable !== undefined ? !!extra.retryable : meta.retryable,
+    wroteRequest: extra.wroteRequest === true,
+    rejected: extra.rejected === true,
+    confirmed: extra.confirmed === true,
+    receipt: extra.receipt ? String(extra.receipt) : '',
+    checkedAt: Number(extra.checkedAt) || Date.now(),
+    accountTag: String(extra.accountTag || ''),
+    action: String(extra.action || meta.action || ''),
+    error: String(extra.error || ''),
+  }
+}
+
+function __hashTag(v) {
+  return createHash('sha256').update(String(v || '')).digest('hex').slice(0, 10)
+}
+
+/** 匿名账号标识（只用于本机区分是否同一账号，不暴露 Cookie/用户 ID）。 */
+export function cookieIdentity(ck) {
+  if (!ck || !ck.raw) return { known: false, key: '', tag: '', source: '' }
+  const m = ck.map || {}
+  const stable = m.uid_tt || m.uid_tt_ss || m.sec_uid || m.sec_user_id || ''
+  if (stable) {
+    const key = 'uid:' + __hashTag(stable)
+    return { known: true, key, tag: 'dy-' + __hashTag(key).slice(0, 8), source: 'uid' }
+  }
+  const sess = m.sessionid || m.sessionid_ss || m.sid_tt || ''
+  if (sess) {
+    const key = 'sess:' + __hashTag(sess)
+    return { known: true, key, tag: 'dy-' + __hashTag(key).slice(0, 8), source: 'session' }
+  }
+  return { known: false, key: '', tag: 'dy-' + __hashTag(ck.raw).slice(0, 8), source: 'raw' }
+}
+export function accountIdentityOf(ck) { return cookieIdentity(ck) }
+export function accountTag(root) {
+  try { return cookieIdentity(loadCookie(root)).tag } catch { return '' }
+}
+
+// 仅测试注入传输层（正常运行时为 null，仍走 netText 直连/代理）。
+let __transport = null
+export function _setTransport(fn) { __transport = typeof fn === 'function' ? fn : null }
+
+function classifyHttpFailure(httpStatus, text, stage, tag, headers = {}) {
+  const t = String(text || '')
+  const base = { stage, accountTag: tag, httpStatus }
+  if (httpStatus === 401) {
+    return makeResult('not_logged_in', { ...base, needLogin: true, needCookie: true, wroteRequest: true, error: '平台返回 HTTP 401：登录态已失效，需要重新授权' })
+  }
+  if (httpStatus === 403) {
+    const hs = Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [String(k).toLowerCase(), v]))
+    const guard = String(hs['bd-ticket-guard-result'] ?? hs['bd-ticket-guard-error-code'] ?? '').trim()
+    if (guard && guard !== '0') {
+      return makeResult('ticket_invalid', { ...base, wroteRequest: true, rejected: true, ticketGuardResult: guard.slice(0, 24), error: '平台拒绝当前 ticket-guard 票据（码 ' + guard.slice(0, 24) + '）；登录未必失效，请为当前账号重新导出签名材料' })
+    }
+    if (/验证|验证码|captcha|风控|verify|安全/i.test(t)) {
+      return makeResult('risk_control', { ...base, risk: true, wroteRequest: true, error: '平台要求验证/触发风控（HTTP 403），按官方流程处理' })
+    }
+    return makeResult('no_permission', { ...base, wroteRequest: true, error: '平台返回 HTTP 403：登录未必失效，可能是无评论权限或被平台拒绝' })
+  }
+  if (httpStatus === 429 || httpStatus === 412) {
+    return makeResult('rate_limited', { ...base, cooling: true, wroteRequest: true, error: '平台限流（HTTP ' + httpStatus + '），等待冷却后再试' })
+  }
+  if (httpStatus >= 500) {
+    return makeResult('platform_error', { ...base, wroteRequest: true, error: '平台服务异常（HTTP ' + httpStatus + '）' })
+  }
+  if (looksLikeRisk(httpStatus, t)) {
+    return makeResult('risk_control', { ...base, risk: true, wroteRequest: true, error: '平台风控/验证（HTTP ' + httpStatus + '）' })
+  }
+  return makeResult('platform_error', { ...base, wroteRequest: true, error: '平台返回 HTTP ' + httpStatus })
+}
 
 export const LOGIN_URL = 'https://www.douyin.com/'
 // 2026-10-27 实测：creator.douyin.com / sso.douyin.com 在这台机器上 UND_ERR_CONNECT_TIMEOUT，
@@ -24,6 +134,7 @@ export const LOGIN_URL = 'https://www.douyin.com/'
 export const CREATOR_URL = 'https://creator.douyin.com/creator-micro/home'
 export const UPLOAD_URL = 'https://creator.douyin.com/creator-micro/content/upload'
 export const COOKIE_FILE = (root) => join(root, 'douyin-cookie.json')
+export const SIGNING_KEY_FILE = (root) => join(root, 'douyin-signing-key.json')
 
 export const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
@@ -70,7 +181,7 @@ export async function loginInfo() {
       '　· 手抄也能用：`a=1; b=2; …` 这种 Header String 形式；',
       '把导出内容整段粘到下面输入框（JSON 数组、制表符表格都认），点「保存 Cookie」。',
     ],
-    why: '抖音网页端的投稿接口要 a_bogus/X-Bogus 签名 + 设备指纹，硬算等于把自己标成高危机器人；所以这里只做登录态与成片准备，不做自动投稿。',
+    why: '这里只负责账号与互动。抖音投稿走 publish_center：持久专窗上传、选封面、运营者授权后点一次并回读作品；不要照旧提示手动另开网页重传。',
   }
 }
 
@@ -78,7 +189,7 @@ export function loadCookie(root) {
   try {
     const f = COOKIE_FILE(root)
     if (!existsSync(f)) return null
-    const j = JSON.parse(readFileSync(f, 'utf8'))
+    const j = JSON.parse(readFileSync(f, 'utf8').replace(/^\uFEFF/, ''))
     if (!j || typeof j !== 'object') return null
     const raw = String(j.cookie || j.raw || '').trim()
     if (!raw) return null
@@ -259,18 +370,22 @@ function proxyTunnel(proxyUrl, targetHost, targetPort, timeoutMs) {
   })
 }
 
-function httpsSend(urlStr, { headers = {}, timeoutMs = 8000, method = 'GET', body = null, socket = null } = {}) {
+import {routedRequest} from './douyin-network.mjs'
+function httpsSend(urlStr, { headers = {}, timeoutMs = 8000, method = 'GET', body = null, socket = null, routeIp = '' } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr)
     const req = https.request({
       host: u.hostname, port: Number(u.port) || 443, path: u.pathname + u.search, method,
       headers, timeout: timeoutMs,
+      ...(routeIp ? {agent:false,servername:u.hostname,rejectUnauthorized:true,lookup:(_,o,cb)=>o.all?cb(null,[{address:routeIp,family:4}]):cb(null,routeIp,4)} : {}),
       ...(socket ? { socket, agent: false } : {}),
     }, (res) => {
       let data = ''
       res.setEncoding('utf8')
       res.on('data', (c) => { data += c; if (data.length > 8 * 1024 * 1024) res.destroy() })
       res.on('end', () => resolve({ httpStatus: res.statusCode, text: data, headers: res.headers }))
+      res.on('error',reject)
+      res.on('aborted',()=>reject(new Error('响应中断')))
     })
     req.on('timeout', () => { req.destroy(); reject(Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' })) })
     req.on('error', reject)
@@ -283,8 +398,9 @@ export async function netText(urlStr, opts = {}) {
   const timeoutMs = Number(opts.timeoutMs || 8000)
   let lastErr = null
   try {
-    return await httpsSend(urlStr, { ...opts, timeoutMs })
+    return await routedRequest(urlStr, { ...opts, timeoutMs },httpsSend)
   } catch (e) { lastErr = e }
+  if (!['GET','HEAD'].includes(String(opts.method||'GET').toUpperCase())) throw lastErr
   const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy
   if (proxy && !opts.noProxy) {
     try {
@@ -319,10 +435,12 @@ export async function profileSelf(cookie, opts = {}) {
  * 字段结构以线上为准，这里做防御式提取（取不到的字段落 raw 兜底展示）。
  */
 export async function interactFeed(root, { group = '2', count = 15, minTime = 0 } = {}) {
-  // [qqbot-mod] 2026-10-29 主人实锤 read ECONNRESET：抖音这条通路（node:https 直连/代理隧道）
+  const tag = accountTag(root)
+  // [qqbot-mod] dy-interact 2026-10-29 主人实锤 read ECONNRESET：抖音这条通路（node:https 直连/代理隧道）
   //   偶发被重置，抖动重试三次（间隔 1s/2.5s），全灭才报错。
   let r = null
   let lastErr = ''
+  let lastCode = ''
   for (let i = 0; i < 3; i += 1) {
     if (i > 0) await new Promise((res) => setTimeout(res, i === 1 ? 1000 : 2500))
     try {
@@ -332,31 +450,64 @@ export async function interactFeed(root, { group = '2', count = 15, minTime = 0 
         min_time: String(Number(minTime) || 0), max_time: '0',
       }, { referer: 'https://www.douyin.com/message' })
       if (r && r.ok) break
+      if (r && (r.reason === 'missing_credential' || r.reason === 'signer_unavailable')) break
       lastErr = 'HTTP ' + r.httpStatus
-      if (r && r.ok !== false && r.httpStatus === 200) break
-      // 非 JSON 也算一次尝试（r.text 有内容时继续走解析，解析失败才算输）
-      if (r && r.httpStatus === 200) break
+      // 401/403/429/412 是平台明确回应，不再重试；200 留给解析；其余网络/5xx 才重试
+      if (r && [401, 403, 429, 412, 200].includes(r.httpStatus)) break
     } catch (e) {
+      lastCode = String((e && (e.code || (e.cause && e.cause.code))) || '')
       lastErr = String((e && (e.cause && e.cause.code)) || e.message || e)
       r = null
     }
   }
-  if (!r) return { ok: false, error: lastErr || '请求失败' }
-  if (!r.ok) return { ok: false, needLogin:!!r.needCookie || r.httpStatus===401, error: r.error || lastErr || ('HTTP ' + r.httpStatus) }
-  let j
-  try { j = JSON.parse(r.text) } catch { return { ok: false, error: '接口回了非 JSON（可能被风控或 cookie 失效）' } }
-  if (Number(j.status_code ?? 0) !== 0) {
-    // status_code=8 用户未登录 → 让上层如实引导去重新粘 cookie
-    return { ok: false, needLogin: Number(j.status_code) === 8 || /未登录/.test(j.status_msg), needCookie: Number(j.status_code) === 8, error: j.status_msg || ('code ' + j.status_code) }
+  if (!r) {
+    return makeResult('network', { stage: 'read_feed', retryable: true, accountTag: tag, errorCode: lastCode, error: lastErr || '请求失败', needLogin: false, needCookie: false })
   }
-  const list = j.notice_list_v2 || j.notice_list || []
+  if (r.reason === 'missing_credential' || r.needCookie) {
+    return makeResult('missing_credential', { stage: 'read_feed', accountTag: tag, needCookie: true, needLogin: false, wroteRequest: false, error: r.error || '还没保存抖音 Cookie，先去账号管理粘贴' })
+  }
+  if (r.reason === 'signer_unavailable') {
+    return makeResult('signer_unavailable', { stage: 'read_feed', accountTag: tag, wroteRequest: false, error: r.error || '本地签名库不可用' })
+  }
+  if (!r.ok) return classifyHttpFailure(r.httpStatus, r.text, 'read_feed', tag)
+  let j
+  try { j = JSON.parse(r.text) } catch {
+    return makeResult('non_json', { stage: 'read_feed', accountTag: tag, httpStatus: 200, error: '接口回了非 JSON（可能被风控或页面结构变化）' })
+  }
+  if (Number(j.status_code ?? 0) !== 0) {
+    const code = Number(j.status_code)
+    const msg = String(j.status_msg || ('code ' + j.status_code))
+    if (code === 8 || /^(?:用户未登录|未登录|请先登录|not logged in|login required)[！!。.]?$/i.test(msg.trim())) {
+      return makeResult('not_logged_in', { stage: 'read_feed', accountTag: tag, needLogin: true, needCookie: true, statusCode: code, error: msg })
+    }
+    if (/频繁|过快|限流|too\s*many|rate/i.test(msg)) {
+      return makeResult('rate_limited', { stage: 'read_feed', accountTag: tag, cooling: true, statusCode: code, error: msg })
+    }
+    if (/验证|验证码|风控|风险|安全|verify/i.test(msg)) {
+      return makeResult('risk_control', { stage: 'read_feed', accountTag: tag, risk: true, statusCode: code, error: msg })
+    }
+    return makeResult('platform_error', { stage: 'read_feed', accountTag: tag, statusCode: code, error: msg })
+  }
+  const hasV2 = Array.isArray(j.notice_list_v2)
+  const hasV1 = Array.isArray(j.notice_list)
+  if (!hasV2 && !hasV1) {
+    return makeResult('schema_changed', { stage: 'read_feed', accountTag: tag, error: '互动消息接口结构变化（缺少 notice_list）' })
+  }
+  const list = hasV2 ? j.notice_list_v2 : j.notice_list
   const rows = list.map((n) => {
     // [qqbot-mod] dy-interact 2026-10-29 实测结构：type=31 评论通知的正文嵌在
     //   n.comment.comment（cid/text/aweme_id/user.nickname）；其它类型结构不同，逐层兜底。
-    const c = (n.comment && n.comment.comment) || n.comment || {}
+    const noticeComment = n.comment && typeof n.comment === 'object' ? n.comment : {}
+    const c = noticeComment.comment || noticeComment
     const u = c.user || n.user || {}
     const awemeId = String(c.aweme_id || n.aweme_id || (c.aweme && c.aweme.aweme_id) || '')
     const ts = Number(n.create_time || c.create_time || 0)
+    const cid = String(c.cid || n.comment_id || n.cid || '')
+    // 通知里的 cid 是“新发的那条回复”。只有顶层评论才能把它直接当 reply_id；
+    // 楼中楼要保留 notification wrapper 的 parent_id 作为楼根，发送时 reply_id=楼根、reply_to_reply_id=该 cid。
+    const rootRaw = [noticeComment.parent_id, n.parent_id, c.parent_id, c.root_id, c.reply_id]
+      .find((v) => /^[1-9]\d{0,29}$/.test(String(v ?? '').trim()))
+    const parentId = rootRaw ? String(rootRaw).trim() : ''
     return {
       nid: String(n.nid || ''),
       group: String(n.notice_group || group),
@@ -365,12 +516,15 @@ export async function interactFeed(root, { group = '2', count = 15, minTime = 0 
       user: String(u.nickname || n.nickname || '').slice(0, 40),
       text: String(c.text ?? n.text ?? n.content ?? '').slice(0, 200),
       awemeId,
-      cid: String(c.cid || n.comment_id || n.cid || ''),
+      cid,                                                 // 长 ID 始终按字符串保留
+      parentId,                                           // 通知所属的楼根；顶层为空
+      replyToReplyId: parentId ? cid : '',                 // 楼中楼真正被回复的回复 cid
+      level: parentId ? 'reply' : 'root',
       at: ts > 0 && ts < 10 ** 12 ? ts * 1000 : ts,   // 秒→毫秒
       raw: JSON.stringify(n).slice(0, 400),            // 字段不认识时至少能看到原文
     }
   })
-  return { ok: true, rows, hasMore: Number(j.has_more || 0) === 1, minTime: Number(j.min_time || 0) }
+  return makeResult('ok', { stage: 'read_feed', accountTag: tag, rows, hasMore: Number(j.has_more || 0) === 1, minTime: Number(j.min_time || 0), error: '' })
 }
 
 /**
@@ -442,6 +596,12 @@ export async function status(root, opts = {}) {
       }
     }
     if (netErr) throw netErr
+    if (httpStatus===401) return {...base,ok:true,loggedIn:false,reason:'not_logged_in',hint:'评论账号自检明确未登录，与创作者页面分开核对'}
+    if ([403,412,429].includes(httpStatus) || httpStatus>=500) {
+      const failure=classifyHttpFailure(httpStatus,text,'account_check',accountTag(root))
+      if (failure.risk) noteRisk(root, PLATFORM, {code:httpStatus,message:'账号自检要求验证'})
+      return {...base,ok:true,loggedIn:null,reason:failure.reason,hint:failure.error}
+    }
     if (looksLikeRisk(httpStatus, text)) {
       noteRisk(root, PLATFORM, { code: httpStatus, message: text.slice(0, 160) })
       return { ...base, ok: true, loggedIn: null, reason: 'risk', hint: '抖音这边把请求判成风险了，已进入 30 分钟冷却，期间不再探测' }
@@ -474,34 +634,15 @@ export async function status(root, opts = {}) {
       writeStatusCache(root, out)
       return out
     }
-    if (code !== 0) {
-      return { ...base, ok: true, loggedIn: false, reason: 'expired', hint: `Cookie 可能失效了（status_code ${code}），重新导出一次` }
+    if (code===8 || /未登录/.test(String(j?.status_msg || ''))) {
+      return {...base,ok:true,loggedIn:false,reason:'not_logged_in',hint:'评论账号自检明确未登录，请通过官方流程恢复评论授权'}
     }
-    return { ...base, ok: true, loggedIn: false, reason: 'no-user', hint: '接口没回 user 字段，Cookie 大概率没带对（缺 sessionid？）' }
+    return {...base,ok:true,loggedIn:null,reason:code===0?'no-user':'platform_error',hint:'评论账号自检未确认身份，请核对互动读取与实际回执'}
   } catch (e) {
     const code = (e && e.cause && e.cause.code) || ''
     const msg = code || ((e && e.message) || '').slice(0, 60)
-    // 缓存兑底：宿主网络环境对 douyin 抖損时，至少把上次成功核验的结果亮出来，
-    // 不要把明明有效的账号显示成「状态未知」（2026-10-27 主人被这个误导了一下午）
-    const c = readStatusCache(root)
-    const ageMin = c ? Math.round((Date.now() - c.at) / 60000) : 0
-    if (c && c.loggedIn) {
-      return {
-        ...base,
-        ok: true,
-        loggedIn: true,
-        stale: true,
-        nickname: c.nickname, uid: c.uid, uniqueId: c.uniqueId, stats: c.stats,
-        hint: `已登录（上次在线核验 ${ageMin >= 1 ? ageMin + ' 分钟前' : '刚刚'}通过；本次在线核验失败：${msg}。Cookie 还在，不影响手动上传）`,
-      }
-    }
-    return {
-      ...base,
-      ok: true,
-      loggedIn: null,
-      reason: 'net',
-      hint: `在线核验失败（${msg}）：Cookie 已经存下了（${base.cookieCount} 条${ck?.hasSid === false ? '，但没有 sessionid' : ''}），不影响你打开创作者中心手动上传；网络好了再点「🔄 刷新」就会重新核验`,
-    }
+    // Never carry a previous account's successful check across a failed probe.
+    return {...base,ok:true,loggedIn:null,reason:'network',hint:'评论账号自检连接失败，保留当前授权，稍后重新检测'}
   }
 }
 
@@ -510,7 +651,7 @@ export async function status(root, opts = {}) {
 //   · /aweme/v1/web/comment/list/  —— 带本地 a_bogus 签名即可用（code 0，真实评论）✅
 //   · /aweme/v1/web/aweme/post/    —— ArgusSecurityPlugin "Signature Not Found" ❌（签名之外还要设备票）
 //   · /aweme/v1/web/aweme/detail/  —— 同上 ❌
-// 所以"作品列表"自动拉不到，让用户把抖音 App 的分享链接粘进浮窗即可；只读、不写不评。
+// 所以"作品列表"自动拉不到，让用户把抖音 App 的分享链接粘进浮窗即可。
 const __req = createRequire(join(HERE, 'noop.js'))
 let __AB = null
 function ab() {
@@ -542,9 +683,9 @@ function webid() {
 /** 带签名的只读 GET。签名与请求用同一个 UA（指纹里含 UA，对不上会被拒）。 */
 export async function signedGet(root, path, extra, opts = {}) {
   const AB = ab()
-  if (!AB) return { ok: false, error: '本地签名库没装上（.qqbot-extensions/vendor/abogus）' }
+  if (!AB) return { ok: false, reason: 'signer_unavailable', wroteRequest: false, error: '本地签名库没装上（.qqbot-extensions/vendor/abogus）' }
   const ck = loadCookie(root)
-  if (!ck || !ck.raw) return { ok: false, needCookie: true, error: '还没保存抖音 Cookie，先在「账号管理」里粘一次' }
+  if (!ck || !ck.raw) return { ok: false, needCookie: true, reason: 'missing_credential', wroteRequest: false, error: '还没保存抖音 Cookie，先在「账号管理」里粘一次' }
   const url = 'https://www.douyin.com' + path
   const params = {
     device_platform: 'webapp', aid: '6383', channel: 'channel_pc_web',
@@ -561,7 +702,7 @@ export async function signedGet(root, path, extra, opts = {}) {
   searchParams.set('a_bogus', aBogus)
   // 走双路 netText（node:https 直连 + 代理隧道回退），不走 global fetch——
   // 宿主进程里 fetch 对 douyin 全超时（2026-10-27 实测），评论/状态共用这条通路
-  const r = await netText(url + '?' + searchParams.toString(), {
+  const r = await (__transport || netText)(url + '?' + searchParams.toString(), {
     headers: {
       'user-agent': UA,
       accept: 'application/json, text/plain, */*',
@@ -577,9 +718,9 @@ export async function signedGet(root, path, extra, opts = {}) {
 /** 带签名的 POST（写操作：发评论）。body 也要参与 a_bogus 计算，UA 必须与请求一致。 */
 export async function signedPost(root, path, body, opts = {}) {
   const AB = ab()
-  if (!AB) return { ok: false, error: '本地签名库没装上（.qqbot-extensions/vendor/abogus）' }
+  if (!AB) return { ok: false, reason: 'signer_unavailable', wroteRequest: false, error: '本地签名库没装上（.qqbot-extensions/vendor/abogus）' }
   const ck = loadCookie(root)
-  if (!ck || !ck.raw) return { ok: false, needCookie: true, error: '还没保存抖音 Cookie，先在「账号管理」里粘一次' }
+  if (!ck || !ck.raw) return { ok: false, needCookie: true, reason: 'missing_credential', wroteRequest: false, error: '还没保存抖音 Cookie，先在「账号管理」里粘一次' }
   const url = 'https://www.douyin.com' + path
   const params = {
     device_platform: 'webapp', aid: '6383', channel: 'channel_pc_web',
@@ -602,7 +743,7 @@ export async function signedPost(root, path, body, opts = {}) {
     const uifid = (ck.map && (ck.map.UIFID || ck.map.uifid)) || ''
     if (typeof AB.signWebUrl === 'function') url2 = AB.signWebUrl(url2, { uifid })
   } catch { /* 签名失败就按原 URL 发，让服务端决定 */ }
-  const r = await netText(url2, {
+  const r = await (__transport || netText)(url2, {
     method: 'POST',
     body: bodyStr,
     headers: {
@@ -625,17 +766,141 @@ export async function signedPost(root, path, body, opts = {}) {
   return { ok: r.httpStatus === 200, httpStatus: r.httpStatus, text: r.text }
 }
 
+// ── 2026-12-27 评论写接口：ticket-guard 材料（一次浏览器导出，之后本机重签） ──
+// 安全材料只在运行时 dataRoot 的 douyin-signing-key.json，不进仓库/包/日志。
+// 协议参考 MIT 项目 xqe-bkflda/douyinopencli-reimplement（vendor/douyin-write），只读取并调用评论发布。
+export function loadSigningMaterial(root) {
+  try {
+    const p = SIGNING_KEY_FILE(root)
+    if (!existsSync(p)) return null
+    const j = JSON.parse(readFileSync(p, 'utf8'))
+    if (!j || typeof j !== 'object') return null
+    if (!j.ecdh_key || Buffer.from(String(j.ecdh_key), 'base64').length !== 32) return null
+    if (!j.ticket || !j.ts_sign || !j.aes_sign_safari) return null
+    if (!/PRIVATE KEY/.test(String(j.ec_privateKey || ''))) return null
+    return j
+  } catch { return null }
+}
+function commentMsToken(n = 150) {
+  const a = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'
+  let m = ''; for (let i = 0; i < n; i++) m += a[Math.floor(Math.random() * a.length)]
+  return m
+}
+const COMMENT_SIGN_ENV = {
+  aid: 6383, pageId: 11881,
+  userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
+  platform: 'Linux aarch64',
+  screen: { width: 381, height: 845, availWidth: 381, availHeight: 845 },
+  viewport: { innerWidth: 381, innerHeight: 845, outerWidth: 381, outerHeight: 845 },
+  probe: 1, track: 8, random: [132, 1, 1, 0, 1], tampered: true, browser: 'Chrome',
+}
+let __dyWriteAb = null
+let __dyDtrait = null
+async function richCommentPost(root, { ck, awemeId, text, replyId = '', replyToReplyId = '' }) {
+  let request
+  try {
+    const sm = loadSigningMaterial(root)
+    if (!sm) return null
+    if (!__dyWriteAb) __dyWriteAb = await import(pathToFileURL(join(HERE, '..', '..', 'vendor', 'douyin-write', 'abogus.mjs')).href)
+    if (!__dyDtrait) __dyDtrait = __req(join(HERE, '..', '..', 'vendor', 'douyin-write', 'dtrait.cjs'))
+    const AB = __dyWriteAb
+    const ui = ck.map.UIFID || ck.map.uifid || ''
+    if (!ui) throw Object.assign(new Error('cookie 缺 UIFID'), { code: 'missing_uifid' })
+    let WEBID = ''
+    try {
+      const jwt = ck.map.web_sign_token || ''
+      if (jwt) WEBID = String(JSON.parse(Buffer.from(jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString()).id || '')
+    } catch { /* 无 webid 时留空，服务端会决定 */ }
+    const ts = Math.floor(Date.now() / 1000)
+    const reqSign = createHmac('sha256', Buffer.from(String(sm.ecdh_key), 'base64'))
+      .update(`ticket=${sm.ticket}&path=/aweme/v1/web/comment/publish&timestamp=${ts}`).digest('base64')
+    const clientData = Buffer.from(JSON.stringify({
+      ts_sign: sm.ts_sign, req_content: 'ticket,path,timestamp', req_sign: reqSign,
+      aes_sign_safari: sm.aes_sign_safari, timestamp: ts, t_trust: 1,
+    })).toString('base64')
+    const cellSend = String(Math.floor(Math.random() * 9000) + 100)
+    const cellVideo = String(Math.floor(Math.random() * 18000) + 100)
+    const f = new URLSearchParams({
+      aweme_id: String(awemeId), comment_send_celltime: cellSend, comment_video_celltime: cellVideo,
+      one_level_comment_rank: '-1', paste_edit_method: 'non_paste', text, text_extra: '[]',
+    })
+    if (replyId) {
+      f.set('reply_id', String(replyId))
+      if (replyToReplyId) f.set('reply_to_reply_id', String(replyToReplyId))
+    }
+    const bodyStr = f.toString()
+    // 参数顺序、设备档位、UA 必须和 abogus 档位配套；此为评论写接口的单独档位，不与只读搜索混用。
+    const P = [
+    ['app_name', 'aweme'], ['enter_from', 'video_detail'], ['previous_page', 'video_detail'],
+    ['device_platform', 'webapp'], ['aid', '6383'], ['channel', 'channel_pc_web'],
+    ['pc_client_type', '1'], ['pc_libra_divert', 'Linux'], ['update_version_code', '170400'],
+    ['support_h265', '1'], ['support_dash', '1'], ['version_code', '170400'], ['version_name', '17.4.0'], ['cookie_enabled', 'true'],
+    ['screen_width', '381'], ['screen_height', '845'], ['browser_language', 'zh-CN'],
+    ['browser_platform', 'Linux+aarch64'], ['browser_name', 'Chrome'], ['browser_version', '148.0.0.0'],
+    ['browser_online', 'true'], ['engine_name', 'Blink'], ['engine_version', '148.0.0.0'],
+    ['os_name', 'Windows'], ['os_version', '10'], ['cpu_core_num', '8'], ['device_memory', '8'],
+    ['platform', 'PC'], ['downlink', '10'], ['effective_type', '4g'], ['round_trip_time', '0'],
+    ['webid', WEBID], ['uifid', ui], ['msToken', commentMsToken()],
+    ]
+    const sp = new URLSearchParams(P)
+    sp.append('a_bogus', AB.abogus(sp.toString(), bodyStr, { env: COMMENT_SIGN_ENV }))
+    const fp = ck.map.s_v_web_id || ''
+    if (fp) { sp.append('verifyFp', fp); sp.append('fp', fp) }
+    const url = 'https://www.douyin.com/aweme/v1/web/comment/publish/?' + sp.toString()
+    const headers = {
+    accept: 'application/json, text/plain, */*', 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    uifid: ui, 'bd-ticket-guard-ree-public-key': transientPubKey(sm), 'bd-ticket-guard-web-version': '2',
+    'bd-ticket-guard-web-sign-type': '1', 'bd-ticket-guard-version': '2', 'bd-ticket-guard-client-data': clientData,
+    'x-tt-session-dtrait': __dyDtrait.buildSessionDtrait('/aweme/v1/web/comment/publish', __dyDtrait.buildBlob(__dyDtrait.profile(), 0)).header,
+    'x-secsdk-csrf-token': 'DOWNGRADE', 'user-agent': COMMENT_SIGN_ENV.userAgent,
+    origin: 'https://www.douyin.com', referer: 'https://www.douyin.com/video/' + String(awemeId), cookie: ck.raw,
+    }
+    request = { url, bodyStr, headers }
+  } catch (cause) {
+    // 这段全部发生在本机：缺 UIFID、私钥/票据解析、签名库报错都还没有写请求。
+    const e = cause && typeof cause === 'object' ? cause : new Error(String(cause))
+    e.code = e.code && !/^ERR_|^MODULE_/.test(String(e.code)) ? e.code : 'signer_precheck_failed'
+    e.wroteRequest = false
+    e.presend = true
+    throw e
+  }
+  const { url, bodyStr, headers } = request
+  const r = await (__transport || netText)(url, { method: 'POST', body: bodyStr, headers, timeoutMs: 15000 })
+  return { ok: r.httpStatus === 200, httpStatus: r.httpStatus, text: r.text, headers: r.headers || {} }
+}
+let __dyPubKeyCache = null
+function transientPubKey(sm) {
+  if (__dyPubKeyCache && __dyPubKeyCache.for === sm.ec_privateKey) return __dyPubKeyCache.value
+  // 与浏览器导出的 EC 私钥对应、注册给服务端的未压缩 P-256 公钥点（base64）。
+  const crypto = __req('node:crypto')
+  const der = crypto.createPublicKey(sm.ec_privateKey).export({ type: 'spki', format: 'der' })
+  const prefix = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d03010703420004', 'hex')
+  const i = der.indexOf(prefix)
+  if (i < 0) throw new Error('signing key is not P-256')
+  const value = Buffer.concat([Buffer.from([4]), der.subarray(i + prefix.length, i + prefix.length + 64)]).toString('base64')
+  __dyPubKeyCache = { for: sm.ec_privateKey, value }
+  return value
+}
+
 /**
  * 发评论（写操作）。replyId 传了就是「回复某条评论」，不传是发顶层评论。
  * 说明：a_bogus 是前端 JS 算出的一次性签名，这里用本地 vendored abogus 复现；
  * 抖音对写接口校验更严，失败时把 status_code/status_msg 原样带回来，别自己编成功。
  */
 export async function publishComment(root, { awemeId, text, replyId = '', replyToReplyId = '' } = {}) {
+  const tag = accountTag(root)
   const id = String(awemeId || '').trim()
-  if (!/^\d{15,25}$/.test(id)) return { ok: false, error: '视频 ID 不对：' + id.slice(0, 40) }
+  if (!/^\d{15,25}$/.test(id)) return makeResult('invalid_input', { stage: 'validate', accountTag: tag, wroteRequest: false, error: '视频 ID 不对：' + id.slice(0, 40) })
   const t = String(text || '').replace(/\s+/g, ' ').trim()
-  if (!t) return { ok: false, error: '评论内容不能是空的' }
-  if (t.length > 200) return { ok: false, error: '太长了（抖音评论上限 200 字）' }
+  if (!t) return makeResult('invalid_input', { stage: 'validate', accountTag: tag, wroteRequest: false, error: '评论内容不能是空的' })
+  if (t.length > 200) return makeResult('invalid_input', { stage: 'validate', accountTag: tag, wroteRequest: false, error: '太长了（抖音评论上限 200 字）' })
+  const ck0 = loadCookie(root)
+  if (!ck0 || !ck0.raw) {
+    return makeResult('missing_credential', { stage: 'publish', accountTag: tag, needCookie: true, wroteRequest: false, error: '还没保存抖音 Cookie，先在账号管理粘贴' })
+  }
+  if (!ab()) {
+    return makeResult('signer_unavailable', { stage: 'publish', accountTag: tag, wroteRequest: false, error: '本地签名库没装上（.qqbot-extensions/vendor/abogus）' })
+  }
   const p = new URLSearchParams()
   p.set('aweme_id', id)
   p.set('text', t)
@@ -643,25 +908,80 @@ export async function publishComment(root, { awemeId, text, replyId = '', replyT
   p.set('comment_type', replyId ? '1' : '0')
   if (replyId) {
     p.set('reply_id', String(replyId))
-    p.set('reply_to_reply_id', String(replyToReplyId || replyId))
+    if (replyToReplyId) p.set('reply_to_reply_id', String(replyToReplyId))
   }
+  let r
+  const sm = loadSigningMaterial(root)
+  if (sm) {
+    const m = ck0.map || {}
+    const cookieUids = [m.uid_tt, m.uid_tt_ss, m.uid, m.user_id].map((v) => String(v || '').trim()).filter(Boolean)
+    if (!sm.uid || !cookieUids.includes(String(sm.uid).trim())) {
+      return makeResult('signer_account_mismatch', { stage: 'signer_precheck', accountTag: tag, wroteRequest: false, confirmed: false, retryable: false, error: '签名材料不属于当前登录账号；没有发请求，请为当前账号重新导出材料' })
+    }
+  }
+  const rich = !!sm
   try {
-    const r = await signedPost(root, '/aweme/v1/web/comment/publish/', p.toString(), {
-      referer: 'https://www.douyin.com/video/' + id,
-    })
-    if (!r.ok) return { ok: false, error: '抖音返回 HTTP ' + r.httpStatus, needCookie: r.httpStatus === 401 || r.httpStatus === 403 }
-    let j = null
-    try { j = JSON.parse(r.text) } catch { /* 非 JSON 当失败 */ }
-    if (!j) return { ok: false, error: '抖音没返回 JSON（多半是登录失效/被风控）', raw: String(r.text || '').slice(0, 200) }
-    const code = Number(j.status_code ?? 0)
-    if (code !== 0) return { ok: false, needLogin: code===8 || /未登录/.test(j.status_msg), error: '抖音拒了（status_code=' + code + (j.status_msg ? '：' + j.status_msg : '') + '）', raw: String(r.text).slice(0, 300) }
-    const cmt = j.comment || {}
-    const cid = String(cmt.cid || cmt.comment_id || '')
-    try { opsLog(root, 'comment-publish', { awemeId: id, cid, replyId: replyId || undefined, text: t }) } catch { /* 记账失败不影响结果 */ }
-    return { ok: true, cid, awemeId: id, text: t, replyTo: replyId || undefined }
+    // 有新 ticket-guard 签名材料时走已验证的纯 Node 写链路；没有材料才保留旧签名回退。
+    r = rich
+      ? await richCommentPost(root, { ck: ck0, awemeId: id, text: t, replyId: String(replyId || ''), replyToReplyId: String(replyToReplyId || '') })
+      : await signedPost(root, '/aweme/v1/web/comment/publish/', p.toString(), {
+        referer: 'https://www.douyin.com/video/' + id,
+      })
   } catch (e) {
-    return { ok: false, error: (e.cause && e.cause.code) || e.message }
+    if (e && (e.presend === true || e.wroteRequest === false)) {
+      return makeResult('signer_precheck_failed', { stage: 'signer_precheck', accountTag: tag, wroteRequest: false, confirmed: false, retryable: false, error: '发送前的本地签名/材料预检失败，请求尚未发出；' + String(e.code || e.message || '').slice(0, 120) })
+    }
+    const code = String((e && (e.code || (e.cause && e.cause.code))) || '')
+    const msg = code || (e && e.message) || String(e)
+    const definitelyNotSent = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)
+    const reason = definitelyNotSent ? 'network' : 'result_unknown'
+    return makeResult(reason, {
+      stage: 'publish', accountTag: tag, wroteRequest: true, confirmed: false,
+      retryable: definitelyNotSent, errorCode: code, error: msg,
+      ...(definitelyNotSent ? {} : { action: '发送结果未知：先核对作品评论区，勿重复发送' }),
+    })
   }
+  if (r && (r.reason === 'missing_credential' || r.needCookie)) {
+    return makeResult('missing_credential', { stage: 'publish', accountTag: tag, needCookie: true, wroteRequest: false, error: r.error || '还没保存抖音 Cookie' })
+  }
+  if (r && r.reason === 'signer_unavailable') {
+    return makeResult('signer_unavailable', { stage: 'publish', accountTag: tag, wroteRequest: false, error: r.error || '本地签名库不可用' })
+  }
+  if (!r.ok) {
+    const out = classifyHttpFailure(r.httpStatus, r.text, 'publish', tag, r.headers)
+    if (out.risk || out.cooling) noteRisk(root, PLATFORM, { code: r.httpStatus, message: String(r.text || '').slice(0, 160) })
+    return out
+  }
+  let j = null
+  try { j = JSON.parse(r.text) } catch { /* 非 JSON */ }
+  if (!j || typeof j !== 'object') {
+    return makeResult('non_json', { stage: 'publish', accountTag: tag, httpStatus: r.httpStatus, wroteRequest: true, confirmed: false, error: '抖音没返回 JSON（可能被风控/要求验证，未确认发出）' })
+  }
+  const code = Number(j.status_code ?? 0)
+  if (code !== 0) {
+    const msg = String(j.status_msg || ('code ' + code))
+    const base = { stage: 'publish', accountTag: tag, wroteRequest: true, confirmed: false, statusCode: code }
+    if (code === 8 || /^(?:用户未登录|未登录|请先登录|not logged in|login required)[！!。.]?$/i.test(msg.trim())) {
+      return makeResult('not_logged_in', { ...base, needLogin: true, needCookie: true, error: '抖音明确未登录（status_code=' + code + '）' })
+    }
+    if (/验证|验证码|captcha|风控|风险|安全|verify/i.test(msg)) {
+      return makeResult('risk_control', { ...base, risk: true, error: '抖音要求验证/风控（status_code=' + code + '）' })
+    }
+    if (/频繁|过快|限流|too\s*many|rate/i.test(msg)) {
+      return makeResult('rate_limited', { ...base, cooling: true, error: '抖音限流（status_code=' + code + '）' })
+    }
+    if (/权限|禁止|forbidden|permission/i.test(msg)) {
+      return makeResult('no_permission', { ...base, error: '抖音拒绝（status_code=' + code + '：' + msg + '）' })
+    }
+    return makeResult('platform_error', { ...base, error: '抖音拒了（status_code=' + code + '：' + msg + '）' })
+  }
+  const cmt = j.comment || {}
+  const cid = String(cmt.cid || cmt.comment_id || '')
+  if (!cid) {
+    return makeResult('missing_receipt', { stage: 'publish', accountTag: tag, wroteRequest: true, confirmed: false, error: '平台响应缺少评论回执，先核对，勿重复发送' })
+  }
+  try { opsLog(root, 'comment-publish', { awemeId: id, cid, replyId: replyId || undefined, textLen: t.length }) } catch { /* 记账失败不影响结果 */ }
+  return makeResult('ok', { stage: 'publish', accountTag: tag, wroteRequest: true, confirmed: true, receipt: cid, cid, awemeId: id, text: t, replyTo: replyId || undefined, signer: rich ? 'ticket_guard_v2' : 'legacy_abogus', error: '' })
 }
 
 /**
@@ -935,8 +1255,8 @@ export async function followingList(root, { count = 20 } = {}) {
   }
 }
 
-// ── [[douyin-replies] 回复待审队列：和 B 站"待审评论"同构的管理件 ──
-// 抖音自动发评论被设备票挡死，所以队列的终点是"复制去手动发"：可编辑、可复制、可标记已发。
+// ── [[douyin-replies] 回复回执台账：自动巡检与人工回复共用的唯一事实源 ──
+// pending=已预留可能发出；sent=有平台 cid 回执；unwritten=明确未发出（可重新起草）。
 const REPLIES_FILE = (root) => join(root, 'data', 'douyin-ops', 'replies.jsonl')
 
 function __repliesRead(root) {
@@ -950,31 +1270,44 @@ function __repliesRead(root) {
 }
 
 /** 起草一条回复进待审（同一评论重复起草会更新原草稿而不是堆重复）。 */
-export function replyDraft(root, { awemeId, cid, nickname, comment, text, videoUrl } = {}) {
+export function replyDraft(root, { awemeId, cid, rootId, replyToReplyId, nickname, comment, text, videoUrl, accountKey, accountTag, botId, source } = {}) {
   const list = __repliesRead(root)
   const key = String(awemeId || '') + '|' + (cid ? 'cid:'+cid : String(comment || '').slice(0, 60))
   const prev = list.find((r) => r.key === key && r.status === 'pending')
   if (prev) {
     if (text) prev.text = String(text).slice(0, 300)
+    if (accountKey) prev.accountKey = String(accountKey)
+    if (accountTag) prev.accountTag = String(accountTag)
+    if (botId) prev.botId = String(botId)
+    if (rootId) prev.rootId = String(rootId)
+    if (replyToReplyId) prev.replyToReplyId = String(replyToReplyId)
+    if (source) prev.source = String(source)
     delete prev.retryLogin
+    delete prev.retryReason
     prev.updatedAt = Date.now()
   } else {
     list.push({
       id: 'dy-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5),
       key, cid: String(cid || ''),
+      ...(rootId ? { rootId: String(rootId) } : {}),
+      ...(replyToReplyId ? { replyToReplyId: String(replyToReplyId) } : {}),
       awemeId: String(awemeId || ''),
       nickname: String(nickname || ''),
       comment: String(comment || '').slice(0, 300),
       text: String(text || '').slice(0, 300),
       videoUrl: String(videoUrl || ''),
       status: 'pending',
+      source: String(source || 'manual-legacy'),
+      ...(accountKey ? { accountKey: String(accountKey) } : {}),
+      ...(accountTag ? { accountTag: String(accountTag) } : {}),
+      ...(botId ? { botId: String(botId) } : {}),
       createdAt: Date.now(),
     })
   }
   try {
     mkdirSync(join(root, 'data', 'douyin-ops'), { recursive: true })
     saveReplies(root,list)
-    return { ok: true, id:(prev || list.at(-1)).id }
+    return { ok: true, id:(prev || list[list.length - 1]).id }
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) }
   }
@@ -991,17 +1324,23 @@ export function replyList(root, {all=false}={}) {
   return { ok: true, replies: list.slice(all?-1000:-60).reverse(), total: list.length }
 }
 
-/** 更新待审回复：改文字 / 标记已发 / 删除。 */
-export function replyUpdate(root, { id, text, status, retryLogin, receipt } = {}) {
+/** 更新待审回复：改文字 / 标记已发 / 标记可在授权恢复后有限重试。 */
+export function replyUpdate(root, { id, text, status, retryLogin, retryReason, receipt, attempted } = {}) {
   const list = __repliesRead(root)
   const r = list.find((x) => x.id === id)
   if (!r) return { ok: false, error: '找不到这条待审回复' }
-  if (retryLogin===true && r.status==='pending') r.retryLogin=true
-  else delete r.retryLogin
+  if (retryLogin===true && r.status==='pending') {
+    r.retryLogin = true
+    if (retryReason) r.retryReason = String(retryReason).slice(0, 40)
+  } else {
+    delete r.retryLogin
+    delete r.retryReason
+  }
   if (receipt && status==='sent') r.receipt=String(receipt)
   if (text != null) r.text = String(text).slice(0, 300)
   if (status != null) r.status = String(status)
   if (status === 'sent') r.sentAt = Date.now()
+  if (attempted === true) r.attemptedAt = Date.now()
   r.updatedAt = Date.now()
   try {
     saveReplies(root,list)
@@ -1011,22 +1350,25 @@ export function replyUpdate(root, { id, text, status, retryLogin, receipt } = {}
   }
 }
 
-/** 写操作之前统一过闸门；抖音的写操作目前只有"准备好要发的东西"，所以只用于配额记账。 */
+/** 旧互动写入口的配额闸门；评论回复的持久防重/回执走 replyDouyinOnce 与 comment-watch。 */
 export async function gateAction(root, kind, opts = {}) {
   return gate(root, PLATFORM, kind, opts)
+}
+export function noteCommentRisk(root, hit = {}) {
+  return noteRisk(root, PLATFORM, hit)
 }
 
 export const CAPABILITIES = {
   login: { auto: false, how: '官方登录页 + 二维码 + 手工粘 Cookie' },
-  // 投稿链路按真实能力拆开：诊断/准备/查询可自动且只读；上传需运营者已登录的受支持浏览器页面；
-  // 提交保留网页人工终审。publish-center 不把「草稿已备好」误记为已公开。
+  // 投稿只走 publish_center 的持久专窗：上传→填稿/选封面→运营者授权→真实点击一次→作品列表回读。
+  // 诊断/查询只读；平台本人验证交给运营者；审核中不等于已公开。
   diagnose: { auto: true, how: '只读检查明确绑定的创作者页面、登录态、上传/转码/封面/文案状态' },
   prepare: { auto: true, how: '在已绑定的草稿页核对/填写标题、正文与原生话题，不打开其它标签页' },
-  upload: { auto: 'configurable', assisted: true, how: '已有绑定草稿的上传/转码状态由 publish-center 核验；从零上传尚未产品化，不重启上传浏览器' },
+  upload: { auto: 'configurable', assisted: true, how: 'publish-center 在持久专窗的空白上传页核验账号/母版哈希后上传一次；新稿必须同时选定封面' },
   submit: { auto: 'configurable', operatorFinal: false, modes: ['draft_only', 'confirm_after_upload', 'auto_after_authorization'], defaultMode: 'confirm_after_upload', how: '由运营者配置三种模式；运营者授权并确认后，服务在绑定的创作者页面真实点击发布；平台本人验证（短信/扫码/刷脸）由运营者完成，绝不绕过' },
   query: { auto: true, readOnly: true, how: '只读回读绑定页面状态；自动接口受签名/权限限制' },
-  upload_legacy: { auto: false, how: '仅打开上传页，由运营者选择母版' },
+  upload_legacy: { auto: false, deprecated: true, how: '旧手动上传入口已停用，仅保留历史调用说明' },
   publish: { auto: 'configurable', how: '同 submit：是否自动提交由运营者模式配置与任务授权共同决定' },
-  comment: { auto: true, how: '只读评论（本地 a_bogus 签名，粘贴视频链接即读）；回复仍走手工，不做自动评论' },
+  comment: { auto: true, write: true, signer: 'ticket_guard_v2 + a_bogus + session-dtrait', how: '只读评论可用；运营者导出 ticket-guard 材料后，可由 comment-watch 自动回复自己作品下的评论并取得平台 cid 回执' },
   analytics: { auto: false, how: '登录态与账号统计可见；作品级数据要设备票，暂不自动拉' },
 }

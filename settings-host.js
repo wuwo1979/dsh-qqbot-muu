@@ -40,6 +40,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { captureLoadedBuild, inspectProfileInstall } from './dist/shared/version-build.js';
 import { getStickerStore } from 'dsh-qqbot-muu/sticker-store';
 import { getScheduleStore } from 'dsh-qqbot-muu/schedule-store';
 import { careSnapshot } from 'dsh-qqbot-muu/care-dock';
@@ -56,21 +57,139 @@ export const name = 'qqbot-settings';
  *   即便进程还跑着 0.1.30 的代码，这里也会显示 0.1.33（"假升级"）。
  *   运行中版本由该模块**被加载那一刻**记下的 LOADED_VERSION 提供，两者分开报。
  */
+const __loadedModuleDir = dirname(fileURLToPath(import.meta.url));
 function readPluginVersion() {
-  try { return String(JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')).version || 'unknown'); }
+  try { return String(JSON.parse(readFileSync(join(__loadedModuleDir, 'package.json'), 'utf8')).version || 'unknown'); }
   catch { return 'unknown'; }
 }
 /**
- * 本模块被宿主 import 那一刻读到的版本 = 进程内真正在跑的版本。
- * 之后磁盘再变它也不变，正好用来识别"改了没重启"。
+ * 本模块被宿主 import 那一刻对真实文件内容计算一次（v40：sha256 内容清单，不看大小/mtime）。
+ * 这次证据只证明 settings-host 自己这一代；核心/前端/评论 hook 分别由各自运行证据说明。
  */
-const LOADED_VERSION = (() => {
-  try {
-    const here = dirname(fileURLToPath(import.meta.url));
-    return String(JSON.parse(readFileSync(join(here, 'package.json'), 'utf8')).version || '');
-  } catch { return ''; }
+const LOADED_EVIDENCE = captureLoadedBuild(__loadedModuleDir, { now: Date.now() });
+const LOADED_VERSION = LOADED_EVIDENCE.version || '';
+const LOADED_BUILD = LOADED_EVIDENCE.buildId || '';
+const LOADED_COMPONENTS = LOADED_EVIDENCE.components || {};
+const LOADED_SHIPPED_MATCH = !!LOADED_EVIDENCE.shippedMatches;
+const LOAD_GENERATION = (() => {
+  try { return (globalThis.__qqbotSettingsHostLoadGen = (Number(globalThis.__qqbotSettingsHostLoadGen) || 0) + 1); }
+  catch { return 1; }
 })();
-const LOADED_AT = Date.now();
+const LOADED_AT = LOADED_EVIDENCE.loadedAt || Date.now();
+// 当前活动安装目标：只认 profile/node_modules 的解析目标；local-plugins 仅是来源目录，不冒充安装目标。
+// 查不到目标时如实返回 unknown/missing，由状态模型显示「安装目标未知」。
+function readInstalledTarget() {
+  try {
+    const pr = resolveProfileRoot();
+    const snap = inspectProfileInstall(pr);
+    const it = snap.installTarget || {};
+    const exists = it.exists === true && !!it.version;
+    return {
+      exists,
+      version: exists ? String(it.version || '') : '',
+      build: exists ? String(it.buildId || '') : '',
+      components: exists ? (it.components || {}) : {},
+      evidence: exists ? String(it.evidence || 'unknown') : 'missing',
+      source: it.source || 'profile-node-modules',
+      targetKind: it.targetKind || 'missing',
+      linked: !!it.linked,
+      sourceDir: snap.sourceDir ? {
+        exists: snap.sourceDir.exists === true,
+        version: String(snap.sourceDir.version || ''),
+        buildId: String(snap.sourceDir.buildId || ''),
+        evidence: String(snap.sourceDir.evidence || 'missing'),
+      } : null,
+    };
+  } catch {
+    return { exists: false, version: '', build: '', components: {}, evidence: 'error', source: 'profile-node-modules', targetKind: 'missing', linked: false, sourceDir: null };
+  }
+}
+function readHookRuntimeEvidence() {
+  let hook = null;
+  try {
+    const g = globalThis.__qqbotCommentHookLoaded;
+    if (g && g.buildId) hook = { ...g, source: 'global' };
+  } catch { /* ignore */ }
+  if (!hook) {
+    const roots = [];
+    try { if (process.env.QQBOT_MEMORY_DATA_ROOT) roots.push(process.env.QQBOT_MEMORY_DATA_ROOT); } catch { /* ignore */ }
+    try { roots.push(join(__repoRoot(), 'dshqqbot')); } catch { /* ignore */ }
+    try { roots.push(join(__repoRoot(), 'data')); } catch { /* ignore */ }
+    let newest = null;
+    for (const r of roots) {
+      try {
+        const j = JSON.parse(readFileSync(join(r, 'data', 'comment-watch', 'hook-load.json'), 'utf8'));
+        if (j && j.buildId && (!newest || Number(j.loadedAt || 0) > Number(newest.loadedAt || 0))) newest = { ...j, source: 'file' };
+      } catch { /* 未落盘 */ }
+    }
+    hook = newest;
+  }
+  return hook;
+}
+function collectVersionEvidence(inst) {
+  const ev = {
+    settingsHost: {
+      evidence: LOADED_SHIPPED_MATCH ? 'loaded-content-manifest-verified' : 'loaded-content-computed',
+      buildId: LOADED_COMPONENTS.settings || '',
+      matches: inst.exists && inst.components.settings ? LOADED_COMPONENTS.settings === inst.components.settings : null,
+      shippedManifestMatches: LOADED_SHIPPED_MATCH,
+      loadedAt: LOADED_AT,
+    },
+  };
+  try {
+    const core = globalThis.__qqbotCoreLoaded;
+    if (core && core.buildId) {
+      const coreComp = core.components && core.components.core || '';
+      ev.core = {
+        evidence: 'loaded-entry', buildId: coreComp, version: String(core.version || ''),
+        matches: inst.exists && inst.components.core ? coreComp === inst.components.core : null,
+        loadedAt: Number(core.loadedAt) || 0,
+      };
+    } else {
+      ev.core = { evidence: 'unknown', matches: null };
+    }
+  } catch { ev.core = { evidence: 'unknown', matches: null }; }
+  const hook = readHookRuntimeEvidence();
+  if (hook) {
+    ev.commentHook = {
+      evidence: hook.source === 'file' ? 'loaded-hook-file' : 'loaded-hook-global',
+      buildId: String(hook.buildId || ''),
+      matches: inst.exists && inst.components.commentHook ? hook.buildId === inst.components.commentHook : null,
+      loadedAt: Number(hook.loadedAt) || 0,
+    };
+  } else {
+    ev.commentHook = { evidence: 'unknown', matches: null };
+  }
+  // 浏览器前端是否加载到同一构建无法由服务端证明，只如实标为磁盘清单证据
+  ev.client = { evidence: 'disk-manifest-only', verified: false, buildId: inst.exists ? String(inst.components.client || '') : '' };
+  return ev;
+}
+let __remoteVersionCache = { at: 0, latest: '', ok: false, error: '' };
+async function queryRemoteLatest(force) {
+  const now = Date.now();
+  if (!force && __remoteVersionCache.at && now - __remoteVersionCache.at < 600000) return __remoteVersionCache;
+  let pkgName = '';
+  try { pkgName = String(JSON.parse(readFileSync(join(__loadedModuleDir, 'package.json'), 'utf8')).name || ''); } catch { /* ignore */ }
+  if (!pkgName) return __remoteVersionCache;
+  const out = { at: now, latest: '', ok: false, error: '' };
+  try {
+    const ac = new AbortController();
+    const tm = setTimeout(() => { try { ac.abort(); } catch { /* ignore */ } }, 3000);
+    let j;
+    try {
+      const r = await fetch('https://registry.npmjs.org/' + encodeURIComponent(pkgName) + '/latest', { signal: ac.signal });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      j = await r.json();
+    } finally { clearTimeout(tm); }
+    out.latest = String((j && j.version) || '');
+    out.ok = !!out.latest;
+  } catch (e) {
+    out.error = String((e && e.message) || e).slice(0, 80);
+    out.latest = __remoteVersionCache.latest || '';
+  }
+  __remoteVersionCache = out;
+  return out;
+}
 
 function localPythonCandidates() {
   const out = [];
@@ -667,6 +786,10 @@ function wsBroadcast(sessionId) {
 }
 
 export function apply(ctx) {
+  const applyGen = (() => {
+    try { return (globalThis.__qqbotSettingsHostApplyGen = (Number(globalThis.__qqbotSettingsHostApplyGen) || 0) + 1); }
+    catch { return 0; }
+  })();
   // ── 桥装载诊断(2026-09-10 排查路由全 404): 落 ~/.dsh/qqbot-bridge-diag.log ──
   // 用途: 宿主重启后可确认 apply 是否真的被 cordis 调用(以及当时 ctx 上有哪些服务)。
   try {
@@ -691,20 +814,56 @@ export function apply(ctx) {
     }
   } catch { /* 断言失败不影响装载 */ }
   // ── 临时诊断(排查"设置读取失败"): settings 服务可用性 + 已注册命名空间 ──
-  route(ctx, 'GET', '/api/qqbot-settings/version', async (_req, res) => {
-    const disk = readPluginVersion();
-    const running = LOADED_VERSION;
-    const same = !!running && running === disk;
-    writeJson(res, 200, {
-      ok: true,
-      version: disk,
-      // 三态分开报：磁盘 / 运行中 —— 混成一个就是"假升级"的根源
-      running,
-      loadedAt: new Date(LOADED_AT).toISOString(),
-      inSync: same,
-      needRestart: !same,
-      summary: !running ? 'unknown' : (same ? 'running-current' : 'restart-needed'),
-    });
+  route(ctx, 'GET', '/api/qqbot-settings/version', async (req, res) => {
+    try { res.setHeader('cache-control', 'no-store, no-cache, must-revalidate'); res.setHeader('pragma', 'no-cache'); } catch { /* ignore */ }
+    try {
+      const u = new URL(req.url ?? '/', 'http://x');
+      const wantRemote = u.searchParams.get('remote') === '1';
+      let remote = __remoteVersionCache;
+      if (wantRemote) remote = await queryRemoteLatest(u.searchParams.get('force') === '1');
+      const disk = readPluginVersion();
+      const running = LOADED_VERSION;
+      const inst = readInstalledTarget();
+      const evidence = collectVersionEvidence(inst);
+      const mod = await import('./dist/shared/version-info.js');
+      const info = mod.buildVersionInfo({
+        running,
+        runningBuild: LOADED_BUILD,
+        disk,
+        installExists: inst.exists,
+        installed: inst.version,
+        installedBuild: inst.build,
+        installSource: inst.source,
+        loadedAt: new Date(LOADED_AT).toISOString(),
+        loadedAtMs: LOADED_AT,
+        generation: LOAD_GENERATION,
+        remoteLatest: (remote && remote.latest) || '',
+        remoteOk: !!(remote && remote.ok),
+        remoteError: (remote && remote.error) || '',
+        evidence,
+        components: {
+          core: { buildId: evidence.core.buildId || '', status: evidence.core.evidence === 'unknown' ? 'not-verified' : 'loaded-entry' },
+          commentHook: { buildId: evidence.commentHook.buildId || '', status: evidence.commentHook.evidence === 'unknown' ? 'not-verified' : evidence.commentHook.evidence },
+          client: { buildId: inst.exists ? String(inst.components.client || '') : '', status: 'disk-manifest-only' },
+        },
+      });
+      // 区分安装目标/模块目录/来源目录，不返回任何本机绝对路径
+      info.installTarget = {
+        kind: inst.targetKind || 'missing', linked: !!inst.linked, evidence: inst.evidence,
+        components: inst.components || {},
+      };
+      info.moduleDir = {
+        version: LOADED_VERSION, buildId: LOADED_BUILD, components: LOADED_COMPONENTS,
+        evidence: LOADED_SHIPPED_MATCH ? 'loaded-content-manifest-verified' : 'loaded-content-computed',
+      };
+      info.sourceDir = inst.sourceDir ? { ...inst.sourceDir, usedAsInstallTarget: false } : null;
+      // 热重载验收诊断：宿主每次重新 apply 递增；路由表规模不随重载增长（旧监听已释放）
+      info.applyGeneration = applyGen;
+      info.routeListeners = routeByPath.size;
+      writeJson(res, 200, info);
+    } catch (e) {
+      writeJson(res, 200, { ok: false, error: String((e && e.message) || e) });
+    }
   });
   // v22：只读「为什么保留/换会话」诊断（匿名 keyHash/sidHash + 数值；无原文/账号/密钥）
   route(ctx, 'GET', '/api/qqbot-settings/rotate-diagnostics', async (req, res) => {
@@ -829,6 +988,8 @@ export function apply(ctx) {
       //     提交回来，'********' 会经 mergeDeepOne 落进自有存储 → bot 100016 掉线一整天
       //     （2026-10-31 10:14 事故）。这里在合并前把掩码/空 secret 剥掉 = 永不覆盖真身。
       const patch = body.patch;
+      if (patch && 'turnConcurrency' in Object(patch) && (!Number.isInteger(patch.turnConcurrency) || patch.turnConcurrency<0 || patch.turnConcurrency>16))
+        return writeJson(res,400,{error:'并发数必须为 0（自动）或 1–16 的整数'});
       for(const key of ['resourceGuard','selfHeal']) {
         if(patch && key in Object(patch) && typeof patch[key]!=='boolean')
           return writeJson(res,400,{error:'保护开关必须为布尔值'});
@@ -1425,7 +1586,30 @@ export function apply(ctx) {
       const r = dy.saveCookie(root, cookie, String((body && body.note) || ''))
       // [qqbot-mod] douyin-ops 2026-10-27：存 cookie 也记一笔（含条数，之前只显示 0 条造成"没保存上"的错觉）
       if (r && r.ok) try { dy.opsLog(root, 'cookie-save', { count: r.count || (Array.isArray(r.pairs) ? r.pairs.length : 0), note: String((body && body.note) || '') }) } catch {}
-      return writeJson(res, 200, r)
+      // v39：账号更新后提升授权代次，并触发一次受控只读复检；旧任务/旧复检迟到不得覆盖新结果
+      if (r && r.ok) {
+        try {
+          const CW = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'comment-watch.mjs'))
+          const gen = CW.bumpAuthGeneration(root)
+          const map = (globalThis.__qqbotDyRecheckSeq = globalThis.__qqbotDyRecheckSeq || new Map())
+          const seq = (map.get(root) || 0) + 1
+          map.set(root, seq)
+          Promise.resolve().then(async () => {
+            let resAcc = null
+            try { resAcc = await CW.checkAccess(root, 'douyin') } catch (eA) { resAcc = { ok: false, reason: 'network', error: String((eA && eA.message) || eA), checkedAt: Date.now() } }
+            if ((map.get(root) || 0) !== seq) return // 有更新的授权/复检，丢弃迟到的旧结果
+            try { if (CW.authGeneration(root) !== gen) return } catch { /* ignore */ }
+            try {
+              const dir = join(root, 'data', 'comment-watch')
+              mkdirSync(dir, { recursive: true })
+              const f = join(dir, 'douyin-access.json'), tmp = f + '.' + process.pid + '.tmp'
+              writeFileSync(tmp, JSON.stringify({ ...resAcc, authGen: gen, readOnly: true }))
+              renameSync(tmp, f)
+            } catch { /* 复检写盘失败不影响授权保存 */ }
+          })
+        } catch { /* 复检失败不影响授权保存 */ }
+      }
+      return writeJson(res, 200, r && r.ok ? { ...r, recheck: 'started' } : r)
     } catch (e) {
       return writeJson(res, 200, { ok: false, error: '保存 Cookie 失败：' + String((e && e.message) || e) })
     }
@@ -1495,7 +1679,7 @@ export function apply(ctx) {
       return writeJson(res, 200, { ok: false, error: '读抖音日志失败：' + String((e && e.message) || e) })
     }
   })
-  // ═══ [[qqbot-mod] douyin-replies] 抖音回复待审队列（自动发被挡，终点=复制手动发） ═══
+  // ═══ [[qqbot-mod] douyin-replies] 人工审阅的回复草稿；发出去只走下方统一回执入口 ═══
   route(ctx, 'GET', '/api/qqbot-settings/douyin-replies', async (req, res) => {
     try {
       const bot = nsBot(__qqNsOf(req))
@@ -1514,85 +1698,51 @@ export function apply(ctx) {
       const dy = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'platforms', 'douyin.mjs'))
       const act = String(body.action || '')
       if (act === 'draft') {
-        const r = dy.replyDraft(root, { awemeId: body.awemeId, nickname: body.nickname, comment: body.comment, text: body.text, videoUrl: body.videoUrl })
+        const cid = String(body.cid || body.replyId || '').trim()
+        const awemeId = String(body.awemeId || '').trim()
+        const text = String(body.text || '').replace(/\s+/g, ' ').trim()
+        if (!/^\d{15,25}$/.test(awemeId) || !/^\d{1,30}$/.test(cid) || !text || text.length > 200) return writeJson(res, 200, { ok: false, code: 'invalid_input', error: '进待审必须有视频 ID、目标评论 cid 和 1~200 字回复' })
+        const ck = dy.loadCookie(root)
+        const ident = dy.accountIdentityOf(ck) || { known: false, key: '', tag: '' }
+        if (!ident.known) return writeJson(res, 200, { ok: false, code: 'identity_unknown', error: '当前没有可核对账号依据的评论登录态，未写草稿' })
+        const r = dy.replyDraft(root, { awemeId, cid, rootId: cid, replyToReplyId: String(body.replyToReplyId || ''), nickname: body.nickname, comment: body.comment, text, videoUrl: body.videoUrl, accountKey: ident.key, accountTag: ident.tag, source: 'manual-queue' })
         if (r.ok) try { dy.opsLog(root, 'reply-draft', { awemeId: String(body.awemeId || ''), who: String(body.nickname || '') }) } catch {}
         return writeJson(res, 200, r)
       }
-      if (act === 'update') return writeJson(res, 200, dy.replyUpdate(root, { id: String(body.id || ''), text: body.text, status: body.status }))
+      if (act === 'update') {
+        if (body.status === 'sent' || body.status === 'unwritten') return writeJson(res, 200, { ok: false, code: 'receipt_required', error: '不能手工标已发/未发；只有平台 cid 回执或明确未出网的发送结果才能更新状态' })
+        return writeJson(res, 200, dy.replyUpdate(root, { id: String(body.id || ''), text: body.text, status: body.status }))
+      }
       return writeJson(res, 200, { ok: false, error: '未知动作：' + (act || '（空）') })
     } catch (e) {
       return writeJson(res, 200, { ok: false, error: '待审回复操作失败：' + String((e && e.message) || e) })
     }
   })
-  // ═══ [[qqbot-mod] dy-reply-approve 2026-11-16] 抖音评论回复：人审后由浏览器真发 ═══
+  // 抖音回复唯一写入：人工审批的草稿 -> replyDouyinOnce（同账号锁、pacing、预留台账、平台 cid 回执）。
   route(ctx, 'POST', '/api/qqbot-settings/douyin-reply-send', async (req, res) => {
     try {
       const body = await readJsonBody(req)
       const bot = nsBot(__qqNsOf(req))
       const root = resolveMemoryRoot(bot)
-      const link = String(body.url || body.videoUrl || '').trim()
-      const match = String(body.match || '').trim()
-      const text = String(body.text || '').trim()
-      if (!link || !match || !text) return writeJson(res, 200, { ok: false, error: '缺链接/定位评论/回复内容' })
-      if (text.length > 200) return writeJson(res, 200, { ok: false, error: '抖音评论不能超过 200 字' })
-      // 真实 Chrome：9222 不在就拉起来（复用主人登录态）
-      let up = false
-      try { const r = await fetch('http://127.0.0.1:9222/json/version'); up = r.ok } catch {}
-      if (!up) {
-        // 2026-12-19 修：原来写死 C:\Program Files 两个路径，装到别的盘（或只用 Edge）就找不到。
-        // 改成 环境变量 → 注册表 → 默认目录 三级探测，和 qun-login.js 里的浏览器探测同源。
-        const chrome = (() => {
-            const c = [];
-            const env = String(process.env['CHROME_PATH'] ?? '').trim();
-            if (env) c.push(env);
-            for (const k of ['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA']) {
-                const base = String(process.env[k] ?? '').trim();
-                if (base) c.push(join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'));
-            }
-            try {
-                const rel = execFileSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe', '/ve'], { encoding: 'utf8', windowsHide: true });
-                const m = rel.match(/REG_SZ\\s+(.+?)\\s*$/m);
-                if (m) c.push(m[1].trim());
-            }
-            catch { /* 注册表没这项就跳过 */ }
-            return c.find((x) => x && existsSync(x));
-        })();
-        /** 2026-12-19：Chrome 探测抽成函数，避免多处各写一份死路径（抖音发送那处就漏改过）。 */
-        const findChrome = () => chrome;
-        if (!chrome) return writeJson(res, 200, { ok: false, error: '没找到 Chrome，没法走浏览器发送' })
-        try {
-          const c = spawn(chrome, ['--remote-debugging-port=9222', '--user-data-dir=' + __repoRoot() + '/tmp/chrome-dy', '--no-first-run', 'about:blank'], { detached: true, stdio: 'ignore', windowsHide: true })
-          c.on?.('error', () => {}); c.unref()
-          await new Promise((r2) => setTimeout(r2, 4500))
-        } catch {}
+      const dy = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'platforms', 'douyin.mjs'))
+      const cw = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'comment-watch.mjs'))
+      if (typeof cw.replyDouyinOnce !== 'function') return writeJson(res, 200, { ok: false, code: 'reply_service_unavailable', error: '当前加载的本地扩展还没有回执回复服务，请重载后再试；本次未发送' })
+      const draftId = String(body.draftId || body.id || '').trim()
+      let result
+      if (draftId) {
+        const one = (dy.replyList(root, { all: true }).replies || []).find((x) => x.id === draftId)
+        if (!one) return writeJson(res, 200, { ok: false, code: 'draft_not_found', error: '找不到这条待审草稿，本次未发送' })
+        result = await cw.replyDouyinOnce(root, { awemeId: one.awemeId, text: one.text, replyId: one.cid, draftId: one.id })
+      } else {
+        const raw = String(body.awemeId || body.link || body.url || body.videoUrl || '').trim()
+        const pv = await dy.parseVideoLink(raw)
+        if (!pv || !pv.ok) return writeJson(res, 200, { ok: false, code: 'invalid_input', error: '认不出视频链接或 awemeId；本次未发送' })
+        const cid = String(body.replyId || body.cid || '').trim()
+        result = await cw.replyDouyinOnce(root, { awemeId: pv.awemeId, text: String(body.text || '').replace(/\s+/g, ' ').trim(), replyId: cid, replyToReplyId: String(body.replyToReplyId || '').trim() })
       }
-      const script = join(root, 'scripts', 'douyin-cdp-comment.mjs')
-      const out = await new Promise((resolve) => {
-        let buf = ''
-        let child
-        try {
-          child = spawn(process.execPath, [script, '--url', link, '--match', match, '--text', text], { cwd: root, windowsHide: true })
-        } catch (e) { return resolve({ code: -1, buf: String(e && e.message || e) }) }
-        const timer = setTimeout(() => { try { child.kill() } catch {} }, 180000)
-        child.stdout.on('data', (d) => { buf += String(d) })
-        child.stderr.on('data', (d) => { buf += String(d) })
-        child.on('error', (e) => { clearTimeout(timer); resolve({ code: -1, buf: buf + String(e && e.message || e) }) })
-        child.on('close', (code) => { clearTimeout(timer); resolve({ code, buf }) })
-      })
-      let parsed2 = null
-      for (const line of out.buf.split('\n')) {
-        const t2 = line.trim()
-        if (!t2.startsWith('{')) continue
-        try { parsed2 = JSON.parse(t2) } catch {}
-      }
-      const ok = !!(parsed2 && parsed2.ok)
-      try {
-        const dy = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'platforms', 'douyin.mjs'))
-        dy.opsLog(root, ok ? 'reply-sent-ui' : 'reply-send-failed', { url: link, match, textLen: text.length, code: out.code })
-      } catch {}
-      return writeJson(res, 200, { ok, code: out.code, error: (parsed2 && parsed2.error) || '', shot: (parsed2 && parsed2.shot) || '', log: out.buf.slice(-1200) })
+      return writeJson(res, 200, result)
     } catch (e) {
-      return writeJson(res, 200, { ok: false, error: '抖音回复发送失败：' + String((e && e.message) || e) })
+      return writeJson(res, 200, { ok: false, code: 'reply_send_failed', error: '回复发送流程异常；先只读核对原评论，不要直接重试：' + String((e && e.message) || e) })
     }
   })
   // ═══ [[qqbot-mod] private-archive 2026-11-16] 私聊归档（独立库，只统计不读内容） ═══
@@ -1676,7 +1826,7 @@ export function apply(ctx) {
     const PC = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'publish-center.mjs'))
     let runtime = {}
     // 运行时绑定放在运行数据目录（不随 npm 包分发，不含账号/Cookie/密钥）。
-    try { runtime = JSON.parse(readFileSync(PC.centerPaths(root).config, 'utf8')) || {} } catch {}
+    runtime = PC.readPublishConfig(root)
     const dy = (runtime && runtime.douyin) || {}
     const cdpUrl = String(body.cdpUrl || dy.cdpUrl || '').trim()
     const targetId = String(body.targetId || dy.targetId || '').trim()
@@ -1702,7 +1852,7 @@ export function apply(ctx) {
     }
     if (action === 'prepare') {
       return PC.prepareDraft({ dataRoot: root, platform: body.platform || '', jobId: body.jobId || '', file: body.file || body.path || '', cover: body.cover || '', title: body.title, desc: body.desc, tags: body.tags,
-        expectedAccountId: body.expectedAccountId || '', targetId, cdpUrl, uploadVideo: body.uploadVideo === true, apply: body.apply === true, applyCover: body.applyCover === true, coverStrategy: body.coverStrategy || 'auto', frameIndex: body.frameIndex, auth }, deps)
+        expectedAccountId: body.expectedAccountId || '', targetId, cdpUrl, dedicatedWindow: body.dedicatedWindow === true, uploadVideo: body.uploadVideo === true, apply: body.apply === true, applyCover: body.applyCover === true, coverStrategy: body.coverStrategy || 'auto', frameIndex: body.frameIndex, auth }, deps)
     }
     if (action === 'open-draft') {
       const cur = PC.inspectCenter({ dataRoot: root, taskId })
@@ -6003,8 +6153,11 @@ function extCfgPath(root, which) {
           envAllow,
         };
         const dp = opsCfg.douyinPatrol || {};
+        let access = null;
+        try { access = JSON.parse(readFileSync(join(root, 'data', 'comment-watch', 'douyin-access.json'), 'utf8')); } catch { access = null; }
         douyinAuto = {
           patrol: patrolStatus('douyin'),
+          access,
           enabled: dp.enabled === true,
           auto: dp.auto === true,
           autoAck: dp.autoAck === true,
@@ -6239,6 +6392,9 @@ function extCfgPath(root, which) {
       } else if (action === 'comment-access-check') {
         const CW = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'comment-watch.mjs').split(String.fromCharCode(92)).join('/'));
         r = await CW.checkAccess(root,body.platform==='bili'?'bili':'douyin');
+      } else if (action === 'douyin-pending') {
+        const CWp2 = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'comment-watch.mjs').split(String.fromCharCode(92)).join('/'));
+        r = CWp2.douyinPending(root, { limit: Number(body.limit) || 30 });
       } else if (action === 'comment-auto-config') {
         // 2026-12-26 创作台「自动回复评论」开关：按平台只改对应配置，不动 bili-ops 其他自动化
         const platform = body.platform === 'douyin' ? 'douyin' : 'bili';
@@ -6306,13 +6462,13 @@ function extCfgPath(root, which) {
         }
       } else if (action === 'douyin-inbox') {
         // [qqbot-mod] dy-inbox 2026-10-29：抖音收件箱 —— 贴过链接的视频逐个拉评论，
-        //   带草稿/已发状态；回复终点=小蓝写文案→复制→人去视频页手发（写接口必风控）
+//   只读评论并起草（带 cid）；真正发送在评论中心的回执队列/自动巡检，不在此收件箱复制路径。
         const CWdy = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'comment-watch.mjs').split(String.fromCharCode(92)).join('/'));
         r = await CWdy.douyinInbox(root, { limit: Number(body.limit) || 12 });
-      } else if (action === 'douyin-gen') {
-        // [qqbot-mod] dy-inbox：单条「小蓝写」——性格引擎出文案并存抖音待审队列
-        const CWdy2 = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'comment-watch.mjs').split(String.fromCharCode(92)).join('/'));
-        r = await CWdy2.douyinGenOne(root, { awemeId: String(body.awemeId || ''), user: String(body.user || ''), comment: String(body.comment || ''), title: String(body.title || ''), via: body.via === 'local' ? 'local' : 'cloud' });
+} else if (action === 'douyin-gen') {
+// [qqbot-mod] dy-inbox：单条「小蓝写」——只起草到本地，必须带目标 cid，不会发送
+const CWdy2 = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'comment-watch.mjs').split(String.fromCharCode(92)).join('/'));
+r = await CWdy2.douyinGenOne(root, { awemeId: String(body.awemeId || ''), cid: String(body.cid || ''), user: String(body.user || ''), comment: String(body.comment || ''), title: String(body.title || ''), via: body.via === 'local' ? 'local' : 'cloud' });
       } else if (action === 'sticker-list') {
         // [qqbot-mod] 2026-10-29 主人需求：评论时能选本地表情包 —— 先列库（只给 id/描述，不洩路径）
         const SR = await import('file:///' + join(root, '.qqbot-extensions', 'lib', 'sticker-resolve.mjs').split(String.fromCharCode(92)).join('/'));

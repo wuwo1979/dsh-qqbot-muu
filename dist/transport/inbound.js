@@ -722,8 +722,12 @@ async function processInbound(rawMsg, manager, config, logger, state) {
                     if (extras.some((e) => e.mentioned))
                         aggMentioned = true;
                     const others = [];
-                    for (let i=0;i<extras.length;i+=budget.prep)
-                        others.push(...await Promise.all(extras.slice(i,i+budget.prep).map(e=>scorer.score(e.text))));
+                    // 等评分时并发上限可能被热调，按实际处理条数推进，避免跳过或重复。
+                    for (let i=0;i<extras.length;) {
+                        const batch = extras.slice(i,i+budget.prep);
+                        others.push(...await Promise.all(batch.map(e=>scorer.score(e.text))));
+                        i+=batch.length;
+                    }
                     // 候选池 = 当前那条 + 窗口里那几条（每条都带着"是谁说的"）
                     const pool = [
                         { text: scText, score: sc?.score, senderId: msg.senderId, senderName: msg.senderName, mention: mentioned, fromWindow: false },

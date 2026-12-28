@@ -2420,13 +2420,15 @@ export async function uploadCover(dataRoot, coverPath) {
     if (!c) return { ok: false, error: '未登录' };
     const isPng = /\.png$/i.test(coverPath);
     const buf = readFileSync(coverPath);
-    const form = new FormData();
-    form.append('cover', new Blob([buf], { type: isPng ? 'image/png' : 'image/jpeg' }), isPng ? 'cover.png' : 'cover.jpg');
-    form.append('csrf', c.cookies.bili_jct);
-    const res = await fetch(`${MEMBER}/x/vu/web/cover/up`, {
+    // 2026-12-27：B 站封面上传接口已按公开协议改回 urlencoded 的 data URL 形式；
+    // 旧 multipart 文件上传会返回 -400 请求错误（之前可用的 JPG/PNG 也同样被拒）。
+    const form = new URLSearchParams();
+    form.set('cover', `data:${isPng ? 'image/png' : 'image/jpeg'};base64,${buf.toString('base64')}`);
+    form.set('csrf', c.cookies.bili_jct);
+    const res = await fetch(`${MEMBER}/x/vu/web/cover/up?ts=${Date.now()}&csrf=${encodeURIComponent(c.cookies.bili_jct)}`, {
       method: 'POST',
-      headers: { 'user-agent': B.UA, referer: 'https://member.bilibili.com/', cookie: B.cookieHeader(c.cookies) },
-      body: form,
+      headers: { 'user-agent': B.UA, referer: 'https://member.bilibili.com/platform/upload/video/frame', origin: 'https://member.bilibili.com', 'content-type': 'application/x-www-form-urlencoded', cookie: B.cookieHeader(c.cookies) },
+      body: form.toString(),
     });
     const j = await res.json().catch(() => null);
     if (!j) return { ok: false, error: '封面上传返回不是 JSON' };
@@ -2520,7 +2522,8 @@ export async function publishJob(dataRoot, jobId, { mode, force = false } = {}, 
     appendRecord(dataRoot, { type: 'publish-failed', jobId: job.id, stage: 'prepare', error: prep.error || prep.code });
     return { ok: false, error: '投稿准备失败：' + (prep.error || prep.code), code: prep.code || '', taskId: prep.task?.id || '' };
   }
-  let authorized = prep.task.authorized
+  // prepareDraft 在重传封面/重绑后会把阶段重置为 prepared，即使旧 authorization 字段还在也不能直接 submit。
+  const authorized = prep.task.authorized && ['authorized', 'uploaded', 'uploading', 'upload_failed', 'failed'].includes(prep.task.phase)
   if (!authorized && ['prepared', 'uploaded', 'upload_failed', 'failed'].includes(prep.task.phase)) {
     const au = await PC.authorizeSubmit({ dataRoot, taskId: prep.task.id, summaryHash: prep.task.copyHash, confirm: true, auth }, {});
     if (!au.ok) return { ok: false, error: au.error || au.code, code: au.code || '', taskId: prep.task.id };

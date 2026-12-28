@@ -202,6 +202,7 @@ export function readSessionContextPressure(sessionId, homes) {
                 value = n;
             }
             catch { value = null; }
+            if (PRESSURE_CACHE.size>=256 && !hit) PRESSURE_CACHE.delete(PRESSURE_CACHE.keys().next().value);
             PRESSURE_CACHE.set(p, { mtimeMs: st.mtimeMs, size: st.size, sid, value });
             if (value)
                 return { ...value };
@@ -695,7 +696,7 @@ export function bumpTurns({ dataRoot, sessionKey, sid, at = Date.now() } = {}) {
 /**
  * 每轮入口调用一次：**只读**轮数（不再自增，见 bumpTurns），够阈值 + 够空闲才真轮换。
  * 由 session-manager.getOrCreate 在 `config.sessionRotate === true` 时调用。
- * @returns {Promise<{rotated:boolean, reason?:string, turns?:number, estTokens?:number,
+ * @returns {Promise<{rotated:boolean, reason?:string, turns?:number, estTokens?:number|null,
  *                    oldSid?:string, newSessionId?:string, summary?:string}>}
  */
 export async function maybeRotate({ manager, key, scope, peerId, config, logger, dataRoot, now = Date.now(), summarize } = {}) {
@@ -787,13 +788,14 @@ export async function maybeRotate({ manager, key, scope, peerId, config, logger,
         : chatMode
             ? intOf(config?.sessionRotateChatTokens ?? config?.sessionRotateTokensChat ?? DEFAULT_ROTATE_TOKENS_CHAT, DEFAULT_ROTATE_TOKENS_CHAT, 1000, 10000000)
             : intOf(config?.sessionRotateTokens ?? DEFAULT_ROTATE_TOKEN_LIMIT, DEFAULT_ROTATE_TOKEN_LIMIT, 1000, 10000000);
-    const estTokens = estimateAgentTokens(live.agent);
     // ── 2026-12-26 v20：窗口/占用取会话真实投影；无窗口证据时不用假 32k 算比例 ──
     // ── v21：有效零/缺失/非法分开；活投影残缺不截断完整候选；缓存按 mtime/size 失效 ──
     const pressure = liveContextPressure(live.agent) || readSessionContextPressure(nowSid || state.sid);
     const ctxWin = resolveContextWindow(config, live.agent, pressure);
     const hasMeasured = !!pressure && (pressure.pressureState === 'value' || pressure.pressureState === 'zero');
     const measuredTokens = hasMeasured ? Math.round(pressure.pressureTokens) : 0;
+    // 有实测值时不再遍历、序列化整份历史（尤其是长任务的工具输出）。
+    const estTokens = hasMeasured ? null : estimateAgentTokens(live.agent);
     const usageTokens = hasMeasured ? measuredTokens : estTokens;
     const usageSource = hasMeasured ? (pressure.pressureState === 'zero' ? 'pressure-zero' : 'pressure') : 'estimate';
     const pressureState = pressure?.pressureState || 'missing';
@@ -878,7 +880,7 @@ export async function maybeRotate({ manager, key, scope, peerId, config, logger,
             const sidNow = liveNow.sessionId ? String(liveNow.sessionId) : '';
             if (sidNow !== oldSid) return 'sid-changed';
             if (stNow.sid && String(stNow.sid) !== oldSid) return 'state-sid-changed';
-            if (liveNow.turnActive === true) return 'turn-active';
+            if (liveNow.turnActive === true || liveNow.queuedFollowupPending || liveNow.switching) return 'turn-active';
             if ((Number(stNow.turns) || 0) !== turns || (Number(stNow.rev) || 0) !== startRev) return 'turns-changed';
             if (String(stNow.sid || '') !== oldSid && oldSid) return 'state-sid-changed';
             return '';

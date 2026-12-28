@@ -151,6 +151,11 @@ try {
       const s = join(REPO, rel)
       if (existsSync(s)) cpSync(s, join(pkg, rel), { recursive: true })
     }
+    // dist/gateway/bootstrap.js imports this shipped module at load time. It is inside
+    // package.json files[scripts/**], so an installed candidate must contain it too.
+    const runtimeScript = 'scripts/dsh-instance-guard.mjs'
+    mkdirSync(dirname(join(pkg, runtimeScript)), { recursive: true })
+    cpSync(join(REPO, runtimeScript), join(pkg, runtimeScript))
     // 插件自己的 node_modules（排除 @deepseek-ai —— 那些由宿主提供）
     cpSync(join(REPO, 'node_modules'), join(pkg, 'node_modules'), {
       recursive: true,

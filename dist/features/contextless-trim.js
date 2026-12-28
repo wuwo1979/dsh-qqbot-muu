@@ -98,7 +98,15 @@ function roughTokens(value) {
     }
 }
 /** 中日韩 + 全角标点（这些按字符≈1/3 token 估） */
-const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]/g;
+function countCjk(text) {
+    let count = 0;
+    for (let i=0;i<text.length;i++) {
+        const n = text.charCodeAt(i);
+        if (n>=0x3040 && n<=0x30ff || n>=0x3400 && n<=0x4dbf || n>=0x4e00 && n<=0x9fff ||
+            n>=0xac00 && n<=0xd7af || n>=0xff00 && n<=0xffef) count++;
+    }
+    return count;
+}
 /**
  * A 件的估算函数：中文按 chars/3，其余（ASCII/空白/符号）按 chars/4。
  * 入参可以是字符串、消息对象或它们的数组。
@@ -110,7 +118,7 @@ export function estimateTokens(value) {
         const text = typeof value === 'string' ? value : JSON.stringify(value);
         if (!text)
             return 0;
-        const cjk = (text.match(CJK_RE) || []).length;
+        const cjk = countCjk(text);
         const other = Math.max(0, text.length - cjk);
         return Math.max(1, Math.ceil(cjk / 3 + other / 4));
     }
@@ -140,8 +148,7 @@ function isToolish(ev) {
     return t === 'tool/result' || t === 'tool/call';
 }
 /** 从事件里读消息体（用于估价） */
-function messageOf(sess, seq) {
-    const ev = sess.eventAt?.(seq);
+function messageOf(sess, seq, ev = sess.eventAt?.(seq)) {
     try {
         if (typeof sess.deriveEventMessage === 'function')
             return sess.deriveEventMessage(ev) ?? ev;
@@ -174,8 +181,7 @@ function textOfMessage(x) {
     }
 }
 /** 某个 surface 节点的可读文本（先 derive 再退回事件本身） */
-function eventText(sess, seq) {
-    const ev = sess?.eventAt?.(seq);
+function eventText(sess, seq, ev = sess?.eventAt?.(seq)) {
     if (!ev)
         return '';
     let derived;
@@ -597,8 +603,8 @@ export async function maybeTrimByBudget({ agent, key, config, logger, ctx, turn,
         if (!ev)
             continue;
         const isMsg = MESSAGE_TYPES.has(String(ev.type)) && i > 0;
-        const text = isMsg ? eventText(sess, seq) : '';
-        const tokens = isMsg ? estimateTokens(text) : estimateTokens(messageOf(sess, seq));
+        const text = isMsg ? eventText(sess, seq, ev) : '';
+        const tokens = isMsg ? estimateTokens(text) : estimateTokens(messageOf(sess, seq, ev));
         total += tokens;
         if (isMsg)
             msgs.push({ seq, role: String(ev.type).startsWith('assistant') ? 'assistant' : 'user', text, tokens });
@@ -651,67 +657,42 @@ export async function maybeTrimByBudget({ agent, key, config, logger, ctx, turn,
         kept: r,
     };
 }
-/**
- * 【提交 B 用】一套骨架：把一个 agent 的 surface 摊平成 [{seq, role, text, tokens}]。
- * 口径与 maybeTrimByBudget 完全一致（跳过 node0；tool 等非消息节点只计 token 不进文本）。
- */
-function flattenSession(agent) {
-    const sess = agent?.session;
-    const nodes = sess?.surface?.nodes;
-    const out = [];
-    if (!Array.isArray(nodes))
-        return out;
-    for (let i = 0; i < nodes.length; i++) {
-        const seq = nodes[i];
-        const ev = seq === undefined ? undefined : sess.eventAt?.(seq);
-        if (!ev)
-            continue;
-        const isMsg = MESSAGE_TYPES.has(String(ev.type)) && i > 0;
-        const role = String(ev.type).startsWith('assistant') ? 'assistant' : 'user';
-        const text = isMsg ? eventText(sess, seq) : '';
-        out.push({
-            seq,
-            role,
-            text,
-            tokens: isMsg ? estimateTokens(text) : estimateTokens(messageOf(sess, seq)),
-            isMsg,
-        });
-    }
-    return out;
-}
-/**
- * 【提交 B 用】粗估一个会话的上下文 tokens（中文按 字/3）。会话读不到就返回 0。
- */
+/** 按节点累加，不构造整份会话的消息和文本数组。 */
 export function estimateAgentTokens(agent) {
     try {
-        return flattenSession(agent).reduce((n, it) => n + it.tokens, 0);
-    }
-    catch {
-        return 0;
-    }
+        const sess=agent?.session, nodes=sess?.surface?.nodes;
+        if (!Array.isArray(nodes)) return 0;
+        let sum=0;
+        for (let i=0;i<nodes.length;i++) {
+            const seq=nodes[i];
+            const ev=seq===undefined ? undefined : sess.eventAt?.(seq);
+            if (!ev) continue;
+            sum+=estimateTokens(i>0 && MESSAGE_TYPES.has(String(ev.type))
+                ? eventText(sess,seq,ev) : messageOf(sess,seq,ev));
+        }
+        return sum;
+    } catch { return 0; }
 }
-/**
- * 【提交 B 用】最近 limit 条真实对话（跳过 node0 与注入块），按时间正序返回。
- * 轮换时拿它做摘要素材 / 「## 最近 N 条原文」。
- */
+
+/** 只反向读取所需的真实消息，跳过工具载荷与注入块，返回时间正序。 */
 export function recentMessagesOf(agent, limit = 6) {
     const max = intOf(limit, 6, 1, 60);
     try {
-        const msgs = flattenSession(agent).filter((it) => {
-            if (!it.isMsg || !it.text)
-                return false;
-            // 注入块（历史/记忆/系统提示）不是"对话内容"
-            if (/^\[(历史|记忆|系统|印象|约定|状态)/.test(it.text))
-                return false;
-            if (it.text === FIXED_SUMMARY_TEXT || /^（更早的对话/.test(it.text))
-                return false;
-            return true;
-        });
-        return msgs.slice(-max);
-    }
-    catch {
-        return [];
-    }
+        const sess=agent?.session, nodes=sess?.surface?.nodes;
+        if (!Array.isArray(nodes)) return [];
+        const msgs=[];
+        for (let i=nodes.length-1;i>0 && msgs.length<max;i--) {
+            const seq=nodes[i];
+            const ev=seq===undefined ? undefined : sess.eventAt?.(seq);
+            if (!ev || !MESSAGE_TYPES.has(String(ev.type))) continue;
+            const text=eventText(sess,seq,ev);
+            if (!text || /^\[(历史|记忆|系统|印象|约定|状态)/.test(text) ||
+                text===FIXED_SUMMARY_TEXT || /^（更早的对话/.test(text)) continue;
+            msgs.push({seq,role:String(ev.type).startsWith('assistant')?'assistant':'user',
+                text,tokens:estimateTokens(text),isMsg:true});
+        }
+        return msgs.reverse();
+    } catch { return []; }
 }
 /**
  * 回合空闲后执行清理（插件硬约束：回合中 append 会坏记录 —— inject.ts 的既有约定）。

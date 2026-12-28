@@ -225,7 +225,10 @@ async function drain(key) {
             rec.replyTarget={...last,[mergedMessages]:[...new Set(ids)]};
           }
         }
-        submitTurn(lease,message,q.opts?.logger);
+        const pending=submitTurn(lease,message,q.opts?.logger);
+        // A host may report admission asynchronously. Do not claim "sent" or clear the debounce
+        // marker until it accepts; a rejection enters this same catch and restores the batch.
+        if (pending) await pending;
         if (rec) {
           // 与真人入站同语义：发出去即算回合开始，debounce 见忙会继续攒消息
           rec.queuedFollowupPending = q.items.length>0;
@@ -392,6 +395,21 @@ export function shouldQueueInbound(record, key) {
   if (record?.turnActive === true)
     return true;
   return pendingQueueSize(key) > 0;
+}
+
+// 仅清当前记录所属队列，避免旧定时器继续持有 agent 或向新会话投递旧消息。
+export function detachQueuedRecord(record) {
+  for (const [key,q] of queues) {
+    if (q.record!==record) continue;
+    clearTimeout(q.timer);
+    queues.delete(key);
+    if (q.items.length && q.opts?.retryCatchup?.delivery) {
+      try { deferBeforeDispatch(q.opts.retryCatchup.delivery); }
+      catch { q.opts.logger?.warn?.('[queued-followup] 释放会话时补答回退失败'); }
+    }
+  }
+  record.queuedFollowupKey=undefined;
+  record.queuedFollowupPending=false;
 }
 
 /** 清空内存状态（测试隔离用） */

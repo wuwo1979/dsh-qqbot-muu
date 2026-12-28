@@ -48,6 +48,19 @@ if (missing.length > 0) {
   throw new Error('dsh-qqbot: 安装不完整（缺少 ' + missing.join(', ') + '），请按上面的提示处理');
 }
 
+// v40：记录核心入口实际加载的这一代内容标识（异步、失败不影响启动；只证明 entry/dist 内容，不等于前端已换代）
+try {
+  import('./dist/shared/version-build.js').then((m) => {
+    try {
+      const ev = m.captureLoadedBuild(here, { now: Date.now() });
+      globalThis.__qqbotCoreLoaded = {
+        version: ev.version, buildId: ev.buildId, components: ev.components,
+        loadedAt: ev.loadedAt, shippedMatches: ev.shippedMatches,
+      };
+    } catch { /* ignore */ }
+  }).catch(() => {});
+} catch { /* ignore */ }
+
 // 自检通过 → 正常导出
 // ⚠️ 2026-09-28 修：原来这里多写了一句 `export { default } from './dist/index.js'`，
 //   但 dist/index.js 并没有 default 导出 → 触发

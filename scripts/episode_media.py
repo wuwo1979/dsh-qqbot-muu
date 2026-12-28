@@ -102,7 +102,7 @@ def render(ffmpeg, img, dst, motion, frames, w, h, fps):
     return {'rc':0,'renderer':'subpixel-v1','frames':frames,'fps':fps}
 
 def voice_checker(root, story, ref, log):
-    mode = story.get('voice_check','auto')
+    mode = story.get('voice_check',True)
     if mode is False:
         return None
     try:
@@ -115,12 +115,34 @@ def voice_checker(root, story, ref, log):
         return None
 
 
-def take_voice(post, body, checker, story, directory, label, log):
-    """Select a take before touching a known-good line. Never switch voices on failure."""
+def voice_policy(story, checked):
     threshold = float(story.get('voice_min_similarity',0.55))
     if not 0 <= threshold <= 1:
         raise ValueError('voice_min_similarity 应在 0 到 1 之间')
-    tries = max(1,min(4,int(story.get('voice_attempts',4)))) if checker else 1
+    tries = max(1,min(4,int(story.get('voice_attempts',4)))) if checked else 1
+    target = float(story.get('voice_target_similarity',max(threshold,0.65)))
+    if not threshold <= target <= 1:
+        raise ValueError('voice_target_similarity 必须在最低分和 1 之间')
+    return threshold, target, tries
+
+
+def voice_cache_keys(story, reference, body, checked):
+    """Old keys lack the selection policy. Strict drafts require complete evidence."""
+    policy = voice_policy(story, checked)
+    threshold, target, tries = policy
+    keys = [signature(['voice-v5-normalized', reference, body, checked, policy])]
+    if not story.get('voice_strict_review') and target == max(threshold, 0.65) and tries == (4 if checked else 1):
+        minimum = story.get('voice_min_similarity', 0.55)
+        keys.append(signature(['voice-v4-normalized', reference, body, checked, minimum]))
+        if checked:
+            keys.append(signature(['voice-v3', reference, body, True, minimum]))
+    return keys
+
+
+def take_voice(post, body, checker, story, directory, label, log):
+    """Select a take before touching a known-good line. Never switch voices on failure."""
+    threshold, target, tries = voice_policy(story, bool(checker))
+    best = None
     scores = []
     for attempt in range(tries):
         seed = (body['seed'] + attempt) % 2**32
@@ -132,9 +154,14 @@ def take_voice(post, body, checker, story, directory, label, log):
             candidate.write_bytes(raw)
             score = checker.score(candidate)
         scores.append(score)
-        if score >= threshold:
+        if score >= target:
             return raw,score,seed
+        if score >= threshold and (best is None or score > best[1]):
+            best = (raw,score,seed)
         log(f'{label} 音色偏差 {score:.3f}，第 {attempt+1}/{tries} 次未通过')
+    if best is not None:
+        log(f'{label} 采用合格候选中最高分 {best[1]:.3f}，建议复听')
+        return best
     raise RuntimeError(f'{label} 音色检查未通过 {scores}，要求 ≥ {threshold}，保留旧文件；请核对参考音和原文')
 
 

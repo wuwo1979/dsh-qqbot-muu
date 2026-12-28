@@ -80,7 +80,9 @@ try {
 
   // ── 2. 软救援：取消进行中的回合、归还名额、等待中的直接失败返回 ──
   let cancelled = 0
-  const victim = { sessionId: 'victim', turnActive: false, agent: { followup() { return Promise.resolve() }, cancel() { cancelled++ } } }
+  let confirmVictimIdle
+  const victimIdle = new Promise((resolve) => { confirmVictimIdle = resolve })
+  const victim = { sessionId: 'victim', turnActive: false, agent: { followup() { return Promise.resolve() }, cancel() { cancelled++ }, whenIdle() { return victimIdle } } }
   const queued = { sessionId: 'queued', turnActive: false, agent: { followup() { return Promise.resolve() } } }
   const vLease = await reserveTurn(victim, victim.agent)
   submitTurn(vLease, { content: [{ type: 'text', text: 'x' }] })
@@ -91,6 +93,11 @@ try {
   const shedCount = shedActiveTurns('test-pressure', null)
   assert.equal(shedCount, 1)
   assert.equal(cancelled, 1)
+  // Real DSH cancel() only aborts; it returns before the old driver has stopped.
+  assert.equal(victim.turnActive, true, '取消请求返回不等于旧回合已结束')
+  assert.equal(loadState().active, 1, '确认空闲前必须保留名额')
+  confirmVictimIdle()
+  await tick()
   assert.equal(victim.turnActive, false)
   assert.equal(await qWait, null)
   await tick()

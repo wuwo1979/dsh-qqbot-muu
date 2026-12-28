@@ -88,8 +88,8 @@ const checks = [
   // 现在统一取 scripts/flows.mjs 的 SUITES 表（-g core = 纯离线、几十秒、不连真模型）。
   // 用 group 而不是 all：local-models 那条要 26s 且会监听假后端、local-llm 会打真 ollama，
   // 发版闸门只需要"纯逻辑没被改坏"这一层的信号。
-  ['自测（core：队列/伤人话/会话/生命周期/浮窗契约/历史解析）',
-    () => run(process.execPath, ['scripts/flows.mjs', 'selftest', '-g', 'core'])],
+  ['自测（与 GitHub CI 相同的核心与离线四组：core/local/privacy/style）',
+    () => run(process.execPath, ['scripts/flows.mjs', 'selftest', '-g', 'core,local,privacy,style'])],
   // 2026-11-30 规范化：仓库级安全/隐私审计（凭证扫描 / 跟踪文件 / 忽略项 / shell 注入 / 同源闸门 / 临时目录登记）
   ['安全与隐私审计', () => run(process.execPath, ['scripts/security-check.mjs'])],
   ['发版闸门（strict）', () => run(process.execPath, ['scripts/release-check.mjs', '--strict'])]

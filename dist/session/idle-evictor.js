@@ -18,7 +18,7 @@ export class IdleEvictor {
             // 回合还在跑就不是闲置：特别是出图/渲染/长命令时，最后一条入站消息
             // 可能已经是几十分钟前了。会话事件会刷新 lastActivity；真正卡死的回合
             // 由出站看门狗先取消（turnActive 翻回 false），之后才轮到这里的闲置回收。
-            if (record.turnActive === true || record.queuedFollowupPending === true)
+            if (record.turnActive === true || record.switching || record.queuedFollowupPending === true)
                 continue;
             if (now - record.lastActivity > this.timeoutMs) {
                 this.onEvict(key, record);

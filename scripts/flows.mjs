@@ -380,7 +380,7 @@ const SUITES = [
   // 2026-12-20 R2-ENTRY：三条入口（npm / CI / release-all）必须选同一批脚本。
   //   以前三处各写一份清单，实测漂过：有脚本只在一处跑、有 4 个 privacy 自测谁都没跑。
   //   现在入口参数从 package.json / ci.yml / release-all.mjs 真读出来，
-  //   集合差异必须是明面上的（release-all 允许是 core 子集，不许是别的）。
+//   集合差异必须是明面上的（release-all 与 CI 都必须跑完整的离线四组）。
   { file: 'selftest-entry-parity.mjs',         group: 'core',    note: '三入口集合一致/release-all 只能是子集/注入失败三者都拦得住' },
   // 2026-12-20 U2-VOICE：语音队列跨账号串台、发送失败丢件、status 恒 0 条
   { file: 'selftest-voice-isolation.mjs',      group: 'local',   note: '语音队列账号隔离/claim-ack-release 不丢件/status 不回吐正文' },
@@ -502,11 +502,21 @@ const SUITES = [
   { file: 'selftest-care-dock.mjs', group: 'core', note: '特别关心名单读写及星标' },
   { file: 'selftest-v23.mjs',                 group: 'core',    note: 'v23 发布阻断：摘要消费写失败/并发领取；承接状态写失败不报完整成功与侧车一次恢复；附件唯一隔离/超限不拉取/流式限额' },
   { file: 'selftest-chat-voice-lock.mjs', group: 'local', note:'旧配置、群语音和主动语音的严格音色限制' },
+  { file: 'selftest-douyin-network.mjs', group: 'core', note:'抖音读取故障切换与单次写入' },
   { file: 'selftest-douyin-upload.mjs', group: 'core', note:'抖音空白页上传与群聊音色限制' },
+  { file:'selftest-session-memory.mjs', group:'core', note:'会话换档与句柄释放、卡死看门狗、长历史与附件峰值' },
+  { file:'selftest-turn-settlement.mjs', group:'core', note:'异步 followup 拒绝恢复重试、取消抛错与异步结束前的名额保留' },
+  { file:'selftest-resource-chat.mjs', group:'core', note:'维护者聊天调并发、实时队列和设置持久化' },
+  { file:'selftest-instance-restart.mjs', group:'core', note:'实例锁交接、残留进程与实例标记清理' },
   { file:'selftest-resource-inbound.mjs', group:'core', note:'模拟 2GB 下真实入站至回合结束' },
   { file: 'selftest-resource-guard.mjs', group:'core', note:'浮窗开关、过载救援、进程外卡死恢复与冷却' },
   { file: 'selftest-low-resource.mjs', group:'core', note:'低配用户入站、附件和跨会话模型并发' },
   { file: 'selftest-comment-watch.mjs', group: 'core', note: '双平台评论归属、去重、配额和登录失效' },
+  { file: 'selftest-v39-douyin.mjs', group: 'core', note: 'v39 抖音评论自动回复：真实适配器夹具，统一分类/凭据刷新/切号/403/429/网络/非JSON/并发/回执/重登补答' },
+  { file: 'selftest-v41-douyin-ticket-comment.mjs', group: 'core', note: 'v41 抖音评论原生 ticket-guard 写接口：a_bogus、HMAC client-data、dtrait、reply_id/顶层与回执（离线夹具）' },
+  { file: 'selftest-douyin-reply-once.mjs', group: 'core', note: '人工回复单条抖音评论：必须目标 cid、同一账号锁、预留、平台回执幂等、未知禁重发、楼中楼目标（离线夹具）' },
+  { file: 'selftest-v39-version.mjs', group: 'core', note: 'v39 浮窗版本：运行/安装/远端分离、旧响应防回写、生命周期刷新、真实浏览器标题 DOM' },
+  { file: 'selftest-v40-version-files.mjs', group: 'core', note: 'v40 内容构建标识/安装目标解析/同版本热更与降级/巡检任务去重/仓库清单一致性' },
   { file: 'selftest-publish-center.mjs',      group: 'core',    note: 'v24 双平台投稿隔离夹具：唯一母版/清单、账号与授权绑定、提交意图/未知只查、并发防重、旧稿迁移、抖音授权发布' },
   { file: 'selftest-interview-data-v20.mjs',   group: 'core',    note: '面试资料 v20 P0：增量合并/空题组隔离/快照占位/资料冲突与显式选择/评分表配套' },
   { file: 'selftest-v19-companion.mjs',        group: 'core',    note: 'v19/v20 陪伴素材统一解析/远程白名单/手机自检与证据回传' },

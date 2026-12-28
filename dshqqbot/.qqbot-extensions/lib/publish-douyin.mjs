@@ -65,7 +65,7 @@ async function connectWs(wsUrl, timeoutMs = 8000) {
 async function jsonList(cdpUrl, timeoutMs = 6000) {
   if (!cdpUrl) throw err('browser_endpoint_not_configured', '没有配置已授权的抖音浏览器 CDP 端点（可在运行时配置/环境变量设置，不写死端口）')
   let res
-  try { res = await fetch(cdpUrl + '/json/list', { signal: AbortSignal.timeout(timeoutMs) }) } catch { throw err('browser_unreachable', '连不上已授权的抖音浏览器调试端点') }
+  try { res = await fetch(cdpUrl + '/json/list', { signal: AbortSignal.timeout(timeoutMs) }) } catch { throw err('browser_unreachable', '无法连接发布中心绑定的浏览器，登录状态未知。请核对原投稿浏览器和连接地址，保留现有授权') }
   if (!res.ok) throw err('browser_unreachable', '抖音浏览器调试端点返回异常')
   let list
   try { list = await res.json() } catch { throw err('browser_unreachable', '抖音浏览器调试端点返回无法解析') }
@@ -121,17 +121,20 @@ const SNAPSHOT_EXPR = `(() => {
   const buttons = [...document.querySelectorAll('button')].filter(vis).map(e=>({text:norm(e.innerText).trim().slice(0,30),disabled:!!e.disabled})).filter(b=>b.text).slice(0,40);
   const body = norm(document.body.innerText || '');
   const path = location.pathname || '';
-  const pageKind = /\\/content\\/publish/.test(path) ? 'publish' : /\\/content\\/manage/.test(path) ? 'manage' : /\\/content\\/upload/.test(path) ? 'upload' : /login|passport/i.test(path) ? 'login' : 'unknown';
-  const loginRequired = pageKind==='login' || (!titleEl && !ed && /扫码登录|验证码登录|请先登录|登录已过期|重新登录/.test(body.slice(0,5000)));
+  // 2026-12-27 上传完成后的新编辑器地址是 /content/post/video；旧草稿/模板仍可能是 /content/publish。
+  const pageKind = /\\/content\\/(publish|post\\/video)/.test(path) ? 'publish' : /\\/content\\/manage/.test(path) ? 'manage' : /\\/content\\/upload/.test(path) ? 'upload' : /login|passport/i.test(path) ? 'login' : 'unknown';
+  const loginRequired = pageKind==='login' || [...document.querySelectorAll('[role="dialog"],form[action*="login"]')]
+    .some(el=>vis(el) && /扫码登录|验证码登录|请先登录|登录已过期|重新登录/.test(norm(el.innerText)));
   const flags = {
     uploading: /(?<!还在)上传中|正在上传|视频上传中|转码中|视频处理中|处理中，请稍候|高清转码中/.test(body),
     publishing: /发布中|正在发布|提交发布/.test(body),
     publishSuccess: /发布成功|提交成功|作品发布成功/.test(body),
-    coverDetecting: /封面检测中|AI智能推荐封面生成中|Ai智能推荐封面生成中/.test(body),
+    coverDetecting: /封面检测中/.test(body),
+    aiCoverGenerating: /AI智能推荐封面生成中|Ai智能推荐封面生成中|生成中/.test(body),
     coverFailed: /封面诊断失败|封面检测失败|封面检测未通过/.test(body),
-    uploadFailed: /视频上传失败|转码失败|视频处理失败/.test(body),
+    uploadFailed: /视频上传失败|上传失败[，,、 ]*重新上传|转码失败|视频处理失败/.test(body),
     hasRetryUpload: /重新上传/.test(body),
-    hasUploadedVideo: /重新上传/.test(body),
+    hasUploadedVideo: /重新上传/.test(body) && !/上传失败|转码失败|视频处理失败/.test(body),
     hasPublishText: /点击发布后|立即发布|发布暂存离开/.test(body),
     reviewWords: (body.match(/审核中|已发布|已公开|开放浏览|未通过|审核不通过|仅自己可见/g)||[]).slice(0,12),
   };
@@ -173,11 +176,20 @@ function draftDiff(snap, task, opts = {}) {
   return problems
 }
 
-// 封面诊断/预览依赖 p0 私有图 CDN；该 CDN 不可达会让页面显示“封面诊断失败”，但平台已接收图片并可真实发布。
-// 因此封面问题作为可观测警告保留，不作为上传完成后永久禁止提交的硬闸门；字段/上传/账号才是硬条件。
+// 封面诊断/预览依赖私有图 CDN。未确认选过封面时，检测中/预览不可见都必须阻断；
+// 只有当前文案/封面版本已回读到有效封面图片的 coverEvidence 才可放行；
+// 点了完成或弹窗关闭不算成功（曾实测关闭后仍是占位图）。
+// 同时把页面告警原样留在 draftState.problems 里，绝不把告警改写成“回读成功”。
 const COVER_WARNINGS = new Set(['cover_not_saved', 'cover_detecting', 'cover_failed'])
-export function blockingProblems(problems = []) {
-  return problems.filter((p) => !COVER_WARNINGS.has(p))
+export function blockingProblems(problems = [], coverEvidence = null, binding = null) {
+  let coverSaved = coverEvidence?.saved === true && coverEvidence?.verified === true
+  if (binding) {
+    if (binding.copyHash && coverEvidence?.copyHash !== binding.copyHash) coverSaved = false
+    if (binding.coverHash && String(coverEvidence?.coverHash || '').toUpperCase() !== String(binding.coverHash).toUpperCase()) coverSaved = false
+    if (binding.targetId && coverEvidence?.targetId !== binding.targetId) coverSaved = false
+    if (binding.draftId && coverEvidence?.draftId !== binding.draftId) coverSaved = false
+  }
+  return problems.filter((p) => !coverSaved || !COVER_WARNINGS.has(p))
 }
 
 /** 识别的是平台“必须本人完成”的验证，不尝试输入验证码、刷脸、绕过或更换风控。 */
@@ -195,11 +207,14 @@ export function resolvePlatformWork(task, payload, cardStatus = '') {
   const createdAt = Number(task?.createdAt || 0) / 1000
   const matches = list.filter((x) => {
     if (!x || !x.aweme_id) return false
-    if (task?.platformId && String(x.aweme_id) === String(task.platformId)) return true
+    if (task?.platformId) return String(x.aweme_id) === String(task.platformId)
+    if (!String(task?.copy?.title || '').trim()) return false
     if (String(x.item_title || '') !== String(task?.copy?.title || '')) return false
     // 只认本任务创建后的作品，避免误把很久以前同标题旧稿当成这次回执。
     return !createdAt || Number(x.create_time || 0) >= createdAt - 300
   }).sort((a, b) => Number(b.create_time || 0) - Number(a.create_time || 0))
+  if (new Set(matches.map(x=>String(x.aweme_id))).size > 1)
+    return {ok:false,code:'work_ambiguous',error:'存在多条同名作品，先核对原作品 ID，暂停上传和提交'}
   const item = matches[0]
   if (!item) return null
   const awemeId = String(item.aweme_id)
@@ -235,10 +250,26 @@ function cleanState(snap, problems, extra = {}) {
   }
 }
 
+// Only explicit account evidence can trigger reauthorization. Do not conflate
+// an inaccessible creator page, a denied capability and an expired session.
+export function creatorFailure(r) {
+  const status = Number(r?.http ?? r?.status)
+  const code = Number(r?.statusCode)
+  const fail = (code, error) => ({ok:false,code,error,needLogin:code==='login_required'})
+  if (!r || r.err) return fail('account_unavailable','创作者页面暂时无法连接，请稍后复查当前绑定页')
+  if (status===429) return fail('rate_limited','创作者接口限流，稍后只读复查')
+  if (status>=500) return fail('platform_unavailable','创作者服务暂时异常，保留当前授权')
+  if (status===401 || (status!==403 && code===8)) return fail('login_required','创作者服务明确返回未登录，请仅在绑定的官方创作者页面恢复登录')
+  if (status===403) return fail('no_permission','创作者接口拒绝访问，请检查账号权限或页面验证提示')
+  if (status>=400 || (r.statusCode!=null && code!==0)) return fail('creator_request_failed','创作者接口返回异常，未确认登录失效')
+  return null
+}
+
 async function accountOnPage(page, target) {
   const r = await page.eval(`(async()=>{ try { const r=await fetch('/aweme/v1/creator/pc/user/info/',{credentials:'include',signal:AbortSignal.timeout(8000)}); const j=await r.json().catch(()=>null); return {status:r.status,uid:j&&j.uid!=null?String(j.uid):'',statusCode:j&&j.status_code,msg:j&&j.status_msg?String(j.status_msg).slice(0,80):''}; } catch(e) { return {err:String(e&&e.message||e).slice(0,120)}; } })()`, 12000)
-  if (!r || r.err) return { ok: false, code: 'account_unavailable', error: '创作者登录态只读核验失败' }
-  if (!r.uid) return { ok: false, code: r.status === 401 || r.status === 403 ? 'login_required' : 'account_unverified', needLogin: r.status === 401 || r.status === 403, error: '创作者页面没有返回可核验的 uid（可能登录失效）' }
+  const failure = creatorFailure(r)
+  if (failure) return failure
+  if (!r.uid || String(r.uid)==='0') return {ok:false,code:'account_unverified',needLogin:false,error:'当前绑定页未返回可核对的创作者身份，请重新检测'}
   return { ok: true, accountId: String(r.uid), displayName: '', evidence: { source: 'creator.douyin.com/aweme/v1/creator/pc/user/info (page same-origin, read-only)', pageUrl: target.url.split('?')[0], at: Date.now() } }
 }
 
@@ -251,7 +282,10 @@ async function readPlatformWork(page, task) {
     r = await page.eval(`(async()=>{try{const r=await fetch(${JSON.stringify(WORK_LIST_PATH)},{credentials:'include',signal:AbortSignal.timeout(9000)});const j=await r.json().catch(()=>null);return {http:r.status,statusCode:j&&j.status_code,statusMessage:j&&j.status_msg,payload:j};}catch(e){return {err:String(e&&e.message||e).slice(0,120)};}})()`, 12000)
   } catch (e) { return { ok: false, code: e.code || 'worklist_unavailable', error: e.message || '平台作品列表回读失败' } }
   if (!r || r.err) return { ok: false, code: 'worklist_unavailable', error: '平台作品列表回读失败' }
-  if (r.statusCode !== 0 || !r.payload) return { ok: false, code: Number(r.statusCode) === 8 || r.http === 401 || r.http === 403 ? 'login_required' : 'worklist_unavailable', error: Number(r.statusCode) === 8 ? '创作者登录已失效，请重新登录后再查询' : '平台作品列表返回异常' }
+  const failure = creatorFailure(r)
+  if (failure) return failure
+  if (r.statusCode == null || !r.payload) return {ok:false,code:'worklist_unavailable',error:'平台作品列表未返回可核验的数据'}
+  if (!Array.isArray(r.payload.aweme_list)) return {ok:false,code:'worklist_invalid',error:'作品列表结构异常，不能判定为未投稿'}
   let cardStatus = ''
   try {
     cardStatus = await page.eval(`(()=>{const norm=s=>String(s||'').replace(/\\u200b/g,'');const title=${JSON.stringify(String(task?.copy?.title || ''))};const a=[...document.querySelectorAll('article')].find(e=>norm(e.innerText||'').includes(title));return a?norm(a.innerText||'').slice(0,1200):'';})()`)
@@ -261,12 +295,30 @@ async function readPlatformWork(page, task) {
   return { ok: false, code: 'work_not_found', notFound: true }
 }
 
+// Probe only the configured creator binding. Never ask for cookies or return browser identifiers.
+export async function diagnoseCreator(ctx, task=null, probe=account) {
+  const a=await probe(ctx,{task})
+  const match=a.ok && task ? matchingAccount(a,task) : null
+  const code=match===false?'account_mismatch':a.ok?'creator_verified':a.code||'account_unverified'
+  const needLogin=code==='login_required'
+  const pending=!!(task?.submitAttempted || task?.submitIntent || task?.platformId || task?.submitAttempts)
+  const action=pending?'query_only':needLogin?'restore_creator_login':
+    match===false?'check_account':a.ok?'check_draft':
+    ['target_not_found','wrong_target','target_not_bound','browser_unreachable','browser_endpoint_not_configured'].includes(code)?'check_binding':'retry_read_only'
+  return {ok:a.ok===true && match!==false,code,needLogin,creatorLogin:a.ok?'verified':needLogin?'required':'unknown',
+    commentLogin:'not_checked',canPublish:'not_checked',pending,action,
+    msg:(match===false?'绑定账号与任务不同，暂停操作':a.ok?'已确认创作者身份，未测试发布权限':a.error||'未核实创作者身份')+
+      (pending?'。原任务已有提交记录，只查回执，禁止重投':'')}
+}
+
 export async function account(ctx, extra = {}) {
-  try { return await withBoundPage(ctx, extra.task || null, extra.args || {}, async (page, target) => accountOnPage(page, target)) } catch (e) { return { ok: false, code: e.code || 'account_unavailable', error: e.message || '无法核验抖音登录账号', needLogin: e.code === 'target_not_found' ? false : false } }
+  try { return await withBoundPage(ctx, extra.task || null, extra.args || {}, async (page, target) => accountOnPage(page, target)) } catch (e) { return { ok: false, code: e.code || 'account_unavailable', error: e.message || '无法核验抖音登录账号', needLogin: e.code === 'login_required' } }
 }
 
 async function clickRect(page, rect, modifiers = []) {
-  const base = { x: Math.round(rect.x), y: Math.round(rect.y), button: 'left', clickCount: 1, modifiers }
+  // CDP 的 modifiers 是整数位掩码（Alt=1/Ctrl=2/Meta=4/Shift=8），传 [] 会被新版 Chrome 判 Invalid parameters。
+  const mask = Array.isArray(modifiers) ? modifiers.reduce((n, m) => n | ({ alt: 1, ctrl: 2, meta: 4, shift: 8 }[String(m).toLowerCase()] || 0), 0) : (Number(modifiers) || 0)
+  const base = { x: Math.round(rect.x), y: Math.round(rect.y), button: 'left', clickCount: 1, ...(mask ? { modifiers: mask } : {}) }
   await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...base })
   await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
 }
@@ -323,12 +375,14 @@ async function fillEditor(page, task) {
 }
 
 async function applyCover(page, file) {
-  const open = await controlRect(page, `document.querySelector('.cover-Jg3T4p')`)
-  if (!open) return { ok: false, code: 'cover_control_missing', error: '找不到封面设置入口' }
-  await clickRect(page, open)
+  if (!await page.eval(`[...document.querySelectorAll('.dy-creator-content-modal-wrap')].some(m=>m.offsetWidth && m.innerText.includes('上传封面'))`)) {
+    const open = await controlRect(page, `document.querySelector('.cover-Jg3T4p')`)
+    if (!open) return { ok: false, code: 'cover_control_missing', error: '找不到封面设置入口' }
+    await clickRect(page, open)
+  }
   const dlg = await poll(async () => { const s = await page.eval(`(() => { const m=document.querySelector('.dy-creator-content-modal-wrap'); return m&&m.innerText?m.innerText.slice(0,160):'' })()`); return s ? s : null }, { timeoutMs: 6000 })
   if (!dlg.ok) return { ok: false, code: 'cover_dialog_missing', error: '封面设置弹窗没有打开' }
-  const inputExpr = `[...document.querySelectorAll('.dy-creator-content-modal-wrap input[type=file]')].find(e=>(e.closest('.semi-upload')?.innerText||'').includes('点击上传'))`
+  const inputExpr = `[...document.querySelectorAll('.dy-creator-content-modal-wrap input[type=file]')].find(e=>e.closest('.semi-upload')?.offsetWidth>0 && e.closest('.semi-upload').innerText.includes('点击上传'))`
   let obj
   try { obj = await page.eval(`(() => { const e=${inputExpr}; return e ? (window.__qqbotCoverInputToken = (e.dataset.qqCoverToken = (e.dataset.qqCoverToken || String(Date.now()+Math.random()))), e.dataset.qqCoverToken) : ''; })()`) } catch { obj = '' }
   if (!obj) return { ok: false, code: 'cover_file_input_missing', error: '封面弹窗里找不到明确的上传控件（未使用其它文件控件）' }
@@ -336,6 +390,7 @@ async function applyCover(page, file) {
   const found = await page.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: `input[data-qq-cover-token="${obj}"]` })
   if (!found?.nodeId) return { ok: false, code: 'cover_file_input_missing', error: '封面上传控件未能绑定' }
   await page.send('DOM.setFileInputFiles', { files: [file], nodeId: found.nodeId })
+  await new Promise(resolve=>setTimeout(resolve,2800))
   const done = await poll(async () => { const r = await page.eval(`(() => { const m=document.querySelector('.dy-creator-content-modal-wrap'); if(!m) return null; const b=[...m.querySelectorAll('button')].find(x=>((x.innerText||'').trim()==='完成')&&!x.disabled); if(!b) return null; const r=b.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`); return r || null }, { timeoutMs: 30000 })
   if (!done.ok) return { ok: false, code: 'cover_upload_timeout', error: '封面上传后「完成」一直不可用' }
   await clickRect(page, done.value)
@@ -343,13 +398,23 @@ async function applyCover(page, file) {
   if (!closed.ok) return { ok: false, code: 'cover_save_timeout', error: '点完成后封面弹窗未关闭' }
   const verified = await poll(async () => {
     const s = await snapshot(page)
-    if ((s.covers || []).length >= 2 && !s.flags.coverDetecting && !s.flags.coverFailed) return { good: true, s }
+    const loaded = (s.covers || []).filter((i) => i.complete && i.natural?.[0] > 0).length
+    if (loaded >= 2 && !s.flags.coverDetecting && !s.flags.coverFailed) return { good: true, s }
     if (s.flags.coverFailed && !s.flags.coverDetecting) return { good: false, s }
     return null
   }, { timeoutMs: 30000, intervalMs: 500 })
   if (!verified.ok) return { ok: false, code: 'cover_not_ready', error: '封面未完成保存/检测（不把检测中当已保存）' }
   if (!verified.value.good) return { ok: false, code: 'cover_not_ready', error: '封面诊断失败；可能仅是无法回拉私有 CDN 预览，转入视频帧策略', snap: verified.value.s }
-  return { ok: true, snap: verified.value.s, method: 'custom', detected: true }
+  return { ok: true, snap: verified.value.s, method: 'custom', detected: true, saved: true, verified: true }
+}
+
+/** 纯选择规则：请求哪帧就选哪帧；缺帧报错，绝不静默改成第 0 帧。 */
+export function chooseVideoFrame(frames = [], frameIndex = 1) {
+  const requested = Math.floor(Number(frameIndex === undefined || frameIndex === null ? 1 : frameIndex))
+  if (!Number.isFinite(requested) || requested < 0) return { ok: false, code: 'invalid_frame_index', error: '视频帧序号必须是非负整数' }
+  const chosen = (frames || []).find((f) => f.i === requested)
+  if (!chosen) return { ok: false, code: 'video_frame_not_found', error: '平台没有请求的视频帧：' + requested + '；可用帧 ' + (frames || []).map((f) => f.i).join(',') }
+  return { ok: true, chosen, requested }
 }
 
 /** 平台自带的视频帧封面：点击可用的清晰帧并完成，不截取/伪造平台响应。 */
@@ -364,27 +429,44 @@ async function applyVideoFrameCover(page, frameIndex = 1) {
     }
     const frames = await page.eval(`(()=>[...document.querySelectorAll('.dy-creator-content-modal-wrap .preview-frame-rt7Mc1')].map((e,i)=>{const r=e.getBoundingClientRect();return {i,x:r.x+r.width/2,y:r.y+r.height/2,w:r.width,h:r.height}}).filter(x=>x.w>5&&x.h>5))()`)
     if (!frames.length) return { ok: false, code: 'video_frames_unavailable', error: '平台封面选择器没有可用的视频帧' }
-    const requested = Math.floor(Number(frameIndex))
-    const chosen = frames.find((f) => f.i === (Number.isFinite(requested) ? requested : 1)) || frames.find((f) => f.i === 1) || frames[0]
+    const picked = chooseVideoFrame(frames, frameIndex)
+    if (!picked.ok) return picked
+    const { chosen, requested } = picked
     await clickRect(page, chosen)
     await new Promise((r) => setTimeout(r, 900))
     const done = await page.eval(`(()=>{const m=document.querySelector('.dy-creator-content-modal-wrap');if(!m)return null;const b=[...m.querySelectorAll('button')].find(x=>(x.innerText||'').trim()==='完成'&&!x.disabled&&x.getBoundingClientRect().width>0);if(!b)return null;const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`)
     if (!done) return { ok: false, code: 'cover_finish_missing', error: '选择视频帧后“完成”按钮不可用' }
     await clickRect(page, done)
-    const closed = await poll(async () => await page.eval(`!document.querySelector('.dy-creator-content-modal-wrap')`), { timeoutMs: 20000 })
+    let declinedVerticalPromo = false
+    const closed = await poll(async () => {
+      // 只设了横封面时，平台会追加“设置竖封面获更多流量 / 暂不设置”的软引导；拒绝并不影响横封面已保存。
+      const st = await page.eval(`(()=>{const m=document.querySelector('.dy-creator-content-modal-wrap');if(!m)return {closed:true,promo:false};const b=[...m.querySelectorAll('button')].find(x=>(x.innerText||'').trim()==='暂不设置'&&x.getBoundingClientRect().width>0);if(!b)return {closed:false,promo:false};const r=b.getBoundingClientRect();return {closed:false,promo:true,x:r.x+r.width/2,y:r.y+r.height/2};})()`)
+      if (!st.closed && st.promo && !declinedVerticalPromo) { declinedVerticalPromo = true; await clickRect(page, st) }
+      return st.closed
+    }, { timeoutMs: 25000, intervalMs: 500 })
     if (!closed.ok) return { ok: false, code: 'cover_save_timeout', error: '选择视频帧后封面弹窗未关闭' }
     const snap = await snapshot(page)
-    return { ok: true, snap, method: 'video_frame', frameIndex: chosen.i, detected: (snap.covers || []).length >= 2 && !snap.flags.coverFailed, warning: snap.flags.coverFailed ? 'frame_saved_but_private_cover_cdn_detection_failed' : '' }
+    const detected = (snap.covers || []).filter((i) => i.complete && i.natural?.[0] > 0).length >= 2 && !snap.flags.coverDetecting && !snap.flags.coverFailed
+    const evidence = { method: 'video_frame', uiClosed: true, requestedFrame: requested, frameIndex: chosen.i, detected, verified: detected, warning: detected ? '' : (snap.flags.coverFailed ? 'frame_selected_but_private_cover_cdn_detection_failed' : (snap.flags.coverDetecting ? 'frame_selected_but_private_cover_preview_pending' : 'frame_selected_but_cover_preview_not_verified')) }
+    // “点过完成/弹窗关闭”不是保存证据：实测弹窗关闭后两处封面仍是“选择封面”占位。
+    // 只有发布页真的回读出两张有效封面图且没有检测中/失败，才允许标记 verified/saved。
+    if (!detected) return { ok: false, code: 'cover_not_verified', error: '已尝试选择视频帧，但发布页没有回读出已保存的封面；未确认，不进入可提交状态', ...evidence, saved: false, snap }
+    return { ok: true, snap, ...evidence, saved: true, savedVerified: true }
   } catch (e) { return { ok: false, code: e.code || 'video_frame_cover_failed', error: String(e.message || e).slice(0, 200) } }
 }
 
+async function requireAccount(page,target,task) {
+  const account=await accountOnPage(page,target)
+  if(!account.ok) throw err(account.code,account.error)
+  if(!matchingAccount(account,task)) throw err('account_mismatch','已核实绑定页与任务账号不同，暂停操作')
+}
 function matchingAccount(acct,task) {
   return acct.ok && accountRefOf('douyin',acct.accountId)===task.accountRef
 }
 
 // Only use the unique video input in a bound, empty creator upload page.
 export async function uploadFromBlank(page,target,task,file){
-  if(!matchingAccount(await accountOnPage(page,target),task)) throw err('account_mismatch','上传前账号已变化')
+  await requireAccount(page,target,task)
   if(sha256File(file)!==task.masterHash) throw err('master_hash_mismatch','上传前文件已变化')
   const doc=await page.send('DOM.getDocument',{depth:1})
   const {nodeIds}=await page.send('DOM.querySelectorAll',{nodeId:doc.root.nodeId,selector:'input[type="file"]:not([disabled]):is([accept*="video" i],[accept*=".mp4" i])'})
@@ -396,21 +478,33 @@ export async function uploadFromBlank(page,target,task,file){
     let state
     try {state=await snapshot(page)} catch(e){if(/context.*destroyed|context.*not found/i.test(e.message))return null; throw e}
     if(!state)return null
-    if(state.loginRequired||state.origin!=='https://creator.douyin.com')throw err('login_required','登录失效或页面已切换')
+    if(state.origin!=='https://creator.douyin.com')throw err('wrong_target','绑定页面已切换，暂停上传')
+    if(state.loginRequired)throw err('login_required','创作者页面正在要求登录')
     if(state.flags?.uploadFailed)throw err('upload_failed','平台提示上传失败，请检查当前稿件')
     return state.pageKind==='publish'&&state.hasTitle&&state.hasEditor&&state.flags?.hasUploadedVideo&&!state.flags.uploading ? state : null
   },{timeoutMs:180000,intervalMs:1000})
   if(!done.ok) throw err('upload_pending','未确认上传完成，请核对原页，勿重复上传')
-  if(!matchingAccount(await accountOnPage(page,target),task)) throw err('account_mismatch','上传后账号已变化')
+  await requireAccount(page,target,task)
   return done.value
+}
+
+/** 新稿上传调用拿到已编辑页时，只有本任务已有 draftId 才允许继续；否则是其它任务的页面。 */
+export function isUnownedPublishPage(snap, task, args = {}) {
+  return snap?.pageKind === 'publish' && args.uploadVideo === true && !task?.draftId && !task?.submitIntent && !task?.platformId
 }
 
 export async function prepareDraft(ctx, { task, manifest, args = {} }) {
   if (Array.isArray(args.allowedVideoDurations) && args.allowedVideoDurations.length) { /* 保留扩展点：仅页面时长辅证 */ }
+  if (args.uploadVideo===true && args.applyCover!==true) return { ok: false, code: 'cover_required', error: '上传新稿必须同时明确选择封面（applyCover:true）；不会先上传再用默认封面提交' }
+  if (args.applyCover===true && manifest?.assets?.coverPath && manifest?.coverHash && sha256File(manifest.assets.coverPath).toUpperCase()!==String(manifest.coverHash).toUpperCase())
+    return { ok:false, code:'cover_changed', error:'封面文件在准备期间已改变，请重新核对封面版本' }
   try {
     return await withBoundPage(ctx, task, args, async (page, target) => {
-      if (!matchingAccount(await accountOnPage(page,target),task)) throw err('account_mismatch','账号与任务不匹配')
+      await requireAccount(page,target,task)
       let snap0 = await snapshot(page)
+      // 新任务还没有自己的 draftId，却拿到别的任务刚上传完的编辑页：绝不能接着改它的文案/封面。
+      if (isUnownedPublishPage(snap0,task,args))
+        return { ok:false, code:'draft_claimed_by_other', error:'绑定页是已完成上传的草稿，但本任务没有自己的 draftId；拒绝接管或覆盖，请重新取得独立上传页' }
       if (snap0.pageKind==='upload' && args.uploadVideo===true && !snap0.loginRequired) {
         if(snap0.flags?.uploading || snap0.flags?.hasUploadedVideo || task.submitIntent || task.platformId || task.draftId) throw err('draft_exists','已有稿件或正在上传，请继续原任务')
         const old=await readPlatformWork(page,task)
@@ -425,15 +519,16 @@ export async function prepareDraft(ctx, { task, manifest, args = {} }) {
         const strategy = String(args.coverStrategy || ctx?.options?.coverStrategy || 'auto')
         let cr = { ok: true, skipped: true }
         if (strategy !== 'video_frame') cr = await applyCover(page, manifest.assets.coverPath)
-        if (cr.ok && !cr.skipped) { snap = cr.snap; coverEvidence = { method: 'custom', detected: true } }
-        if (!cr.ok) {
-          if (strategy === 'custom') return { ok: false, code: cr.code, error: cr.error }
+        if (cr.ok && !cr.skipped) { snap = cr.snap; coverEvidence = { method: 'custom', saved: true, verified: true, detected: true, at: Date.now() } }
+        if (!cr.ok || cr.skipped) {
+          if (!cr.skipped && strategy === 'custom') return { ok: false, code: cr.code, error: cr.error, coverEvidence: { method:'custom', saved:false, verified:false, error:cr.code||'custom_unavailable', at:Date.now() } }
           const fb = await applyVideoFrameCover(page, args.frameIndex ?? ctx?.options?.frameIndex ?? 1)
-          if (!fb.ok) return { ok: false, code: fb.code, error: fb.error, coverFailure: cr.code }
+          if (!fb.ok) return { ok: false, code: fb.code, error: fb.error, coverFailure: cr.code, coverEvidence: { method:'video_frame', saved:false, verified:false, uiClosed:fb.uiClosed===true, frameIndex:fb.frameIndex, requestedFrame:fb.requestedFrame, detected:false, fallbackFrom:cr.code||'custom_unavailable', warning:fb.warning||'', error:fb.code, at:Date.now() } }
           snap = fb.snap
-          coverEvidence = { method: 'video_frame', frameIndex: fb.frameIndex, detected: fb.detected, fallbackFrom: cr.code || 'custom_unavailable', warning: fb.warning || '', at: Date.now() }
+          coverEvidence = { method: 'video_frame', saved: fb.saved===true, savedVerified: fb.savedVerified===true, uiClosed: true, verified: fb.verified===true, frameIndex: fb.frameIndex, requestedFrame: fb.requestedFrame, detected: fb.detected, fallbackFrom: cr.code || 'custom_unavailable', warning: fb.warning || '', at: Date.now() }
         }
       }
+      if (coverEvidence) coverEvidence = { ...coverEvidence, copyHash: task.copyHash, coverHash: String(manifest.coverHash || '').toUpperCase(), targetId: target.id, draftId: 'douyin-cdp:' + target.id, observedAt: Date.now() }
       if (args.apply === true) {
         const d0 = draftDiff(snap, task, { requireCover: false })
         if (d0.includes('title_control_missing') || d0.includes('editor_control_missing')) return { ok: false, code: d0.includes('title_control_missing') ? 'title_control_missing' : 'editor_control_missing', error: '页面异步渲染后找不到明确的标题/正文控件，未写入' }
@@ -443,14 +538,15 @@ export async function prepareDraft(ctx, { task, manifest, args = {} }) {
         } catch (e) { return { ok: false, code: e.code || 'draft_write_failed', error: e.message || '草稿填写失败' } }
       }
       const problems = draftDiff(snap, task)
-      const blocking = blockingProblems(problems)
+      const blocking = blockingProblems(problems, coverEvidence, { copyHash: task.copyHash, coverHash: manifest.coverHash, targetId: target.id, draftId: 'douyin-cdp:' + target.id })
       const state = cleanState(snap, problems, { targetId: target.id, pageUrl: snap.href, coversCount: (snap.covers || []).filter((i) => i.complete && i.natural?.[0] > 0).length, blockingProblems: blocking, readyForPublish: blocking.length === 0, coverEvidence })
       const ready = blocking.length === 0
-      const fmsg = { title_mismatch: '标题未写入/不一致', description_mismatch: '正文未写入/不一致', native_topics_missing: '原生话题未全部生效', cover_not_saved: '封面未保存/预览不可见', cover_detecting: '封面检测中', cover_failed: '封面诊断失败（CDN 私有图预览不可达，不阻断平台已接收的封面上传）', upload_or_transcode_pending: '上传/转码未完成', publishing_in_progress: '发布处理中' }
+      const fmsg = { title_mismatch: '标题未写入/不一致', description_mismatch: '正文未写入/不一致', native_topics_missing: '原生话题未全部生效', cover_not_saved: '封面未保存/预览不可见', cover_detecting: '封面检测中', cover_failed: '封面诊断失败（CDN 私有图预览不可达）', upload_or_transcode_pending: '上传/转码未完成', publishing_in_progress: '发布处理中' }
       const envNote = problems.length ? '；' + problems.map((p) => fmsg[p] || p).join('、') : ''
       const coverOnlyWarning = ready && problems.some((p) => COVER_WARNINGS.has(p))
-      const readyText = coverOnlyWarning ? '标题/正文/原生话题/上传已就绪；封面警告仅影响预览或诊断，不阻断授权提交' : '草稿字段/上传已就绪，等待运营者确认或授权后提交'
-      return { ok: true, draftId: 'douyin-cdp:' + target.id, phase: ready ? 'awaiting_operator_confirmation' : 'prepared', draftState: state, adapterData: { targetId: target.id, ...(coverEvidence ? { coverEvidence } : {}) }, detail: ready ? readyText + envNote : '已绑定草稿，但尚未就绪' + envNote, msg: ready ? '抖音稿已备好：' + readyText : '抖音草稿已绑定，但尚未就绪' + envNote }
+      const coverNote = coverOnlyWarning && coverEvidence?.saved === true ? (coverEvidence?.method === 'custom' ? '；自定义封面已保存并回读有效图片' : '；视频帧封面已保存并回读有效图片，原始诊断告警保留') : ''
+      const readyText = '标题/正文/原生话题/上传已就绪' + coverNote + '，等待运营者确认或授权后提交'
+      return { ok: true, draftId: 'douyin-cdp:' + target.id, phase: ready ? 'awaiting_operator_confirmation' : 'prepared', draftState: state, adapterData: { targetId: target.id, cdpUrl: cdpBaseUrl(ctx, task, args), ...(coverEvidence ? { coverEvidence } : {}) }, detail: ready ? readyText + envNote : '已绑定草稿，但尚未就绪' + envNote, msg: ready ? '抖音稿已备好：' + readyText : '抖音草稿已绑定，但尚未就绪' + envNote }
     })
   } catch (e) { return { ok: false, code: e.code || 'draft_prepare_failed', error: e.message || '抖音草稿准备失败' } }
 }
@@ -460,7 +556,7 @@ export async function preflightSubmit(ctx, { task, manifest, args = {} }) {
   try {
     return await withBoundPage(ctx, task, args, async (page, target) => {
       const acct = await accountOnPage(page, target)
-      if (!acct.ok) return { ok: false, code: acct.code || 'login_required', error: acct.error, needLogin: true, requiresOperator: true }
+      if (!acct.ok) return { ...acct, requiresOperator: acct.needLogin || acct.code==='no_permission' }
       if (!matchingAccount(acct,task)) throw err('account_mismatch','当前登录账号与原任务不符')
       const existing = await readPlatformWork(page, task)
       if (existing.ok) return { ok: false, code: 'already_submitted_on_platform', error: '平台已有这道母版的作品记录，禁止重复发布', existing }
@@ -469,9 +565,10 @@ export async function preflightSubmit(ctx, { task, manifest, args = {} }) {
       if (snap.loginRequired) return { ok: false, code: 'login_required', error: '抖音登录已失效，请重新登录后再提交', requiresOperator: true }
       if (snap.pageKind !== 'publish') return { ok: false, code: 'draft_page_not_publish', error: '绑定页面当前不在作品发布编辑页，未点击发布' }
       const problems = draftDiff(snap, task)
-      const blocking = blockingProblems(problems)
+      const coverEvidence = task.adapterData?.coverEvidence || task.draftState?.coverEvidence || null
+      const blocking = blockingProblems(problems, coverEvidence, { copyHash: task.copyHash, coverHash: manifest.coverHash, targetId: target.id, draftId: 'douyin-cdp:' + target.id })
       if (blocking.length) return { ok: false, code: 'draft_not_ready', error: '草稿仍有关键项未就绪，未点击发布：' + blocking.join('、'), problems }
-      return { ok: true, targetId: target.id, coverWarnings: problems.filter((p) => COVER_WARNINGS.has(p)) }
+      return { ok: true, targetId: target.id, coverWarnings: problems.filter((p) => COVER_WARNINGS.has(p)), coverEvidence }
     })
   } catch (e) { return { ok: false, code: e.code || 'preflight_failed', error: String(e.message || e).slice(0, 240) } }
 }
@@ -481,21 +578,24 @@ export async function preflightSubmit(ctx, { task, manifest, args = {} }) {
  * 不填验证码、不绕过、不重复点击；验证完成后由 query/resume 回读真实作品记录。
  */
 export async function submit(ctx, { task, manifest, args = {} }) {
+  let clickStarted = false
   try {
-    return await withBoundPage(ctx, task, args, async (page) => {
+    return await withBoundPage(ctx, task, args, async (page, target) => {
       const acct = await accountOnPage(page, { url: 'https://creator.douyin.com/' })
-      if (!acct.ok) return { outcome: 'definite_failure', code: 'login_required', error: '提交前登录态失效，未点击发布' }
+      if (!acct.ok) return { ...acct, outcome:'definite_failure', beforeClick:true }
       if (!matchingAccount(acct,task)) throw err('account_mismatch','当前登录账号与原任务不符')
       const existing = await readPlatformWork(page, task)
-      if (!existing.ok && existing.code!=='work_not_found') return {outcome:'definite_failure',code:existing.code,error:'作品列表核验失败，未点击发布'}
-      if (existing.ok) return { outcome: 'accepted', platformId: existing.platformId, url: existing.url, reviewStatus: existing.reviewStatus, submittedAt: existing.createTime ? existing.createTime * 1000 : Date.now(), evidence: existing.evidence }
+      if (!existing.ok && existing.code!=='work_not_found') return {outcome:'definite_failure',beforeClick:true,code:existing.code,error:'作品列表核验失败，未点击发布'}
+      if (existing.ok) return { outcome: 'accepted', platformId: existing.platformId, url: existing.url, reviewStatus: existing.reviewStatus, coverUri: existing.coverUri || '', submittedAt: existing.createTime ? existing.createTime * 1000 : Date.now(), evidence: existing.evidence }
       const snap = await snapshot(page)
-      const blocking = blockingProblems(draftDiff(snap, task))
-      if (snap.pageKind !== 'publish' || blocking.length || snap.flags.publishing || snap.flags.uploading) return { outcome: 'definite_failure', code: 'draft_not_ready', error: '点击前复核未通过：页面/上传/关键字段尚未就绪' }
+      const coverEvidence = task.adapterData?.coverEvidence || task.draftState?.coverEvidence || null
+      const blocking = blockingProblems(draftDiff(snap, task), coverEvidence, { copyHash: task.copyHash, coverHash: manifest.coverHash, targetId: target.id, draftId: 'douyin-cdp:' + target.id })
+      if (snap.pageKind !== 'publish' || blocking.length || snap.flags.publishing || snap.flags.uploading) return { outcome: 'definite_failure', beforeClick:true, code: 'draft_not_ready', error: '点击前复核未通过：页面/上传/关键字段尚未就绪' }
       await page.eval(`(()=>{const es=[...document.querySelectorAll('button')].filter(e=>(e.innerText||'').trim()==='发布'&&e.className.includes('primary'));if(es.length===1)es[0].scrollIntoView({block:'center'});})()`)
       await new Promise((r) => setTimeout(r, 800))
       const btn = await page.eval(`(()=>{const es=[...document.querySelectorAll('button')].filter(e=>(e.innerText||'').trim()==='发布'&&e.className.includes('primary'));if(es.length!==1)return {n:es.length};const e=es[0],r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,hit=document.elementFromPoint(x,y);return {n:1,x,y,vw:innerWidth,vh:innerHeight,disabled:!!e.disabled,hit:hit===e||e.contains(hit)};})()`)
-      if (btn.n !== 1 || btn.disabled || !btn.hit || btn.y < 0 || btn.y > btn.vh) return { outcome: 'definite_failure', code: 'publish_button_unavailable', error: '找不到可见且可点击的发布按钮，未提交' }
+      if (btn.n !== 1 || btn.disabled || !btn.hit || btn.y < 0 || btn.y > btn.vh) return { outcome: 'definite_failure', beforeClick:true, code: 'publish_button_unavailable', error: '找不到可见且可点击的发布按钮，未提交' }
+      clickStarted = true
       await clickRect(page, btn)
       const clickedAt = Date.now()
       let errorText = ''
@@ -513,15 +613,20 @@ export async function submit(ctx, { task, manifest, args = {} }) {
         if (err && !/正在发布/.test(s.text.slice(-80))) errorText = err[0].slice(0, 160)
         if (/\/(content\/manage|content\/manage\/)/.test(s.url) || /发布成功|作品发布成功/.test(s.text)) {
           const work = await readPlatformWork(page, task)
-          if (work.ok) return { outcome: 'accepted', platformId: work.platformId, url: work.url, reviewStatus: work.reviewStatus, submittedAt: work.createTime ? work.createTime * 1000 : Date.now(), evidence: work.evidence }
+          if (work.ok) return { outcome: 'accepted', platformId: work.platformId, url: work.url, reviewStatus: work.reviewStatus, coverUri: work.coverUri || '', submittedAt: work.createTime ? work.createTime * 1000 : Date.now(), evidence: work.evidence }
         }
       }
       const late = await readPlatformWork(page, task)
-      if (late.ok) return { outcome: 'accepted', platformId: late.platformId, url: late.url, reviewStatus: late.reviewStatus, submittedAt: late.createTime ? late.createTime * 1000 : Date.now(), evidence: late.evidence }
+      if (late.ok) return { outcome: 'accepted', platformId: late.platformId, url: late.url, reviewStatus: late.reviewStatus, coverUri: late.coverUri || '', submittedAt: late.createTime ? late.createTime * 1000 : Date.now(), evidence: late.evidence }
+      if (late.code !== 'work_not_found' || /网络|服务器|超时|稍后再试/.test(errorText)) return {
+        outcome:'unknown', code:late.code==='work_not_found'?'submit_outcome_unknown':late.code,
+        error:late.code==='work_not_found'?'点击后网络异常，尚无作品回执，请只读核对原稿':late.error,
+        evidence:{source:'bound creator publish DOM after real click',at:Date.now(),clickedAt}
+      }
       if (errorText) return { outcome: 'definite_failure', code: 'douyin_publish_rejected', error: errorText, evidence: { source: 'bound creator publish DOM after real click', at: Date.now(), clickedAt } }
       return { outcome: 'unknown', code: 'submit_outcome_unknown', error: '点击发布后未获得明确回执或验证提示；只读查询，禁止重复点击', evidence: { source: 'bound creator publish DOM after real click', at: Date.now(), clickedAt } }
     })
-  } catch (e) { return { outcome: 'unknown', code: e.code || 'submit_outcome_unknown', error: String(e.message || e).slice(0, 240) } }
+  } catch (e) { return { outcome: clickStarted?'unknown':'definite_failure', beforeClick:!clickStarted, code: e.code || (clickStarted?'submit_outcome_unknown':'preclick_failed'), error: String(e.message || e).slice(0, 240) } }
 }
 
 /** 只读回读绑定页与真实作品列表；不点发布、不猜其他 tab。 */
@@ -530,25 +635,41 @@ export async function query(ctx, { task }) {
     return await withBoundPage(ctx, task, {}, async (page, target) => {
       const snap = await snapshot(page)
       const problems = draftDiff(snap, task)
-      const blocking = blockingProblems(problems)
+      const blocking = blockingProblems(problems, task.draftState?.coverEvidence || task.adapterData?.coverEvidence, { copyHash: task.copyHash, targetId: target.id, draftId: 'douyin-cdp:' + target.id })
       const state = cleanState(snap, problems, { targetId: target.id, pageUrl: snap.href, blockingProblems: blocking })
       if (snap.loginRequired) return { ok: false, code: 'login_required', error: '抖音登录已失效，无法回读页面' }
-      if (!matchingAccount(await accountOnPage(page,target),task)) return {ok:false,code:'account_mismatch',error:'绑定账号已更改，不回填其他账号的作品'}
+      await requireAccount(page,target,task)
       // 先读真实平台作品列表；即使页面仍停在编辑页，已有回执也能升级状态并阻止再投。
       const work = await readPlatformWork(page, task)
-      if (work.ok) return { ...work, draftState: state, draftId: 'douyin-cdp:' + target.id, adapterData: { targetId: target.id } }
-      if (work.code === 'login_required') return { ok: false, code: 'login_required', error: work.error }
+      const binding = { targetId: target.id, cdpUrl: cdpBaseUrl(ctx, task, {}) }
+      // 管理页的 draftDiff 必然缺编辑控件；它是作品回执页，不是草稿快照。
+      // 只附上发布编辑页的真实快照，避免把先前封面/文案证据覆盖成管理页的假告警。
+      if (work.ok) return { ...work, ...(snap.pageKind === 'publish' ? { draftState: state } : {}), draftId: 'douyin-cdp:' + target.id, adapterData: binding }
+      if (work.code !== 'work_not_found') return work
       if (snap.pageKind === 'publish') {
         const awaiting = blocking.length === 0
-        return { ok: true, status: awaiting ? 'awaiting_operator_confirmation' : 'not_submitted', reviewStatus: awaiting ? 'awaiting_operator_confirmation' : 'draft_with_differences', publicVerified: false, draftState: state, draftId: 'douyin-cdp:' + target.id, evidence: { source: 'bound creator publish DOM (read-only)', at: Date.now(), pageKind: snap.pageKind, problems, flags: snap.flags, publicVerified: false } }
+        return { ok: true, status: awaiting ? 'awaiting_operator_confirmation' : 'not_submitted', reviewStatus: awaiting ? 'awaiting_operator_confirmation' : 'draft_with_differences', publicVerified: false, draftState: state, draftId: 'douyin-cdp:' + target.id, adapterData: binding, evidence: { source: 'bound creator publish DOM (read-only)', at: Date.now(), pageKind: snap.pageKind, problems, flags: snap.flags, publicVerified: false } }
       }
       if (snap.pageKind === 'manage') {
-        return { ok: true, status: 'unknown', reviewStatus: 'needs_platform_readback', publicVerified: false, draftState: state, evidence: { source: 'bound creator manage DOM (read-only)', at: Date.now(), note: '管理页未找到与本任务标题/创建时间对应的作品列表记录，不把泛化提示当成功' } }
+        return { ok: true, status: 'unknown', reviewStatus: 'needs_platform_readback', publicVerified: false, adapterData: binding, evidence: { source: 'bound creator manage DOM (read-only)', at: Date.now(), note: '管理页未找到与本任务标题/创建时间对应的作品列表记录，不把泛化提示当成功' } }
       }
-      if (snap.pageKind === 'upload') return { ok: true, status: 'uploading', reviewStatus: 'upload_page', publicVerified: false, draftState: state, evidence: { source: 'bound creator upload DOM (read-only)', at: Date.now() } }
-      return { ok: true, status: 'unknown', reviewStatus: 'unbound_page_kind:' + snap.pageKind, publicVerified: false, draftState: state, evidence: { source: 'bound creator DOM (read-only)', at: Date.now(), pageKind: snap.pageKind } }
+      if (snap.pageKind === 'upload') return { ok: true, status: 'uploading', reviewStatus: 'upload_page', publicVerified: false, adapterData: binding, evidence: { source: 'bound creator upload DOM (read-only)', at: Date.now() } }
+      return { ok: true, status: 'unknown', reviewStatus: 'unbound_page_kind:' + snap.pageKind, publicVerified: false, adapterData: binding, evidence: { source: 'bound creator DOM (read-only)', at: Date.now(), pageKind: snap.pageKind } }
     })
-  } catch (e) { return { ok: false, code: e.code || 'query_failed', error: e.message || '抖音页面回读失败' } }
+  } catch (e) {
+    // Only the saved replacement binding may supply a receipt. Never rebind a draft for writing.
+    if (e.code === 'target_not_found' && ctx.options?.targetId &&
+        ctx.options.targetId !== task.adapterData?.targetId && ctx.options.cdpUrl) {
+      try {
+        return await withBoundPage(ctx, null, {}, async (page, target) => {
+          await requireAccount(page, target, task)
+          const r = await readPlatformWork(page, task)
+          return r.ok ? { ...r, adapterData: { cdpUrl: ctx.options.cdpUrl, targetId: target.id } } : r
+        })
+      } catch (next) { e = next }
+    }
+    return { ok: false, code: e.code || 'query_failed', error: e.message || '抖音页面回读失败' }
+  }
 }
 
 /** 保留辅助入口：只读诊断。 */

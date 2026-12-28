@@ -13,7 +13,7 @@
   R5 末镜末句必须是邀约或反问（不许用总结句收尾）
   R6 旁白里不许出现真实姓名 / 网名 / QQ 号 / 手机号 / 住址（说「有人」「陪我长大的人」）
   R7 每镜必须有画面描述 prompt；character:true 的镜必须能拿到角色参考图
-  R8 全片预估时长（按 5 字/秒）落在 story 的 target_seconds ±25% 内
+  R8 全片预估时长（每秒 4.05 字，另计句间和镜尾留白）落在 story 的 target_seconds ±25% 内
 
 用法：
   python scripts/script-lint.py --story config/episodes/xiaolan-intro-v3.json
@@ -68,9 +68,12 @@ SHOT_CHARS_MIN, SHOT_CHARS_MAX = 28, 72
 # 实测口径（2026-12-06，xiaolan-intro-v2 的 20 句 / 280 字 / 成片 78.63 秒反推）：
 #   纯语音 69.13 秒 → **4.05 字/秒**；另加每镜 0.25s 句间 + 0.7s 片尾留白。
 #   校验：69.13 + 10 镜 × 0.95 = 78.63 秒，与成片 ffprobe 结果一帧不差。
-#   所以预估时长 = 字数 / 4.05 + 镜数 × 0.95。别用「5 字/秒」那种理想值。
+#   每镜的句数可能不同，按 episode2.step_clips 的实际间隔估算。
 CPS = 4.05
-PAD_PER_SHOT = 0.95
+
+
+def _pause(line_count):
+    return 0.70 + 0.25 * max(0, line_count - 1)
 
 
 def _n(s):
@@ -153,11 +156,11 @@ def lint(story):
 
         stats.append({"id": sid, "lines": len(lines), "chars": total,
                       "hook_chars": _n(hook),
-                      "est_seconds": round(total / CPS + PAD_PER_SHOT, 1)})
+                      "est_seconds": round(total / CPS + _pause(len(lines)), 1)})
 
     # R8 全片时长
     total_chars = sum(x["chars"] for x in stats)
-    est = round(total_chars / CPS + PAD_PER_SHOT * len(shots), 1)
+    est = round(total_chars / CPS + sum(_pause(x["lines"]) for x in stats), 1)
     tgt = story.get("target_seconds")
     if tgt:
         lo, hi = tgt * 0.75, tgt * 1.25

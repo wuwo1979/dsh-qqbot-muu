@@ -240,6 +240,10 @@ export interface GroupAdminConfig {
 }
 /** Web 设置可编辑子集(不含 appId/appSecret 等敏感/底层字段) */
 export interface EditableConfig {
+    /** 0 自动，1–16 手动，开启保护的账号共享进程上限 */
+    turnConcurrency?: number;
+    resourceGuard?: boolean;
+    selfHeal?: boolean;
     /** 插件数据根目录(可选; 缺省=cwd): 表情包/.qqbot/.qqbot-extensions 统一挂其下, 与工作区其他文件分离 */
     dataRoot?: string;
     behavior: BehaviorConfig;
@@ -323,6 +327,10 @@ export declare const REFERENCE_CONTEXT: string;
 /** Web 设置页可编辑项的 schema(behavior/sticker.gates/injectRules/groupPrompt/schedule) */
 export declare const EditableConfigSchema: Schema<EditableConfig>;
 export interface ImQQBotConfig {
+    /** 0 自动，1–16 手动，开启保护的账号共享进程上限 */
+    turnConcurrency?: number;
+    resourceGuard?: boolean;
+    selfHeal?: boolean;
     /** QQ Bot AppID */
     appId: string;
     /** QQ Bot AppSecret */

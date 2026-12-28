@@ -628,6 +628,8 @@ window.__ModuleLoader__.load({
           + '压力升高时先暂停派发，持续异常再取消回合。独立 Node 服务可由外部守护重启，桌面端只做软救援。'
           + '两项默认开启，保存后生效。多个账号共用进程时，只要有一个账号开启，进程保护就会保留。',
         fields: [
+          { k: 'turnConcurrency', kw: '并发数 模型 低配', t: 'num', label: '模型并发数（0 自动，1–16 手动）', def: 0,
+            hint: '2 核 2 GB 建议自动或 1。开启保护的账号共用最小手动值，环境变量优先。维护者也可在聊天中说“把并发数改成 1”。' },
           { k: 'resourceGuard', kw: '并发 限制 保护 低配 2核2g 过载 卡死 波动', t: 'bool', label: '开启并发保护（默认开；取消勾选=不限制同时处理的模型回合）', def: true,
             hint: '开启后多机器人、群聊、私聊、定时任务和补答共享进程级并发上限；等待期间继续合并消息。' },
           { k: 'selfHeal', kw: '自愈 自重启 卡死 内存 看门狗 重启 救活', t: 'bool', label: '开启卡死自愈（默认开）', def: true,
@@ -1427,12 +1429,14 @@ window.__ModuleLoader__.load({
             + (st && st.enabled ? ' · 并发上限 ' + (st.limits ? st.limits.turns : '-') + ' · 小规格档 ' + (st.limits && st.limits.small ? '是' : '否') : '')),
           st && st.pausedUntil > Date.now() ? line('压力保护', '暂缓派发，等待恢复') : null,
           st && (data.enabled!==st.enabled || (gd && gd.enabled!==data.selfHeal)) ? line('配置提示','当前账号与进程状态不同，请检查其他账号或环境变量') : null,
+          st && st.enabled && st.source ? line('上限来源', ({auto:'硬件自动',env:'环境变量 QQBOT_TURN_CONCURRENCY',settings:'账号手动设置（取最小值）'})[st.source]) : null,
           st ? line('实时队列', '进行中回合 ' + st.state.active + ' · 等待回合 ' + st.state.waiting + ' · 入站处理 ' + st.state.preparing + ' · 待处理入站 ' + st.state.pending + ' · 已取消回合 ' + (st.shed || 0)) : null,
           st ? line('硬件自动档', '模型回合 ' + st.auto.turns + ' · 入站准备 ' + st.auto.prep + ' · 积压上限 ' + st.auto.backlog) : null,
           line('卡死自愈', (gd ? badge(gd.enabled, '已开启', '已关闭') : '未取得运行状态')
             + (gd ? ' · ' + (gd.running ? '监控中' : '未运行') + ' · 救援 ' + gd.rescues + ' 次 · 重启 ' + gd.restarts + ' 次' : '')),
           gd ? line('事件循环', '最近卡顿 ' + gd.lagMs + ' ms（阈值 ' + gd.stallMs + ' ms）· 连续吃紧 ' + gd.criticalTicks + ' / ' + gd.hardTicks) : null,
-          gd ? line('内存', 'RSS ' + mb(gd.rss) + ' / 上限 ' + mb(gd.memLimit) + ' · 堆 ' + mb(gd.heapUsed) + ' / ' + mb(gd.heapLimit)) : null,
+          gd && gd.peakRss ? line('宿主内存峰值', mb(gd.peakRss) + '（本进程启动以来，含所有账号与插件）') : null,
+          gd ? line('内存', 'RSS ' + mb(gd.currentRss || gd.rss) + ' / 上限 ' + mb(gd.memLimit) + ' · 堆 ' + mb(gd.heapUsed) + ' / ' + mb(gd.heapLimit)) : null,
           gd ? line('外部守护', gd.externalAlive ? ('运行中（pid ' + gd.externalPid + '，心跳超时自动重启宿主）') : (gd.enabled ? '未运行（可能尚未启动或已禁用）' : '未启用')) : null,
           gd && gd.lastAction ? line('最近动作', gd.lastAction + (gd.lastActionAt ? ' · ' + new Date(gd.lastActionAt).toLocaleString() : '')) : null,
           gd && gd.cooldownUntil > Date.now() ? line('重启冷却', '至 ' + new Date(gd.cooldownUntil).toLocaleString() + '（重启次数过多，暂不再自动重启）') : null))
@@ -4062,6 +4066,9 @@ try { ensureDockCss10() } catch (e) {}
       }
       function closePanel() {
         open = false
+        // v39：关闭后让在途版本请求全部失效，旧响应不得回写
+        state._panelGen = (state._panelGen || 0) + 1
+        state._versionSeq = (state._versionSeq || 0) + 1
         if (panel) { panel.style.display = 'none'; panel.innerHTML = '' }
         ball.style.display = 'block'
       }
@@ -4151,7 +4158,9 @@ try { ensureDockCss10() } catch (e) {}
         var url = '/api/qqbot-settings/' + path + (q ? '?' + q : '')
         var ac = (typeof AbortController !== 'undefined') ? new AbortController() : null
         var tm = ac ? setTimeout(function () { try { ac.abort() } catch (eT) {} }, Number(timeoutMs) || 12000) : null
-        return fetch(url, ac ? { signal: ac.signal } : {})
+        var fetchOpts = ac ? { signal: ac.signal } : {}
+        if (path === 'version') fetchOpts.cache = 'no-store'
+        return fetch(url, fetchOpts)
           .then(function (r) { if (tm) clearTimeout(tm); return r.json().catch(function () { return null }) })
           .catch(function () { if (tm) clearTimeout(tm); return null })
       }
@@ -4178,6 +4187,31 @@ try { ensureDockCss10() } catch (e) {}
       }
       refreshBadge()
       setInterval(refreshBadge, 20000)
+
+      // ── v39：版本标题自动刷新（展开/重新可见/恢复焦点/手动刷新/30s 本地兜底；不轮询 npm）──
+      function scheduleVersionPoll() {
+        try { if (typeof window !== 'undefined' && window.__qqsVersionWatchTimer) clearInterval(window.__qqsVersionWatchTimer) } catch (eVP1) {}
+        var timer = setInterval(function () { if (open) loadVersion() }, 30000)
+        try { if (typeof window !== 'undefined') window.__qqsVersionWatchTimer = timer } catch (eVP2) {}
+      }
+      function refreshVersionNow() { if (open) loadVersion() }
+      function bindVersionEvents() {
+        try {
+          if (typeof window !== 'undefined') window.__qqsVersionRefresh = refreshVersionNow
+          if (typeof window !== 'undefined' && !window.__qqsVersionEventsBound) {
+            window.__qqsVersionEventsBound = 1
+            if (typeof document !== 'undefined') {
+              document.addEventListener('visibilitychange', function () {
+                if (!document.hidden && open && window.__qqsVersionRefresh) window.__qqsVersionRefresh()
+              })
+            }
+            window.addEventListener('focus', function () { if (open && window.__qqsVersionRefresh) window.__qqsVersionRefresh() })
+            window.addEventListener('pageshow', function () { if (open && window.__qqsVersionRefresh) window.__qqsVersionRefresh() })
+          }
+        } catch (eVB) {}
+      }
+      bindVersionEvents()
+      scheduleVersionPoll()
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
       var state = { ns: '', pluginVersion: '', needRestart: false, runningVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', tgSyncErr: '', tgDirty: false, hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
@@ -5751,7 +5785,7 @@ try { ensureDockCss10() } catch (e) {}
           + '<button class="dk-btn" id="dk-vr-copy">📋 复制</button>'
           + (plat === 'bili'
             ? '<button class="dk-btn ok" id="dk-vr-post">✅ 确认后直发B站评论</button>'
-            : '<span style="font-size:11px;color:#b54708">抖音自动发被设备票挡死，复制后到视频页粘上</span>')
+: '<span style="font-size:11px;color:#b54708">抖音回复去评论中心的待审批队列，按平台 cid 回执发送</span>')
           + '<button class="dk-btn" id="dk-vr-note">📝 记一笔</button>'
           + '<button class="dk-btn" id="dk-vr-share">📤 分享到群</button>'
           + '<span class="dk-msg" id="dk-vr-hint" style="font-size:11px;color:#2f9e44"></span>'
@@ -6148,6 +6182,38 @@ try { ensureDockCss10() } catch (e) {}
           cwRender(await apiPost('bili', { action: 'douyin-comment-watch', url: url }))
         }
         // [qqbot-mod] dy-patrol 2026-10-30：手动巡检互动消息 → 没出过草稿的自动生成回复草稿
+        function douyinReasonText(r) {
+          var reason = String((r && r.reason) || '')
+          var map = {
+            missing_credential: '还没保存抖音 Cookie，去账号管理粘贴后可恢复',
+            not_logged_in: '评论接口明确未登录，请核对评论账号授权。创作者投稿单独检测',
+            write_auth_paused: '互动可读，原评论写入授权已被拒绝，已暂停重复提交。更新评论授权后自动复查',
+            no_permission: '登录未必失效：当前账号没有评论权限或被平台拒绝（HTTP 403），请手动核对',
+            risk_control: '触发平台验证/风控，请按官方流程完成验证并等冷却',
+            rate_limited: '平台限流，已暂停，稍后再试',
+            network: '网络异常，稍后自动重试',
+            non_json: '接口返回非 JSON（可能触发验证/页面变化），请先核对，勿重复发送',
+            schema_changed: '接口结构变化，请先核对',
+            result_unknown: '发送结果未知，先核对作品评论区，勿重复发送',
+            missing_receipt: '平台响应缺少评论回执，先核对，勿重复发送',
+            credential_changed: '凭据在任务中刷新，已暂停本次发送；确认同一账号后下一轮有限恢复',
+            identity_unknown: '凭据变化但无法确认仍是同一账号，已暂停，请重新检测',
+            account_mismatch: '检测到账号切换，已停止，旧账号内容不会发到新账号',
+            model_failed: '模型生成失败，本轮未发送',
+            draft_failed: '草稿保存失败，未发送',
+            receipt_save_failed: '已发送但回执保存失败，先核对台账，勿重复发送',
+            signer_unavailable: '本地签名库不可用',
+          }
+          var t = map[reason] || String((r && r.error) || '未知错误')
+          return (reason ? ('[' + reason + '] ') : '') + t + ((r && r.action) ? (' · ' + r.action) : '')
+        }
+        function douyinChecksHtml(r) {
+          var c = (r && r.checks) || {}
+          function tri(v, good, bad) { return v === true ? good : (v === false ? bad : '未测') }
+          return '账号 ' + esc((r && r.accountTag) || '未知') + ' · 自检 ' + tri(c.selfCheck, '✓', '✗')
+            + ' · 读互动 ' + (c.read === true ? '✓' : (c.read === false ? '✗' : '未测'))
+            + ' · 发评论 ' + tri(c.write, '✓ 已验证可写', '✗ 写入失败')
+        }
         var cwDyPatrol = panel.querySelector('#dk-vr-dy-patrol')
         if (cwDyPatrol) cwDyPatrol.onclick = async function () {
           var out = panel.querySelector('#dk-vr-cw-out')
@@ -6156,20 +6222,55 @@ try { ensureDockCss10() } catch (e) {}
           var r = await apiPost('bili', { action: 'douyin-patrol', maxNew: 3 }, 180000).catch(function (e) { return { ok: false, error: e.message } })
           cwDyPatrol.disabled = false
           if (!r || !r.ok) {
-            if (out) out.innerHTML = (r && r.needCookie)
-              ? '<span style="color:#c2410c">抖音登录已失效（用户未登录）——去上方「抖音」重新粘一次 Cookie 就能巡检了</span>'
-              : '<span style="color:#c2410c">巡检失败：' + esc((r && r.error) || '?') + '</span>'
+            if (out) out.innerHTML = '<span style="color:#c2410c">巡检未完成：' + esc(douyinReasonText(r)) + '</span>'
             return
           }
-          if (out) out.innerHTML = '<div style="font-weight:700;font-size:12px;margin:2px 0">⚡ 巡检完成：互动 ' + (r.checked || 0) + ' 条，待写 ' + (r.pending || 0) + ' 条，新草稿 ' + (r.drafted || 0) + ' 条</div>'
+          if (out) out.innerHTML = '<div style="font-weight:700;font-size:12px;margin:2px 0">⚡ 巡检完成：互动 ' + (r.checked || 0) + ' 条，待写 ' + (r.pending || 0) + ' 条，实际落盘草稿 ' + (r.drafted || 0) + ' 条，已发 ' + (r.sent || 0) + ' 条</div>'
+            + '<div style="font-size:10.5px;color:#667085;margin-bottom:2px">' + douyinChecksHtml(r) + (r.paused ? (' · <span style="color:#b54708">本轮已暂停：' + esc(douyinReasonText(r)) + '</span>') : '') + '</div>'
             + (r.results || []).map(function (x) {
               return '<div style="border:1px solid #eef0f4;border-radius:6px;padding:4px 6px;margin:3px 0">'
                 + '<b style="color:#475467">' + esc(x.user || '抖音网友') + '</b>'
+                + (x.error ? '<span style="color:#c2410c;font-size:10.5px"> [' + esc(x.reason || 'error') + '] ' + esc(x.error) + '</span>' : (x.sent ? '<span style="color:#2f9e44;font-size:10.5px"> [已发✓]</span>' : (x.drafted ? '<span style="color:#b54708;font-size:10.5px"> [草稿已落盘]</span>' : '')))
                 + '<div style="color:#344054;white-space:pre-wrap">' + esc(x.comment || '') + '</div>'
                 + '<div style="color:#1c7ed6;font-size:11px">草稿：' + esc(x.reply || '') + '</div>'
                 + '</div>'
             }).join('')
-            + '<div style="font-size:10.5px;color:#667085">' + esc(r.note || '草稿已存进待审队列；去「📬 评论收件箱」复制手动发') + '</div>'
+            + '<div style="font-size:10.5px;color:#667085">' + esc(r.note || '草稿已存进待审队列；去「📋 查看待处理」查看积压') + '</div>'
+        }
+        var cwDyRecheck = panel.querySelector('#dk-vr-dy-recheck')
+        if (cwDyRecheck) cwDyRecheck.onclick = async function () {
+          var st = panel.querySelector('#dk-vr-dy-status')
+          if (st) st.textContent = '重新检测中…（自检 + 只读一次互动消息，不改已读、不发评论）'
+          cwDyRecheck.disabled = true
+          var r = await apiPost('bili', { action: 'comment-access-check', platform: 'douyin' }, 60000).catch(function (e) { return { ok: false, reason: 'network', error: e.message } })
+          cwDyRecheck.disabled = false
+          if (!st) return
+          st.innerHTML = douyinChecksHtml(r) + ' · ' + esc(r && r.reason === 'ok' ? '检测完成' : douyinReasonText(r))
+          st.style.color = (r && r.ok) ? '#2f9e44' : '#c2410c'
+        }
+        var cwDyPending = panel.querySelector('#dk-vr-dy-pending')
+        if (cwDyPending) cwDyPending.onclick = async function () {
+          var out = panel.querySelector('#dk-vr-cw-out')
+          if (out) out.innerHTML = '<i>读取待处理队列中…</i>'
+          var r = await apiPost('bili', { action: 'douyin-pending', limit: 30 }, 30000).catch(function (e) { return { ok: false, error: e.message } })
+          if (!r || !r.ok) { if (out) out.innerHTML = '<span style="color:#c2410c">读取待处理失败：' + esc((r && r.error) || '?') + '</span>'; return }
+          var items = r.items || []
+          if (!items.length) { if (out) out.innerHTML = '<span style="color:#999">（没有待处理草稿）</span>'; return }
+          out.innerHTML = '<div style="font-weight:700;font-size:12px;margin:2px 0">📋 待处理草稿（' + items.length + ' 条；已发未确认/缺身份依据的留待人工核对，不会自动重发）</div>'
+            + items.map(function (x) {
+              return '<div style="border:1px solid #eef0f4;border-radius:6px;padding:4px 6px;margin:3px 0">'
+                + '<b>' + esc(x.user || '抖音网友') + '</b>'
+                + (x.retryable ? '<span style="color:#b54708;font-size:10.5px"> [可在恢复后补答 · ' + esc(x.reason || 'auth') + ']</span>' : '<span style="color:#667085;font-size:10.5px"> [待人工核对]</span>')
+                + (!x.hasAccountBasis ? '<span style="color:#98a2b3;font-size:10.5px"> [旧草稿·缺身份依据]</span>' : '')
+                + '<div style="color:#344054;white-space:pre-wrap">' + esc(x.comment || '') + '</div>'
+                + '<div style="color:#1c7ed6;font-size:11px">草稿：' + esc(x.draftText || '') + '</div>'
+                + '</div>'
+            }).join('')
+        }
+        var cwDyAcct = panel.querySelector('#dk-vr-dy-acct')
+        if (cwDyAcct) cwDyAcct.onclick = function () {
+          state.tab = 'bili'
+          try { paintBody(); bindBodyEvents() } catch (eA) {}
         }
         // [qqbot-mod] 2026-10-30 运营中心「发动态」——以前只有聊天指令能发，浮窗发不了
         var dynPostBtn = panel.querySelector('#dk-dyn-post')
@@ -6198,10 +6299,7 @@ try { ensureDockCss10() } catch (e) {}
           if (out) out.innerHTML = '<i>读抖音互动消息中…（消息中心接口，几秒）</i>'
           var r = await apiPost('bili', { action: 'douyin-feed', count: 15 }, 60000)
           if (!r || !r.ok) {
-            var msg = (r && (r.error || '?')) || '?'
-            if (out) out.innerHTML = r && r.needCookie
-              ? '<span style="color:#c2410c">抖音登录已失效（用户未登录）——去上方「抖音登录」重新粘一次 Cookie 就能看互动消息了</span>'
-              : '<span style="color:#c2410c">读取失败：' + esc(msg) + '</span>'
+            if (out) out.innerHTML = '<span style="color:#c2410c">读取未完成：' + esc(douyinReasonText(r)) + '</span>'
             return
           }
           var rows = r.rows || []
@@ -6232,7 +6330,7 @@ try { ensureDockCss10() } catch (e) {}
               b.disabled = true
               var st = out.querySelector('[data-fdst="' + i + '"]')
               if (st) st.textContent = '小蓝在想怎么接…（云端几秒）'
-              var rr = await apiPost('bili', { action: 'douyin-gen', awemeId: x.awemeId, user: x.user, comment: x.text, via: 'cloud' }, 120000).catch(function (e) { return { ok: false, error: e.message } })
+              var rr = await apiPost('bili', { action: 'douyin-gen', awemeId: x.awemeId, cid: x.cid, user: x.user, comment: x.text, via: 'cloud' }, 120000).catch(function (e) { return { ok: false, error: e.message } })
               b.disabled = false
               if (rr && rr.ok && rr.text) {
                 var inp = out.querySelector('[data-fdmsg="' + i + '"]')
@@ -6257,14 +6355,14 @@ try { ensureDockCss10() } catch (e) {}
         var cwDyInbox = panel.querySelector('#dk-vr-dy-inbox')
         if (cwDyInbox) cwDyInbox.onclick = async function () {
           // [qqbot-mod] dy-inbox 2026-10-29：抖音收件箱 —— 贴过一次链接的视频评论全在这，
-          //   回复=小蓝写文案→复制→人去视频页手发（抖音写接口必风控，不做自动发）
+//   这里只是评论速览与文案辅助；真实回复到评论中心的待审批队列，由同一回执服务发送。
           var out = panel.querySelector('#dk-vr-cw-out')
           if (out) out.innerHTML = '<i>读抖音收件箱中…（关注清单里的视频逐个拉评论，几秒~十几秒）</i>'
           var r = await apiPost('bili', { action: 'douyin-inbox', limit: 12 }, 90000)
           if (!r || !r.ok) { if (out) out.innerHTML = '<span style="color:#c2410c">读取失败：' + esc((r && r.error) || '?') + '</span>'; return }
           var items = r.items || []
           if (!items.length) { if (out) out.innerHTML = '<span style="color:#999">' + esc(r.note || '（收件箱是空的）') + '</span>'; return }
-          out.innerHTML = '<div style="font-weight:700;font-size:12px;margin:2px 0">🎵 抖音收件箱（' + items.length + ' 条评论 · 回复=小蓝写文案，你复制手动发）</div>'
+out.innerHTML = '<div style="font-weight:700;font-size:12px;margin:2px 0">🎵 抖音收件箱（' + items.length + ' 条评论 · 写文案后可复制；回执发送在评论中心审批）</div>'
             + (r.errors && r.errors.length ? '<div style="color:#b54708;font-size:10.5px">' + r.errors.length + ' 个视频没拉到（' + esc((r.errors[0] || {}).error || '') + '）</div>' : '')
             + items.map(function (x, i) {
               return '<div style="border:1px solid #eef0f4;border-radius:6px;padding:4px 6px;margin:3px 0">'
@@ -6288,7 +6386,7 @@ try { ensureDockCss10() } catch (e) {}
               b.disabled = true
               var st = out.querySelector('[data-dyst="' + i + '"]')
               if (st) st.textContent = '小蓝在想怎么接…（云端几秒，本地十来秒）'
-              var rr = await apiPost('bili', { action: 'douyin-gen', awemeId: x.awemeId, user: x.user, comment: x.comment, title: x.title, via: 'cloud' }, 120000).catch(function (e) { return { ok: false, error: e.message } })
+              var rr = await apiPost('bili', { action: 'douyin-gen', awemeId: x.awemeId, cid: x.cid, user: x.user, comment: x.comment, title: x.title, via: 'cloud' }, 120000).catch(function (e) { return { ok: false, error: e.message } })
               b.disabled = false
               if (rr && rr.ok && rr.text) {
                 var inp = out.querySelector('[data-dymsg="' + i + '"]')
@@ -7080,7 +7178,7 @@ try { ensureDockCss10() } catch (e) {}
           + '<div id="dk-dy-queue" style="font-size:12px;line-height:1.6;margin:4px 0 0;border-top:1px dashed #e0f0fb;padding-top:4px"></div>'
           + '<div id="dk-dy-log" style="font-size:11px;color:#555;line-height:1.65;margin:4px 0 0">（发布日志加载中…）</div>'
           + '<div style="font-size:10.5px;color:#b54708;background:#fffaeb;border:1px solid #fedf89;border-radius:6px;padding:5px;margin-top:6px">'
-          + '抖音的<b>读</b>（登录态/评论）本地签名已打通；但<b>自动发评论被设备票挡死</b>（实测 403），所以回复是"草稿 + 一键跳转"：写好点复制，视频页自动打开，粘上去发即可。'
++ '抖音评论读写在签名材料和当前账号匹配时可走本地：上面拉评论拿目标 cid → 写好进待审 → 审批后只认平台评论 cid 回执。结果不明会保留占位，先只读核对，不能重发或手工标已发。'
           + '</div></div>'
       }
       function accountsHtml() {
@@ -7284,7 +7382,7 @@ try { ensureDockCss10() } catch (e) {}
           var r = await apiPost('platforms-cookie', { id: 'douyin', cookie: val }).catch(function (e) { return { ok: false, error: e.message } })
           if (msg) {
             msg.textContent = r && r.ok
-              ? '已保存 ' + (r.count || '?') + ' 条 / ' + (r.bytes || r.headerLen || '?') + ' 字节（' + (r.format || 'header') + (r.hasSid ? '，含 sessionid ✓' : '，⚠ 没看到 sessionid，登录态可能不完整') + '）'
+              ? '已保存 ' + (r.count || '?') + ' 条 / ' + (r.bytes || r.headerLen || '?') + ' 字节（' + (r.format || 'header') + (r.hasSid ? '，含 sessionid ✓' : '，⚠ 没看到 sessionid，登录态可能不完整') + '）；已触发一次只读复检，旧任务迟到不会覆盖结果'
               : ('失败：' + ((r && r.error) || ''))
           }
           if (r && r.ok) loadAccounts(true)
@@ -7335,7 +7433,7 @@ try { ensureDockCss10() } catch (e) {}
               if (!c) return
               if (!t) { inp && (inp.placeholder = '先写一句再进待审'); return }
               b.disabled = true
-              var rq = await apiPost('douyin-replies', { action: 'draft', awemeId: state._dyAwemeId, nickname: c.nickname, comment: c.text, text: t, videoUrl: state._dyVideoUrl }).catch(function (e) { return { ok: false, error: e.message } })
+var rq = await apiPost('douyin-replies', { action: 'draft', awemeId: state._dyAwemeId, cid: c.cid, nickname: c.nickname, comment: c.text, text: t, videoUrl: state._dyVideoUrl }).catch(function (e) { return { ok: false, error: e.message } })
               b.disabled = false
               if (rq && rq.ok) { inp.value = ''; dyQueueLoad(); b.textContent = '✓ 已进'; setTimeout(function () { b.textContent = '➕ 进待审' }, 1600) } else { alert('失败：' + ((rq && rq.error) || '?')) }
             }
@@ -7346,22 +7444,23 @@ try { ensureDockCss10() } catch (e) {}
           var q = panel.querySelector('#dk-dy-queue')
           if (!q) return
           api('douyin-replies', '').then(function (r) {
-            var rs = (r && r.replies || []).filter(function (x) { return x.status === 'pending' })
-            var done = (r && r.replies || []).filter(function (x) { return x.status !== 'pending' }).slice(0, 4)
+var rs = (r && r.replies || []).filter(function (x) { return x.status === 'pending' && x.source === 'manual-queue' && x.cid })
+var done = (r && r.replies || []).filter(function (x) { return x.status === 'sent' && x.receipt }).slice(0, 4)
+var waiting = (r && r.replies || []).filter(function (x) { return x.status === 'pending' && !(x.source === 'manual-queue' && x.cid) }).length
             var row = function (x) {
               return '<div style="border:1px solid #eee;border-radius:6px;padding:5px;margin:4px 0">'
                 + '<div style="font-size:11px;color:#888">回复 ' + esc(x.nickname || '?') + '：' + esc(String(x.comment || '').slice(0, 40)) + (x.videoUrl ? ' · <a href="' + esc(x.videoUrl) + '" target="_blank">去视频页 ↗</a>' : '') + '</div>'
                 + '<textarea data-qid="' + esc(x.id) + '" style="width:100%;min-height:36px;font-size:12px;margin:3px 0">' + esc(x.text || '') + '</textarea>'
-                + '<div style="display:flex;gap:4px;flex-wrap:wrap">'
-                + '<button class="qqs-btn ok" data-qsend="' + esc(x.id) + '">🚀 审批并发送</button>'
-                + '<button class="qqs-btn" data-qcopy="' + esc(x.id) + '">📋 复制去发</button>'
-                + '<button class="qqs-btn" data-qsave="' + esc(x.id) + '">💾 存草稿</button>'
-                + '<button class="qqs-btn" data-qsent="' + esc(x.id) + '">✅ 已发了</button>'
-                + '</div></div>'
-            }
-            q.innerHTML = '<div style="font-weight:700;font-size:12px;margin:2px 0">💬 待发回复（' + rs.length + ' 条 · 写好复制去视频页发，发了点「已发了」）</div>'
-              + (rs.map(row).join('') || '<span style="color:#98a2b3;font-size:11px">没有待发回复：在上方评论里写好点「进待审」</span>')
-              + (done.length ? '<div style="font-size:11px;color:#98a2b3;margin-top:3px">最近已处理：' + done.map(function (x) { return esc(x.nickname || '?') }).join('、') + '</div>' : '')
++ '<div style="display:flex;gap:4px;flex-wrap:wrap">'
++ '<button class="qqs-btn ok" data-qsend="' + esc(x.id) + '">🚀 审批并发送</button>'
++ '<button class="qqs-btn" data-qcopy="' + esc(x.id) + '">📋 复制去发</button>'
++ '<button class="qqs-btn" data-qsave="' + esc(x.id) + '">💾 存草稿</button>'
++ '</div></div>'
+}
+q.innerHTML = '<div style="font-weight:700;font-size:12px;margin:2px 0">💬 待审批回复（' + rs.length + ' 条 · 发出去只认平台回执，不能手工标已发）</div>'
++ (rs.map(row).join('') || '<span style="color:#98a2b3;font-size:11px">没有待发回复：在上方评论里写好点「进待审」</span>')
++ (waiting ? '<div style="font-size:11px;color:#b54708">另有 ' + waiting + ' 条旧稿/自动稿不在人工发送队列：旧稿缺目标 cid 的请重新从评论列表起草，结果不明只核对。</div>' : '')
++ (done.length ? '<div style="font-size:11px;color:#98a2b3;margin-top:3px">最近已处理：' + done.map(function (x) { return esc(x.nickname || '?') }).join('、') + '</div>' : '')
             q.querySelectorAll('[data-qcopy]').forEach(function (b) {
               b.onclick = function () {
                 var ta = q.querySelector('[data-qid="' + b.getAttribute('data-qcopy') + '"]')
@@ -7386,30 +7485,24 @@ try { ensureDockCss10() } catch (e) {}
                 var t = ta && ta.value.trim()
                 if (!t) return
                 if (!one.videoUrl) { b.textContent = '缺视频链接'; return }
-                if (!confirm('用浏览器直接发到这条评论下面？' + String(t).slice(0, 80))) return
-                b.disabled = true; b.textContent = '发送中…'
-                var rr = await apiPost('douyin-reply-send', { url: one.videoUrl, match: one.comment, text: t }).catch(function (e) { return { ok: false, error: e.message } })
-                b.disabled = false
-                if (rr && rr.ok) {
-                  b.textContent = '✓ 已发'
-                  await apiPost('douyin-replies', { action: 'update', id: id, text: t, status: 'sent' }).catch(function () {})
-                  setTimeout(dyQueueLoad, 900)
-                } else {
-                  b.textContent = '✗ 没发出去'
-                  alert('没发出去：' + ((rr && (rr.error || rr.log)) || '被风控/验证码拦了'))
-                  setTimeout(function () { b.textContent = '🚀 审批并发送' }, 2000)
-                }
-              }
-            })
-            q.querySelectorAll('[data-qsent]').forEach(function (b) {
-              b.onclick = async function () {
-                var id = b.getAttribute('data-qsent')
-                var ta = q.querySelector('[data-qid="' + id + '"]')
-                await apiPost('douyin-replies', { action: 'update', id: id, text: ta ? ta.value : '', status: 'sent' }).catch(function () {})
-                dyQueueLoad()
-              }
-            })
-          }).catch(function () { q.textContent = '（待审队列读取失败）' })
+if (!confirm('确认用本机评论签名回复这一条？' + String(t).slice(0, 80))) return
+b.disabled = true; b.textContent = '发送中…'
+var saved = await apiPost('douyin-replies', { action: 'update', id: id, text: t }).catch(function (e) { return { ok: false, error: e.message } })
+if (!saved || !saved.ok) { b.disabled = false; b.textContent = '🚀 审批并发送'; alert('草稿没保存，未发送：' + ((saved && saved.error) || '?')); return }
+var rr = await apiPost('douyin-reply-send', { draftId: id, awemeId: one.awemeId, cid: one.cid, text: t }).catch(function (e) { return { ok: false, code: 'network', error: e.message } })
+b.disabled = false
+if (rr && rr.ok) {
+b.textContent = rr.idempotent ? '✓ 已有回执' : '✓ 平台已回执'
+setTimeout(dyQueueLoad, 900)
+} else {
+b.textContent = rr && (rr.retainedReservation || rr.code === 'reply_already_reserved') ? '待核对，勿重发' : '✗ 没确认发出'
+alert((rr && rr.retainedReservation ? '可能已发出，先核对，不要重试：' : '没确认发出：') + ((rr && rr.error) || '请先只读核对原评论'))
+setTimeout(function () { b.textContent = '🚀 审批并发送' }, 2000)
+dyQueueLoad()
+}
+}
+})
+}).catch(function () { q.textContent = '（待审队列读取失败）' })
         }
         dyQueueLoad()
         var dyRefresh = panel.querySelector('#dk-dy-refresh')
@@ -7481,7 +7574,13 @@ try { ensureDockCss10() } catch (e) {}
           + '<button class="dk-btn ok" id="dk-vr-dy-feed">💬 互动消息</button>'
           + '<button class="dk-btn" id="dk-vr-dy-patrol">⚡ 巡检并出草稿</button>'
           + '<button class="dk-btn" id="dk-vr-dy-inbox">📬 评论收件箱</button>'
-          + '<span style="font-size:10.5px;color:#98a2b3">读不到 → 先去上方「抖音」重粘 Cookie（会话很容易过期）；自动巡检受创作台开关控制</span>'
+          + '<button class="dk-btn" id="dk-vr-dy-recheck">🩺 重新检测</button>'
+          + '<button class="dk-btn" id="dk-vr-dy-pending">📋 查看待处理</button>'
+          + '<button class="dk-btn" id="dk-vr-dy-acct">🔑 去账号管理</button>'
+          + '</div>'
+        h += '<div class="dk-row" id="dk-vr-dy-status" style="font-size:10.5px;color:#667085;margin:1px 0 2px">账号状态：未检测——点「🩺 重新检测」分别看自检 / 读互动 / 发评论三项；读成功不代表可写</div>'
+        h += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin:2px 0">'
+          + '<span style="font-size:10.5px;color:#98a2b3">读不到不等于登录失效：会区分凭据缺失 / 明确未登录 / 权限不足 / 风控限流 / 网络 / 非 JSON；自动巡检受创作台开关控制</span>'
           + '</div>'
         h += '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin:2px 0">'
           + '<input class="qqs-txt" id="dk-vr-dy-url" placeholder="抖音视频链接/分享文本（贴过一次就进收件箱关注清单）" style="flex:1;min-width:200px;font-size:11px">'
@@ -7567,6 +7666,7 @@ try { ensureDockCss10() } catch (e) {}
           + '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center;margin-top:4px">'
           + '<input class="qqs-txt" id="dk-pub-target" placeholder="抖音已绑定 targetId（留空用运行时绑定）" style="flex:1;min-width:200px;font-size:12px">'
           + '<label style="font-size:11px;color:#555"><input type="checkbox" id="dk-pub-upload"> 抖音空白页上传母版（不提交）</label>'
+          + '<label style="font-size:11px;color:#555"><input type="checkbox" id="dk-pub-dedicated"> Windows 投稿专窗（持久登录、启动时选路，仅新稿）</label>'
           + '<label style="font-size:11px;color:#555"><input type="checkbox" id="dk-pub-save-cover"> 应用封面（失败时选视频帧）</label>'
           + '<label style="font-size:11px;color:#555"><input type="checkbox" id="dk-pub-apply"> 实际填写文案</label>'
           + '<button class="qqs-btn" id="dk-pub-refresh">🔄 刷新任务</button>'
@@ -7596,7 +7696,9 @@ try { ensureDockCss10() } catch (e) {}
             var err = t.lastError && t.lastError.message ? '<div style="color:#e03131">失败原因：' + esc(t.lastError.message) + '</div>' : ''
             var btn = ''
             if (t.platform === 'bili' && ['prepared','uploaded','upload_failed','failed'].indexOf(t.phase) >= 0) btn += '<button class="qqs-btn" data-pcact="submit" data-pctid="' + esc(t.id) + '">授权并提交</button>'
-            if (t.platform === 'douyin' && ['prepared','awaiting_operator_confirmation','uploaded','upload_failed','failed'].indexOf(t.phase) >= 0) {
+            if (t.lastQueryError && t.lastQueryError.message && t.lastQueryError.message !== t.lastError?.message) err += '<div style="color:#b45309">最近查询：'+esc(t.lastQueryError.message)+'</div>'
+            if (t.platform === 'douyin' && t.submitAttempted && !t.platformId) err += '<div>已有提交记录，请先查询原稿，勿重复上传或提交。</div>'
+            if (t.platform === 'douyin' && !t.submitAttempted && ['prepared','awaiting_operator_confirmation','uploaded','upload_failed','failed'].indexOf(t.phase) >= 0) {
               var dyMode = t.publishMode || ((r.publishModes && r.publishModes.douyin && r.publishModes.douyin.mode) || 'confirm_after_upload')
               if (dyMode !== 'draft_only') btn += '<button class="qqs-btn" data-pcact="submit" data-pctid="' + esc(t.id) + '">' + (dyMode === 'auto_after_authorization' ? '授权并自动发布' : '确认并发布') + '</button>'
             }
@@ -7669,7 +7771,7 @@ try { ensureDockCss10() } catch (e) {}
               cover: (q('dk-pub-cover') || {}).value || '', title: (q('dk-pub-title') || {}).value || undefined,
               desc: (q('dk-pub-desc') || {}).value || undefined, tags: (q('dk-pub-tags') || {}).value || undefined,
               expectedAccountId: String((q('dk-pub-acct') || {}).value || '').trim(), targetId: String((q('dk-pub-target') || {}).value || '').trim() || undefined,
-              applyCover: plat==='douyin' && !!((q('dk-pub-save-cover') || {}).checked), uploadVideo: plat==='douyin' && !!((q('dk-pub-upload') || {}).checked), apply: !!((q('dk-pub-apply') || {}).checked) }, 300000).catch(function (e) { return { ok: false, error: e.message } })
+              dedicatedWindow: plat==='douyin' && !!q('dk-pub-dedicated')?.checked, applyCover: plat==='douyin' && !!((q('dk-pub-save-cover') || {}).checked), uploadVideo: plat==='douyin' && !!((q('dk-pub-upload') || {}).checked), apply: !!((q('dk-pub-apply') || {}).checked) }, 300000).catch(function (e) { return { ok: false, error: e.message } })
             if (r && r.ok) { say(r.msg || '草稿已准备，尚未提交'); await pcLoad(false) }
             else { say('没成：' + ((r && (r.error || r.msg)) || '未知原因'), true); if (r && r.task) renderTasks({ ok: true, tasks: [r.task] }) }
           } finally { go.disabled = false }
@@ -8054,7 +8156,8 @@ try { ensureDockCss10() } catch (e) {}
                   var h = c && c.patrol
                   var stale = !h || !(Date.now()-h.checkedAt < 65*60000)
                   var state = !h ? '等待首次巡检' : ({
-                    login_required:'登录失效，请到账号管理更新登录态',partial:'部分失败，请核对草稿和回执',
+                    login_required:h.reason==='missing_credential'?'未配置评论授权':'评论接口明确未登录，请核对评论账号',
+                    paused:h.reason==='write_auth_paused'?'互动可读，评论写入暂停，等待有效授权':'已暂停，请查看巡检详情',partial:'部分失败，请核对草稿和回执',
                     failed:'巡检异常',read_failed:'互动读取失败',ok:'巡检完成'
                   }[h.state] || '状态未知')
                   var stats = h ? ' · '+new Date(h.checkedAt).toLocaleString()+' · 检查 '+h.checked+' / 回执 '+h.sent+' / 留稿 '+h.drafts+(stale?' · 数据已过期':'') : ''
@@ -8856,16 +8959,57 @@ try { ensureDockCss10() } catch (e) {}
       function refreshAll() {
         loadGroups(); loadC2cs()
       }
+      // v39：版本请求带序号 + 面板生命周期；旧响应/关闭后响应不得回写。
+      var VERSION_POLL_MS = 30000
+      state._versionSeq = state._versionSeq || 0
       function loadVersion() {
-        api('version').then(function (d) {
-          if (d && d.version) {
-            state.pluginVersion = String(d.version)
-            // 磁盘版本 ≠ 运行中版本 = 改了没重启。以前只看磁盘，
-            // 于是磁盘一改成新版本界面就显示新版本，其实跑的还是旧代码（"假升级"）。
-            state.needRestart = !!d.needRestart
-            state.runningVersion = d.running ? String(d.running) : ''
+        state._versionSeq = (state._versionSeq || 0) + 1
+        var seq = state._versionSeq
+        var gen = state._panelGen || 0
+        // 服务端已 no-store；api() 对 version 也带 cache:'no-store'，避免陈旧缓存
+        return Promise.resolve(api('version')).then(function (d) {
+          if (seq !== state._versionSeq) return d
+          if (gen !== (state._panelGen || 0)) return d
+          if (!d || typeof d !== 'object' || d.ok === false || !(d.version || d.running || d.installed)) {
+            state.versionError = (d && d.error) ? String(d.error) : '版本接口无返回'
+            state.versionStale = true
+            state.versionFailedAt = Date.now()
             if (open) paintHead()
+            return d
           }
+          state.pluginVersion = String(d.version || d.installed || d.running || '')
+          state.installedVersion = d.installed ? String(d.installed) : ''
+          state.runningVersion = d.running ? String(d.running) : ''
+          state.installUnknown = d.installedUnknown === true || d.installExists === false
+          state.needRestart = !!d.needRestart
+          state.versionInSync = d.inSync !== false
+          state.versionSummary = d.summary ? String(d.summary) : ''
+          state.versionBanner = d.banner ? String(d.banner) : ''
+          state.versionContentChanged = !!d.contentChanged
+          state.versionBuildUnknown = !!d.buildUnknown
+          state.versionDegraded = !!d.degraded
+          state.versionUncertain = Array.isArray(d.uncertain) ? d.uncertain.map(String) : []
+          state.versionEvidence = d.evidence && typeof d.evidence === 'object' ? d.evidence : null
+          state.versionBuildId = d.buildId ? String(d.buildId) : ''
+          state.versionRunningBuildId = d.runningBuildId ? String(d.runningBuildId) : ''
+          state.versionInstalledBuildId = d.installedBuildId ? String(d.installedBuildId) : ''
+          state.versionGeneration = Number(d.generation) || 0
+          state.versionLoadedAt = d.loadedAt ? String(d.loadedAt) : ''
+          state.versionAt = Date.now()
+          state.versionStale = false
+          state.versionError = ''
+          if (d.remote && d.remote.latest) state.remoteVersion = String(d.remote.latest)
+          if (d.remote && typeof d.remote.ok === 'boolean') state.remoteVersionOk = !!d.remote.ok
+          if (d.components && typeof d.components === 'object') state.versionComponents = d.components
+          if (open) paintHead()
+          return d
+        }).catch(function (e) {
+          if (seq !== state._versionSeq) return null
+          state.versionError = String((e && e.message) || e || '版本读取失败')
+          state.versionStale = true
+          state.versionFailedAt = Date.now()
+          if (open) paintHead()
+          return null
         })
       }
       function loadGroups() {
@@ -9717,25 +9861,52 @@ try { ensureDockCss10() } catch (e) {}
         })
       }
 
+      function versionHeadText() {
+        var run = state.runningVersion || ''
+        var inst = state.installedVersion || state.pluginVersion || ''
+        var staleNote = state.versionStale
+          ? (' · 版本信息过期' + (state.versionAt ? '（上次 ' + esc(new Date(state.versionAt).toLocaleTimeString()) + '）' : '') + (state.versionError ? '：' + esc(state.versionError) : ''))
+          : ''
+        var degradedNote = state.versionDegraded ? ' · 部分组件证据待确认' : ''
+        if (state.installUnknown) {
+          return '运行 v' + esc(run || '?') + ' · 安装目标未知（查不到有效安装副本）' + degradedNote + staleNote
+        }
+        if (state.needRestart) {
+          if (state.versionContentChanged && run && inst && run === inst) return '⚠ 已安装 v' + esc(inst) + ' 内容已更新，仍运行 v' + esc(run) + '，需重启' + degradedNote + staleNote
+          return '⚠ 已安装 v' + esc(inst || '?') + '，运行 v' + esc(run || '?') + '，需重启' + degradedNote + staleNote
+        }
+        if (!run && state.versionSummary === 'running-unknown') return '版本状态未知（运行版本未确认）' + (inst ? ' · 已安装 v' + esc(inst) : '') + degradedNote + staleNote
+        return '直连 QQ 官方 · 面板操作 = 主人直发' + (run ? ' · v' + esc(run) : (inst ? ' · v' + esc(inst) : '')) + degradedNote + staleNote
+      }
       function paintHead() {
         if (!panel || !open) return
         var h = panel.querySelector('.dk-h')
         if (!h) return
+        var acctSig = (state.accts || []).map(function (a) { return a.ns + ':' + (a.appId || '') + ':' + (a.disabled ? 1 : 0) }).join(',') + '|' + (state.ns || '')
+        var msgHtml = versionHeadText()
+        var msgColor = (state.needRestart || state.versionStale) ? '#c27c00' : '#888'
+        var oldMsg = h.querySelector('#dk-headmsg')
+        // 只改标题/状态，不重建 header（保留输入、焦点、滚动与工作区）
+        if (oldMsg && h._qqsHeadSig === acctSig) {
+          oldMsg.innerHTML = msgHtml
+          oldMsg.style.color = msgColor
+          return
+        }
+        h._qqsHeadSig = acctSig
         var opts = state.accts.map(function (a) { return '<option value="' + esc(a.ns) + '"' + (a.ns === state.ns ? ' selected' : '') + '>' + esc(a.ns) + (a.appId ? ' (' + a.appId + ')' : '') + (a.disabled ? ' [停用]' : '') + '</option>' }).join('')
         h.innerHTML = '<img src="data:image/png;base64,' + QQS_WHALE_B64 + '" alt="" style="width:22px;height:22px;border-radius:50%;object-fit:cover;flex:none;background:#e3f4ff"><span>小蓝 · 控制台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
           + '<span style="flex:1"></span>'
-          + '<span class="dk-msg" id="dk-headmsg" style="color:' + (state.needRestart ? '#c27c00' : '#888') + ';font-size:12px">'
-          + (state.needRestart
-            ? '⚠ 已更新到 v' + esc(state.pluginVersion) + '，但仍在运行 v' + esc(state.runningVersion || '?') + ' —— 重启 DSH 才生效'
-            : '直连 QQ 官方 · 面板操作 = 主人直发' + (state.pluginVersion ? ' · v' + esc(state.pluginVersion) : ''))
-          + '</span>'
+          + '<span class="dk-msg" id="dk-headmsg" style="color:' + msgColor + ';font-size:12px">' + msgHtml + '</span>'
+          + '<button class="dk-btn" id="dk-ver-refresh" title="立即刷新版本（只查本地，不轮询 npm）" style="font-size:11px;padding:1px 6px">🔄</button>'
           + '<span title="面板资源版本，独立于插件包版本" style="font-size:11px;color:#16818b">陪伴 R18</span>'
           + '<button class="dk-btn" id="dk-full" title="全屏/还原">⛶</button>'
           + '<button class="dk-btn" id="dk-close" title="收回成球">➖</button>'
         var fb = h.querySelector('#dk-full')
         if (fb) fb.onclick = function (e) { e.stopPropagation(); var fs = panel.classList.toggle('dk-full'); fb.textContent = fs ? '🗗' : '⛶'; setTimeout(layoutPanel, 0) }
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
+        var vrb = h.querySelector('#dk-ver-refresh')
+        if (vrb) vrb.onclick = function (e) { e.stopPropagation(); loadVersion() }
         h.querySelector('#dk-ns').onchange = function (e) {
           // 先把当前账号的勾选存到它自己的键下，再换出目标账号的勾选（cookie/账号 A 的勾不许跟到账号 B）
           try { localStorage.setItem(rosterSelKey(state.ns), JSON.stringify(state.rosterSel || {})) } catch (err) {}
@@ -12079,6 +12250,7 @@ try { ensureDockCss10() } catch (e) {}
           apiPost('group/botplay-ext/reload', { ns: state.ns || 'im-qqbot', file: f }).then(function (d) {
             state.bpExtBusy = ''
             if (eh) eh.textContent = (d && d.ok) ? ('✓ ' + (d.msg || '已重载')) : ('✗ ' + ((d && (d.error || d.msg)) || '重载失败'))
+            try { loadVersion() } catch (eV1) {}
             loadBotplayExt(true)
           }).catch(function (e) {
             state.bpExtBusy = ''
@@ -13381,6 +13553,7 @@ try { ensureDockCss10() } catch (e) {}
               console.log('[ext-toggle] 热重载:', bits.join(' / ') + tail)
               if (typeof window !== 'undefined' && window.__qqsExtToast) window.__qqsExtToast(bits.join(' / ') + tail)
             }
+            try { loadVersion() } catch (eV2) {}
             setTick(function (n) { return n + 1 })
           })
           .catch(function (e) { console.warn('[ext-toggle] 异常', e) })
@@ -13428,6 +13601,7 @@ try { ensureDockCss10() } catch (e) {}
                 return
               }
               if (window.__qqsExtToast) window.__qqsExtToast('已安装 ' + info.id + '（' + d.written + '/' + d.total + ' 个文件）')
+              try { loadVersion() } catch (eV3) {}
             })
           })
           .catch(function (e) { console.warn('[market] 安装异常', e); if (window.__qqsExtToast) window.__qqsExtToast('安装异常：' + e) })
@@ -13479,6 +13653,7 @@ try { ensureDockCss10() } catch (e) {}
                 return
               }
               if (window.__qqsExtToast) window.__qqsExtToast('已卸载 ' + info.id)
+              try { loadVersion() } catch (eV4) {}
             })
           })
           .catch(function (e) { console.warn('[market] 卸载异常', e) })

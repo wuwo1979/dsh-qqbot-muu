@@ -5,7 +5,11 @@
 !/README.md
 !/LICENSE
 !/package.json
+# v40：打包/安装内容清单（sha256，无隐私）随源码入库，供 npm pack --ignore-scripts 与加载证据校验
+!/version-manifest.json
 !/install.mjs
+!/管理短片.cmd
+!/docs/短片库.md
 # 插件入口与 bundle patch：package.json 的 main 与 dsh.bundle.patch 都指向它们，
 # 缺了任何一个，`dsh plugin add dsh-qqbot-muu` 都会装不上（2026-10-26 市场审核打回的原因）
 !/index.js

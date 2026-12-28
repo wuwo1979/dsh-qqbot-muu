@@ -1,4 +1,4 @@
-import {releaseTurn} from '../features/resource-budget.js';
+import {releaseTurn,cancelActiveTurn} from '../features/resource-budget.js';
 import { maybeTrimByBudget, estimateAgentTokens } from '../features/contextless-trim.js';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { resolveMsgIndex } from './msg-index.js';
@@ -45,6 +45,19 @@ import { classifyTurnFailure } from '../features/turn-error-kind.js';
 // v21：真正上下文溢出的自动恢复预算（同一 dataRoot+会话 10 分钟内只自动换一次，避免单条超大输入循环建 SID）。
 const OVERFLOW_ROTATE_BUDGET = new Map();
 const OVERFLOW_ROTATE_BUDGET_MS = 10 * 60 * 1000;
+
+// 仅给辅助情感分析保留首尾样本，发送正文和宿主历史不经过这里。
+// Buffer 往返让截取的小片段脱离原始长字符串，避免 V8 切片把整个大对象留在内存。
+function appendSample(previous, text) {
+    if (!text) return previous;
+    const half = 16384;
+    if (previous.length + text.length + 1 <= 2*half)
+        return previous ? previous + '\n' + text : text;
+    const head = previous.length>=half ? previous.slice(0,half)
+        : (previous + (previous ? '\n' : '') + text.slice(0,half)).slice(0,half);
+    const tail = text.length>=half ? text.slice(-half) : (previous.slice(-half)+'\n'+text).slice(-half);
+    return Buffer.from(head + tail).toString();
+}
 
 /** 不展示给用户的轮次错误码（底层传输/网络错误，对用户无意义，且常被重试兜住） */
 const SILENT_TURN_ERROR_CODES = new Set(['STREAM_CLOSED']);
@@ -115,7 +128,7 @@ class OutboundRouter {
     /** 详细主动: 单条工具提示最多列几个工具(其余折叠成"等 N 个") */
     static TOOL_NOTICE_MAX = 8;
     /**
-     * 本回合工具调用参数里的**中文内心话**（sessionKey → 文本数组）。
+     * 本回合工具调用参数里的**中文内心话**（sessionKey → 有界文本样本）。
      *
      * 2026-09-14 主人口径："**工具里的判断也是思考里的判断，没有给群友看到的都算是内心活动**"。
      * 用途：并入四源标量的"内心倾向"判定（有些实例没有 reasoning 块，但它 `reply_gate` 的
@@ -181,20 +194,38 @@ class OutboundRouter {
                     if (idle < _stuckMs)
                         continue;
                     this.logger.warn?.(`im-qqbot: 回合已 ${Math.round((now - rec.turnStartedAt) / 60000)} 分钟，但连续 ${Math.round(idle / 60000)} 分钟无进展且无工具在跑，判定卡住并取消 key=${key}（可用 QQBOT_TURN_TIMEOUT_MS 调整阈值）`);
-                    try {
-                        rec.agent?.cancel?.({ kind: 'user' });
+                    const managed=cancelActiveTurn(rec,this.logger);
+                    if (!managed) {
+                        try { rec.agent?.cancel?.({ kind: 'user' }); }
+                        catch { /* ignore */ }
+                        rec.turnActive = false;
+                        releaseTurn(rec);
+                        rec.turnStartedAt = undefined;
                     }
-                    catch { /* ignore */ }
-                    rec.turnActive = false;
-                    releaseTurn(rec);
-                    rec.turnStartedAt = undefined;
-                    this.turnProgressAt.delete(key);
-                    this.turnPendingTools.delete(key);
+                    // Managed cancellation keeps the budget slot and turn flag until the host
+                    // confirms idle or emits its real turn/end (cancel() returning is not proof).
+                    this.detach(rec);
                 }
             }
             catch { /* 看门狗自身异常不影响出站 */ }
         }, _sweepMs);
         this.stuckWatchdog.unref?.();
+    }
+    clearPendingTools(key) {
+        this.toolCalls.delete(key);
+        this.turnPendingTools.delete(key);
+    }
+    // sessionKey 会跨档复用。被替换的会话可能永远等不到 turn/end。
+    detach(record) {
+        const {sessionKey:key,sessionId:sid}=record;
+        clearTimeout(this.toolNotices.get(key)?.timer);
+        this.clearPendingTools(key);
+        for (const map of [this.toolNotices,this.turnAcc,this.innerToolText,this.gateSilenced,
+            this.turnProgressAt,this.turnBlocks,this.adaptiveState]) map.delete(key);
+        try { this.buffers.get(sid)?.cancel(); } catch {}
+        this.buffers.delete(sid);
+        this.streamSawText.delete(sid);
+        this.streamAttempt.delete(sid);
     }
     /** 释放看门狗等常驻资源（网关重建/插件卸载时必须调用，否则每次重载都会多一个 interval） */
     dispose() {
@@ -203,6 +234,8 @@ class OutboundRouter {
             this.stuckWatchdog = undefined;
         }
         try {
+            for (const item of this.toolNotices.values()) clearTimeout(item.timer);
+            for (const buffer of this.buffers.values()) { try {buffer.cancel();} catch {} }
             this.buffers?.clear?.();
             this.turnAcc?.clear?.();
             this.toolNotices?.clear?.();
@@ -355,7 +388,7 @@ class OutboundRouter {
                 .map((b) => b.text)
                 .join('\n');
             // 本回合**工具调用参数里的中文**（未给群友看 → 按主人口径也算内心活动）
-            const toolText = (this.innerToolText.get(record.sessionKey) ?? []).join('\n');
+            const toolText = this.innerToolText.get(record.sessionKey) ?? '';
             this.innerToolText.delete(record.sessionKey);
             // 好感度：这一轮在跟**谁**说话（入站时记下，见 inbound 的 noteLastSender）
             // 键与入站侧保持一致：`<scope>:<targetId>`（群 openid / 私聊 openid）
@@ -394,9 +427,9 @@ class OutboundRouter {
                 attitudeName: sender?.name,
                 userEmo: sender?.emo,
             }, {
-                think: event.reasoning,
+                think: appendSample('',event.reasoning),
                 tool: toolText,
-                reply: replyText,
+                reply: appendSample('',replyText),
                 modelDir: this.config.localModel?.modelDir,
                 logger: this.logger,
             });
@@ -409,21 +442,16 @@ class OutboundRouter {
                     acc = {
                         scope: record.replyTarget.scope,
                         targetId: record.replyTarget.targetId,
-                        think: [],
-                        tool: [],
-                        reply: [],
+                        think: '', tool: '', reply: '',
                         senderId: who?.id,
                         senderName: who?.name,
                         userEmo: who?.emo,
                     };
                     this.turnAcc.set(record.sessionKey, acc);
                 }
-                if (event.reasoning)
-                    acc.think.push(event.reasoning);
-                if (toolText !== '')
-                    acc.tool.push(toolText);
-                if (replyText !== '')
-                    acc.reply.push(replyText);
+                acc.think = appendSample(acc.think,event.reasoning);
+                acc.tool = appendSample(acc.tool,toolText);
+                acc.reply = appendSample(acc.reply,replyText);
             }
         }
         // ── 回合活跃标记(消息聚合用, 2026-09-07 主人定) ──
@@ -435,17 +463,18 @@ class OutboundRouter {
             record.turnStartedAt = undefined;
             record.lastActivity = Date.now();
             this.turnProgressAt.delete(record.sessionKey);
-            this.turnPendingTools.delete(record.sessionKey);
+            this.clearPendingTools(record.sessionKey);
+            this.streamAttempt.delete(session.header.id);
             // 插话计数随回合结束清零（2026-10-09）→ 下一回合的第一次插话又用完整提示
             record.interjectSeq = 0;
             // 好感度结算：整个回合算**一次**（放在 silent/nothink 早退之前 —— "照常思考"也包括潜水）
             const acc = this.turnAcc.get(record.sessionKey);
             if (acc !== undefined) {
                 this.turnAcc.delete(record.sessionKey);
-                const thinkAll = acc.think.join('\n');
-                const replyAll = acc.reply.join('\n');
+                const thinkAll = acc.think;
+                const replyAll = acc.reply;
                 // ⚠️ 2026-09-14 修：原来**没把整回合的工具文本传过去** → 结算口径比按步记录少一截
-                const toolAll = acc.tool.join('\n');
+                const toolAll = acc.tool;
                 void applyTurnAttitude(dataRootOf(this.config), {
                     scope: acc.scope,
                     peerId: acc.targetId,
@@ -469,7 +498,9 @@ class OutboundRouter {
                 pending.add(event.callId);
             }
             else if (event.type === 'tool/result') {
-                this.turnPendingTools.get(record.sessionKey)?.delete(event.callId);
+                const pending = this.turnPendingTools.get(record.sessionKey);
+                pending?.delete(event.callId);
+                if (!pending?.size) this.turnPendingTools.delete(record.sessionKey);
             }
         }
         // 完全不出站(silent)= 照常思考但所有回复不向 QQ 发(静默潜水; dock/web 仍可见思考流);
@@ -477,6 +508,7 @@ class OutboundRouter {
         const mode = this.config.outboundMode || 'adaptive';
         if (mode === 'silent' || mode === 'nothink') {
             // 丢弃累积的文本缓冲(不留残渣), 后续事件全部静默
+            if (event.type==='turn/end') this.detach(record);
             const silentBuf = this.buffers.get(session.header.id);
             if (silentBuf !== undefined) {
                 silentBuf.cancel();
@@ -564,7 +596,8 @@ class OutboundRouter {
         const line = `🔧 \`${event.name}\`${summarizeArgs(event.arguments)}`;
         const cur = this.toolNotices.get(key);
         if (cur !== undefined) {
-            cur.lines.push(line);
+            cur.count++;
+            if (cur.lines.length < OutboundRouter.TOOL_NOTICE_MAX) cur.lines.push(line);
             cur.record = record; // 以最新 record 为准(中途可能换了回复目标)
             return;
         }
@@ -573,7 +606,7 @@ class OutboundRouter {
             timer.unref?.();
         }
         catch { /* 非 Node 定时器忽略 */ }
-        this.toolNotices.set(key, { record, lines: [line], timer });
+        this.toolNotices.set(key, { record, lines: [line], count:1, timer });
     }
     /** 详细主动: 把聚合中的工具调用提示发出去(多个工具合成一条消息) */
     flushToolNotices(key) {
@@ -584,19 +617,21 @@ class OutboundRouter {
         clearTimeout(cur.timer);
         const max = OutboundRouter.TOOL_NOTICE_MAX;
         const shown = cur.lines.slice(0, max);
-        const more = cur.lines.length > max ? `\n…等 ${cur.lines.length} 个工具` : '';
+        const more = cur.count > max ? `\n…等 ${cur.count} 个工具` : '';
         void this.send(cur.record, `**🔧 工具调用**\n${shown.join('\n')}${more}`, 'sendToolCallNotice');
     }
     /** 工具调用：默认仅记录(避免刷屏, 等结果)；详细主动(detail)下额外推一条轻量提示 */
     onToolCall(record, event) {
-        this.toolCalls.set(event.callId, { name: event.name, args: event.arguments });
+        const calls = this.toolCalls.get(record.sessionKey) ?? new Map();
+        calls.set(event.callId, { name: event.name, args: event.arguments });
+        this.toolCalls.set(record.sessionKey,calls);
         // 2026-09-14: 工具参数里的中文也算"内心活动"（主人口径），攒着等 assistant/message 一起判
         try {
-            const inner = extractInnerText(event.arguments);
+            // 超大工具参数不参与辅助情感分析，避免把整个文档再 JSON.parse 一次。
+            const inner = event.arguments?.length > 65536 ? '' : extractInnerText(event.arguments);
             if (inner) {
-                const arr = this.innerToolText.get(record.sessionKey) ?? [];
-                arr.push(inner);
-                this.innerToolText.set(record.sessionKey, arr);
+                const prev = this.innerToolText.get(record.sessionKey) ?? '';
+                this.innerToolText.set(record.sessionKey,appendSample(prev,inner));
             }
         }
         catch { /* 抽取失败不影响主链 */ }
@@ -605,8 +640,10 @@ class OutboundRouter {
     }
     /** 工具结果：错误始终发送；成功结果按开关，详细主动(detail)下强制发送 */
     onToolResult(record, event) {
-        const call = this.toolCalls.get(event.callId);
-        this.toolCalls.delete(event.callId);
+        const calls = this.toolCalls.get(record.sessionKey);
+        const call = calls?.get(event.callId);
+        calls?.delete(event.callId);
+        if (!calls?.size) this.toolCalls.delete(record.sessionKey);
         if (call === undefined)
             return;
         // 回复闸门判定静默 → 本回合从这一刻起**所有工具结果都不发**
@@ -646,7 +683,10 @@ class OutboundRouter {
         this.innerToolText.delete(_record.sessionKey);
         const buffer = this.buffers.get(sessionId);
         // 先让残留 buffer flush 完(记账在 flush 里发生), 再判断 passive 收尾补发
-        const finish = () => this.maybeResendLastBlock(_record.sessionKey, _record);
+        const finish = () => {
+            if (_record.sessionId===sessionId && this.manager.findBySessionId(sessionId)===_record)
+                this.maybeResendLastBlock(_record.sessionKey, _record);
+        };
         if (buffer !== undefined) {
             if (buffer.text.trim()) {
                 void buffer.flush().then(finish, finish);
@@ -855,7 +895,7 @@ class OutboundRouter {
 }
 /** 工具参数摘要(详细主动推送用): 压成一行并截断 */
 function summarizeArgs(rawArgs) {
-    const s = String(rawArgs ?? '').trim();
+    const s = String(rawArgs ?? '').slice(0,1024).trim();
     if (s === '' || s === '{}')
         return '';
     const one = s.replace(/\s+/g, ' ');
@@ -877,7 +917,12 @@ export function createOutboundHandler(manager, bot, config, logger, toolsRegistr
     const router = new OutboundRouter(manager, bot, config, logger, toolsRegistry);
     const handler = ((session, event) => router.route(session, event));
     handler.routeStreamFrame = (agentId, delta) => router.routeStreamFrame(agentId, delta);
-    handler.dispose = () => router.dispose();
+    const detach = record => router.detach(record);
+    manager.onSessionDetached = detach;
+    handler.dispose = () => {
+        if (manager.onSessionDetached===detach) delete manager.onSessionDetached;
+        router.dispose();
+    };
     return handler;
 }
 //# sourceMappingURL=outbound.js.map

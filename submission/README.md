@@ -1,48 +1,21 @@
-﻿# 插件市场提交（awesome-dsh-plugin）
+# 插件市场提交
 
-本目录只放**提交给 `awesome-dsh-plugin` 的条目 YAML**，不含任何运行数据、聊天记录、Cookie、Token 或 openid。
+市场条目位于 [data/plugins/wuwo1979__dsh-qqbot-muu.yml](data/plugins/wuwo1979__dsh-qqbot-muu.yml)。文件名使用双下划线。市场收录状态以 [上游仓库](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 合并结果为准。
 
-## 为什么是 PR 而不是“上传”
+1. 在插件仓库根目录运行 `node scripts/check-submission.mjs`。核对 GitHub 仓库、分类、中英文描述、tarball、包号和 `dsh.bundle`。发布流程见[检查清单](../docs/RELEASE_CHECKLIST.md)。
+2. 获准发布后确认 GitHub Release 与 npm 产物一致，检查是否已有对应市场 PR。已有申请应跟进原申请。已发布且需要续办时，参考发布清单中的 `--resume-market`。
+3. 如需手工准备，先在插件仓库根目录运行以下 PowerShell 命令。目标应为已经检出的市场仓库工作分支。命令只复制与检查，不提交或推送。
 
-插件市场的实际收录流程：
+~~~powershell
+$entry = 'data/plugins/wuwo1979__dsh-qqbot-muu.yml'
+$market = (Resolve-Path -LiteralPath '../awesome-dsh-plugin').Path
+$source = Join-Path (Resolve-Path -LiteralPath './submission').Path $entry
+$target = Join-Path $market $entry
+git -C $market status --short -- $entry
+# 确认该文件没有待保留的修改后再复制
+Copy-Item -LiteralPath $source -Destination $target
+git -C $market status --short
+git -C $market diff -- $entry
+~~~
 
-1. 插件代码在**公开 GitHub 仓库**（本仓库：<https://github.com/wuwo1979/dsh-qqbot-muu>）；
-2. 向 [`awesome-dsh-plugin`](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 提 **Pull Request**，在 `data/plugins/` 下新增一个 YAML；
-3. 合并后市场/目录站自动收录。
-
-## 本插件的条目
-
-已准备好：`submission/wuwo1979__dsh-qqbot-muu.yml`
-
-文件名规则：`<owner>__<repo>.yml`（owner 与 repo 之间是**双下划线**）。
-
-## 提 PR 的步骤
-
-```powershell
-# 1) fork + clone awesome-dsh-plugin
-git clone https://github.com/<你的账号>/awesome-dsh-plugin
-cd awesome-dsh-plugin
-git checkout -b add-dsh-qqbot-muu
-
-# 2) 只加这一个文件
-copy F:\qqbot\submission\wuwo1979__dsh-qqbot-muu.yml data\plugins\wuwo1979__dsh-qqbot-muu.yml
-
-# 3) 提交并发起 PR
-git add data/plugins/wuwo1979__dsh-qqbot-muu.yml
-git commit -m "Add dsh-qqbot-muu"
-git push -u origin add-dsh-qqbot-muu
-```
-
-## CI 会检查
-
-- 仓库的 `package.json` 必须有 `dsh.bundle`（本仓库已有 `dsh.bundle.patch = ./cordis.patch.yml`）；
-- 仓库带 `dsh-plugin` topic（已设置：`dsh-plugin`、`dsh`、`qqbot`、`bilibili`）；
-- 仓库创建满 1 天；
-- 条目 YAML 的 `url` / `name` / `category` / `description.en|zh` 齐全，描述与代码一致；
-- 一个 PR 最多 3 条。
-
-## 隐私边界（提交前必须保持）
-
-- 不提交 `docs/`、`secrets/`、`dshqqbot/.qqbot/`、`dshqqbot/表情包/`、`bili-cookie.json`、`bili-ops-config.json`、`memory.db`、`bili-shares.jsonl`、B 站成片产物；
-- 提交前跑 `scripts/check-secrets.ps1`；
-- 本条目只描述功能，不含任何真实账号、群号、openid、B 站 UID 或评论内容。
+市场 PR 仅包含目标条目。不得提交运行数据、凭据、真实账号、用户消息、素材或本地备份。单独记录 PR 地址、审核状态和合并结果。

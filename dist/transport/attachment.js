@@ -9,9 +9,10 @@
  *   · 流式累计字节限额：先看声明大小（声明超限直接跳过、不发起请求），读取过程中再累计，
  *     超过上限立即停止读取；先写 .part 再原子改名；失败只清理自己创建的半成品。
  */
-import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, unlinkSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as dns from 'node:dns';
 /** 单个文件大小上限（默认 20 MiB） */
 export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
@@ -115,6 +116,7 @@ export async function download(url, destPath, maxBytes = MAX_DOWNLOAD_BYTES) {
         await assertSafeHostname(parsed.hostname);
         resp = await fetch(current, { redirect: 'manual', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
         if ([301, 302, 303, 307, 308].includes(resp.status)) {
+            await resp.body?.cancel().catch(() => {});
             const loc = resp.headers.get('location');
             if (!loc || hop === 3)
                 throw new Error(`Redirect not allowed/too many: ${resp.status}`);
@@ -125,57 +127,38 @@ export async function download(url, destPath, maxBytes = MAX_DOWNLOAD_BYTES) {
     }
     if (!resp)
         throw new Error('Download failed: no response');
-    if (!resp.ok)
-        throw new Error(`HTTP ${resp.status}`);
     const declared = Number(resp.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > maxBytes)
-        throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB (declared ${declared})`);
-    const tmpPath = `${destPath}.part-${process.pid}-${Date.now()}`;
-    let bytes = 0;
+    if (!resp.ok || (Number.isFinite(declared) && declared > maxBytes)) {
+        await resp.body?.cancel().catch(() => {});
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        throw new Error('Download exceeds ' + Math.floor(maxBytes / 1024 / 1024) + 'MB (declared ' + declared + ')');
+    }
+    const tmpPath = destPath + '.part-' + randomUUID();
+    const reader = resp.body?.getReader();
+    let bytes = 0, file;
     try {
         mkdirSync(join(destPath, '..'), { recursive: true });
-        if (resp.body && typeof resp.body.getReader === 'function') {
-            const reader = resp.body.getReader();
-            const chunks = [];
-            try {
-                for (;;) {
-                    const { done, value } = await reader.read();
-                    if (done)
-                        break;
-                    const chunk = Buffer.from(value);
-                    bytes += chunk.length;
-                    if (bytes > maxBytes) {
-                        try { await reader.cancel(); } catch { /* ignore */ }
-                        throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB (stream)`);
-                    }
-                    chunks.push(chunk);
-                }
-            }
-            catch (err) {
-                // 确保停止读取；下面 finally/外层清理半成品
-                throw err;
-            }
-            const buf = Buffer.concat(chunks, bytes);
-            if (buf.length > maxBytes)
-                throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB`);
-            writeFileSync(tmpPath, buf);
-            bytes = buf.length;
+        file = await open(tmpPath, 'wx', 0o600);
+        // 每次只保留一个分块。等磁盘写完再读下一块，避免整文件缓存和拼接时的双份分配。
+        while (reader) {
+            const {done, value} = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > maxBytes)
+                throw new Error('Download exceeds ' + Math.floor(maxBytes / 1024 / 1024) + 'MB (stream)');
+            await file.writeFile(value);
         }
-        else {
-            const buf = Buffer.from(await resp.arrayBuffer());
-            if (buf.length > maxBytes)
-                throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB`);
-            writeFileSync(tmpPath, buf);
-            bytes = buf.length;
-        }
-        // 原子改名（同卷覆盖）
+        await file.close();
         renameSync(tmpPath, destPath);
         return bytes;
-    }
-    catch (err) {
-        try { if (existsSync(tmpPath)) unlinkSync(tmpPath); } catch { /* ignore */ }
+    } catch (err) {
+        await reader?.cancel().catch(() => {});
+        if (file) {
+            await file.close().catch(() => {});
+            try { unlinkSync(tmpPath); } catch {}
+        }
         throw err;
-    }
+    } finally { reader?.releaseLock(); }
 }
 
 /**

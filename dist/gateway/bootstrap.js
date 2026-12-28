@@ -144,36 +144,7 @@ function assertPrivateMediaTarget(localPath, target, config) {
     if (!owners.includes(tid) && !people.includes(tid))
         throw new Error('私密图像/数据只允许主人或特别关心的人查看');
 }
-// [qqbot-mod] host-lock —— 同一机器人只许一个 DSH 实例连 QQ（防双答案/会话两开）
-function qqbotHostLock(dataRoot, logger) {
-    const dir = join(dataRoot, '.qqbot')
-    const file = join(dir, 'bot-host.lock')
-    const mine = process.pid
-    const now = Date.now()
-    try { qqMkdirSync(dir, { recursive: true }) } catch { }
-    let prev = null
-    try { prev = JSON.parse(qqReadFileSync(file, 'utf8')) } catch { prev = null }
-    const fresh = !!(prev && typeof prev.at === "number" && now - prev.at < 90000)
-    if (fresh && prev.pid && prev.pid !== mine) {
-        let alive = false
-        try { process.kill(prev.pid, 0); alive = true } catch { alive = false }
-        if (alive) return { ok: false, holder: prev }
-    }
-    // 原子写锁：心跳每 30 秒一次，另一个实例恰好在这时读到半截 JSON 会 parse 失败
-    // → 被当成"没有锁" → 两个 bot 同时上线抢同一账号（重复回复/互相顶号）。
-    const write = () => {
-        try {
-            const tmp = `${file}.${mine}.tmp`
-            qqWriteFileSync(tmp, JSON.stringify({ pid: mine, at: Date.now(), startedAt: new Date().toISOString() }), 'utf8')
-            qqRenameSync(tmp, file)
-        }
-        catch { }
-    }
-    write()
-    const timer = setInterval(write, 30000)
-    if (timer.unref) timer.unref()
-    return { ok: true, holder: null, release: () => { clearInterval(timer); try { qqWriteFileSync(file, JSON.stringify({ pid: mine, at: 0 }), 'utf8') } catch { } } }
-}
+import { ensureSingleInstance } from '../../scripts/dsh-instance-guard.mjs';
 // [qqbot-mod] bot-status —— bot ws 在线状态**事件驱动落盘**（2026-10-31 主人反馈"🟢 QQ 在线无效"）：
 // ready/resumed/error/start-failed 每次都写 {dataRoot}/.qqbot/bot-status.json，
 // 浮窗扩展页与桌宠 /pet 页读这份文件，替代扫日志猜状态（旧法会把几天前的 ready 当在线）。
@@ -1445,39 +1416,18 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             await selfHeal('whitelist');
         }
     };
-    // 启动即自检（2026-12-03）：宽带重播后出口 IP 会变，先静默跑一次白名单自愈，
-    // 免得第一条消息就撞「源IP不在白名单」再退避重试。通了就是两次 HTTP，几乎无感。
-    void (async () => {
-        try {
-            const r = await runPyScript('qq-ip-sync.py', ['--sync'], 420000);
-            if (r.code !== 0)
-                qqStartupLog(connDataRoot, `启动自检：白名单自愈 rc=${r.code} ${String(r.out || '').replace(/\s+/g, ' ').slice(-300)}`);
-        }
-        catch { /* 自检失败不影响正常启动流程 */ }
-    })();
-    const _qqHostLock = qqbotHostLock(dataRootOf(config), logger);
-    if (_qqHostLock && _qqHostLock.ok === false) {
-        logger.error(`[im-qqbot] 双实例保护：另一个 DSH 实例(pid=${(_qqHostLock.holder && _qqHostLock.holder.pid) ?? "?"}) 正在运行同一个机器人 -> 本实例暂不连接 QQ，等它让出锁后自动接管。`);
-    }
-    ctx
-        .effect(() => {
-        logger.info(`Starting bot (appId=${config.appId})`);
-        if (_qqHostLock && _qqHostLock.ok === false) {
-            // 锁被别人活着持有：不连接 QQ（否则同一条消息会被两个宿主各答一次）。
-            // 每 20 秒重试一次抢锁；对方心跳停了（死掉/关窗口）就自动接管。
-            const _qqRetry = setInterval(() => {
-                const again = qqbotHostLock(dataRootOf(config), logger);
-                if (!again || again.ok !== true)
-                    return;
-                clearInterval(_qqRetry);
-                logger.warn(`[im-qqbot] 双实例保护：锁已释放 -> 本实例现在接管并连接 QQ`);
-                void startBotWithRecovery('host-lock-released');
-            }, 20000);
-            if (_qqRetry.unref)
-                _qqRetry.unref();
-            logger.warn(`[im-qqbot] 已暂缓 bot.start()（双实例保护，20 秒后重试抢锁）`);
-            return () => clearInterval(_qqRetry);
-        }
+    let botplaySweeper;
+    const startGatewayTasks = () => {
+        // 启动即自检（2026-12-03）：宽带重播后出口 IP 会变，先静默跑一次白名单自愈，
+        // 免得第一条消息就撞「源IP不在白名单」再退避重试。通了就是两次 HTTP，几乎无感。
+        void (async () => {
+            try {
+                const r = await runPyScript('qq-ip-sync.py', ['--sync'], 420000);
+                if (r.code !== 0)
+                    qqStartupLog(connDataRoot, `启动自检：白名单自愈 rc=${r.code} ${String(r.out || '').replace(/\s+/g, ' ').slice(-300)}`);
+            }
+            catch { /* 自检失败不影响正常启动流程 */ }
+        })();
         void startBotWithRecovery('boot');
         // 面板「立即重连 / 修白名单后重连」：settings-host 只写一个请求文件，这里消费
         requestTimer = setInterval(() => {
@@ -1500,20 +1450,6 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             ipWatchTimer.unref();
         // M3 定时唤醒调度器(与 bot 同生命周期; 任务到点 followup → 回复经出站链路主动推送)
         stopScheduler = startScheduler(manager, config, logger);
-        void (async () => {
-            // 2026-11-15：单实例守护。DSH 每次重启都会换 cookie 和 GUI 端口，旧进程没退干净时
-            // 会有两套 DSH 同时加载 qqbot、各自往 QQ/微信发消息 → 同一条回复发两遍。
-            // 启动后立刻清掉「比我早启动」的实例，并抢固定协调端口、把 cookie 记进锁文件。
-            try {
-                const guardUrl = new URL('file:///' + join(QQBOT_ROOT, 'scripts', 'dsh-instance-guard.mjs').replace(/\\/g, '/'));
-                const guard = await import(guardUrl.href);
-                const r = await guard.ensureSingleInstance({ keepServer: true });
-                if (r?.killed?.length) logger.warn(`[instance] 已结束 ${r.killed.length} 个残留 DSH 实例：${r.killed.join(',')}`);
-                logger.info(`[instance] 单实例守护就绪 cookie=${String(r?.cookie ?? '').slice(0, 8)}… port=${r?.port} guiPort=${r?.guiPort || '?'}`);
-            } catch (e) {
-                logger.warn(`[instance] 单实例守护失败（忽略）：${e instanceof Error ? e.message : String(e)}`);
-            }
-        })();
         // 2026-11-18（v0.1.7）：profile 依赖自检 —— 老用户升级后如果 profile 里还是
         // "file:<仓库根>" 这种绝对盘符写法，pnpm 会把它当相对路径拼到 profile 目录下、
         // 直接 ENOENT → dshmarket 基线立不起来 → 整机进安全模式（2026-11-13 事故一）。
@@ -1736,13 +1672,34 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         scheduleTicker.unref?.();
         logger.info(`[schedule] ticker 启动 (5s, dataDir=${scheduleDataDir})`);
         // botplay 过期卡定期清理(Phase2): 60s 扫一次, 防内存积压(卡默认最长 600s 存活)
-        const botplaySweeper = setInterval(() => {
+        botplaySweeper = setInterval(() => {
             try {
                 botplayController?.sweepExpired();
             }
             catch { /* ignore */ }
         }, 60_000);
         botplaySweeper.unref?.();
+    };
+    ctx.effect(() => {
+        let hostLease, hostRetry;
+        const connectWhenReady = async () => {
+            if (botStopped || hostLease) return;
+            const lease = await ensureSingleInstance({ dataRoot: connDataRoot });
+            if (botStopped) { lease.release?.(); return; }
+            if (!lease.ok) {
+                logger.warn('[instance] 暂缓连接和定时任务，20 秒后重新检查实例锁：' + lease.reason);
+                hostRetry = setTimeout(connectWhenReady, 20000);
+                hostRetry.unref?.();
+                return;
+            }
+            hostLease = lease;
+            logger.info('[instance] 已取得实例锁，协调端口 ' + lease.port);
+            try { startGatewayTasks(); }
+            catch (e) {
+                logger.error('[instance] 启动网关任务失败：' + e.message);
+                await dispose();
+            }
+        };
         // 2026-10-12：拆成**幂等的 dispose**。它现在有两条调用路径：
         //   ① cordis 作用域销毁（把返回值交给 'im-qqbot.lifecycle'）
         //   ② 保存了「连接相关设置」后的"先拆后建"（index.ts 通过 hooks.onDisposer 拿到它）
@@ -1754,6 +1711,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             disposed = true;
             // 先停自愈定时器，否则拆卸过程中还可能触发一次 start()
             botStopped = true;
+            clearTimeout(hostRetry);
             clearTimeout(retryTimer);
             clearInterval(ipWatchTimer);
             clearInterval(requestTimer);
@@ -1799,8 +1757,11 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             catch (err) {
                 logger.warn?.(`[ext-inbound] 清理入站扩展异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
             }
-            await manager.disposeAll();
-            bot.stop();
+            try { await manager.disposeAll(); }
+            finally {
+                try { await bot.stop(); }
+                finally { hostLease?.release(); }
+            }
         };
         try {
             hooks?.onDisposer?.(dispose);
@@ -1808,6 +1769,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         catch (e) {
             logger.warn?.(`bootstrap hooks.onDisposer 失败: ${e instanceof Error ? e.message : String(e)}`);
         }
+        void connectWhenReady();
         return dispose;
     }, 'im-qqbot.lifecycle');
 }

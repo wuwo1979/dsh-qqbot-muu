@@ -39,3 +39,13 @@ class VoiceCheck:
 
     def score(self,path):
         return round(float((self.ref*self.features(path)).sum()),4)
+
+
+    def cohesion(self, paths):
+        # Leave the current sentence out of its own comparison baseline.
+        if len(paths)<3:
+            return [None]*len(paths)
+        import torch
+        batch=torch.cat([self.features(p) for p in paths])
+        rest=torch.nn.functional.normalize(batch.sum(dim=0)-batch,dim=1)
+        return [round(float(v),4) for v in (batch*rest).sum(dim=1)]

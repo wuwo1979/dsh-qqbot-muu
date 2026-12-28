@@ -7,7 +7,7 @@
 //
 // 本套件守三件事：
 //   ① 三条入口都能各自报出"我选中了哪些脚本"（从真实命令取，不读源码猜正则）
-//   ② 集合差异必须摆在明面上：npm 与 CI 必须一致；release-all 只允许是子集且必须说明理由
+//   ② 集合差异必须摆在明面上：npm、CI 与 release-all 必须选同一批离线脚本
 //   ③ 给"该跑的组"注入一个必失败脚本，三条入口都必须拦住（不能有人静默跳过）
 //
 // 只读：不跑真实测例（除了 ③ 里的一个一次性假脚本，跑在临时目录），不发消息、不冷启模型。
@@ -124,18 +124,11 @@ if (sNpm.set && sCi.set && sRel.set) {
     onlyNpm.length === 0 && onlyCi.length === 0,
     `只在 npm: ${fmt(onlyNpm)}；只在 CI: ${fmt(onlyCi)}`)
 
-  const relNotInNpm = [...sRel.set].filter((f) => !sNpm.set.has(f))
-  ok('[2] ★ release-all 不跑 npm 之外的脚本（它是快速闸门，只能更严不能更野）',
-    relNotInNpm.length === 0, `多出来的: ${fmt(relNotInNpm)}`)
-
-  // release-all 只跑 core 是有意的（发版闸门要快），但"少了哪些"必须能一眼说清
-  const relMissing = [...sNpm.set].filter((f) => !sRel.set.has(f))
-  ok('[2] release-all 确实只跑子集（不是悄悄跑全量也不是空跑）',
-    sRel.set.size > 0 && relMissing.length > 0,
-    `release=${sRel.set.size} 遗漏=${relMissing.length}`)
-  if (relMissing.length) {
-    console.log(`     （release-all 有意不跑的 ${relMissing.length} 个：${relMissing.sort().slice(0, 6).join(', ')}${relMissing.length > 6 ? ' …' : ''}）`)
-  }
+  const relOnlyCi = [...sRel.set].filter((f) => !sCi.set.has(f))
+  const ciOnlyRel = [...sCi.set].filter((f) => !sRel.set.has(f))
+  ok('[2] ★ release-all 与 GitHub CI 选中的脚本完全一致（发版闸门不能只跑 core）',
+    relOnlyCi.length === 0 && ciOnlyRel.length === 0,
+    `只在 release: ${fmt(relOnlyCi)}；只在 CI: ${fmt(ciOnlyRel)}`)
 }
 
 // ── 3. 空跑不能算通过：三个入口都不许选出 0 个 ──
@@ -193,7 +186,7 @@ console.log('\n── 4. 必跑组注入失败 → 三条入口都会红 ──'
     cwd: T, encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL',
   })
 
-  // core 是 release-all 的组；core,local,privacy,style 是 CI 的组；all 是 npm 的组。
+  // core,local,privacy,style 是 release-all 与 CI 的组；all 是 npm 的组。
   // 三条入口都至少包含 core —— 这一点本身也要断言（否则下面的注入验证不成立）。
   const includesCore = (g) => g === 'all' || g.split(',').map((x) => x.trim()).includes('core')
   ok('[4] 三条入口都包含 core 组（注入点对三者都生效）',

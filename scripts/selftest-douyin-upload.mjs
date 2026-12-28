@@ -33,3 +33,30 @@ task.masterHash=hash
 assert.equal((await upload()).pageKind,'publish')
 assert.deepEqual(sent,[{nodeId:7,files:[file]}])
 console.log('PASS voice list, account binding, ambiguous input, hash drift, single upload and ready editor')
+
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join,dirname} from 'node:path'
+import {readPublishConfig,centerPaths} from '../dshqqbot/.qqbot-extensions/lib/publish-center.mjs'
+const tempRoot=mkdtempSync(join(tmpdir(),'douyin-bom-'))
+try {
+  const f=centerPaths(tempRoot).config
+  mkdirSync(dirname(f),{recursive:true})
+  writeFileSync(f,'\uFEFF'+JSON.stringify({douyin:{targetId:'fixture'}}))
+  assert.equal(readPublishConfig(tempRoot).douyin.targetId,'fixture')
+} finally {rmSync(tempRoot,{recursive:true,force:true})}
+for(const [http,statusCode,code] of [[401,0,'login_required'],[200,8,'login_required'],[403,0,'no_permission'],[429,8,'rate_limited'],[503,8,'platform_unavailable']]){
+  const failure=dy.creatorFailure({http,statusCode})
+  assert.equal(failure.code,code)
+  assert.equal(failure.needLogin,code==='login_required')
+}
+
+for (const code of ['browser_unreachable','target_not_found','rate_limited','login_required']) {
+  const d=await dy.diagnoseCreator({},null,async()=>({ok:false,code}))
+  assert.equal(d.needLogin,code==='login_required')
+  assert.equal(d.commentLogin,'not_checked')
+}
+const pending=await dy.diagnoseCreator({},{...task,submitAttempted:true},async()=>({ok:true,accountId:'fixture'}))
+assert.equal(pending.action,'query_only')
+assert.equal(pending.ok,true)
+assert.equal((await dy.diagnoseCreator({},task,async()=>({ok:true,accountId:'different'}))).code,'account_mismatch')

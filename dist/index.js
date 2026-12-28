@@ -139,7 +139,8 @@ export async function apply(ctx, config) {
     //   环境（DSH 走 `ctx.get('profileContext').name`，DSH_PROFILE 只在每次 shell/工具调用时临时注入），
     //   于是这里永远拿到空 → 永远落 `_default/`，"web 与 desktop 各写各的"形同虚设。
     //   改用 `resolveProfileName()`（环境变量 → 代码位置 → 宿主扫描兜底，细节见 src/shared/utils.ts）。
-    const nsPaths = nsPathsOf(settingsHome(), String(ns), resolveProfileName());
+    const profile = resolveProfileName();
+    const nsPaths = nsPathsOf(settingsHome(), String(ns), profile);
     const ownSettingsFile = nsPaths.file;
     const readOwnSettings = () => {
         try {
@@ -189,7 +190,7 @@ export async function apply(ctx, config) {
     //   resourceGuard: 进程级并发限制（按 CPU/内存自动定上限，关=不限制）；
     //   selfHeal: 卡死自愈（内存/事件循环吃紧先取消回合，仍不恢复则自重启 + 进程外 guardian 兜底）。
     //   两项都走插件自有设置热更新（qqbot/settings-changed），保存后无需重启。
-    const protection=bindProtection(ns,logger);
+    const protection=bindProtection(ns,logger,{...nsPaths,profile:profile || 'unknown'});
     ctx.effect?.(()=>()=>protection.dispose());
     const applyProtectionSettings=()=>protection.update(resolvedConfig);
     applyProtectionSettings();
@@ -393,7 +394,7 @@ export async function apply(ctx, config) {
 async function installLiveSettings(ctx, live, logger, nsOverride, applyProtectionSettings, readOwnSettings) {
     const ns = nsOverride || (live.settingsNs ?? '').trim() || 'im-qqbot';
     const entry = {
-        resourceGuard: live.resourceGuard, selfHeal: live.selfHeal,
+        resourceGuard: live.resourceGuard, selfHeal: live.selfHeal, turnConcurrency:live.turnConcurrency,
         dataRoot: live.dataRoot,
         behavior: live.behavior,
         sticker: {
@@ -422,6 +423,8 @@ async function installLiveSettings(ctx, live, logger, nsOverride, applyProtectio
             if (!next)
                 return;
             const saved=readOwnSettings();
+            const turns=saved.turnConcurrency ?? next.turnConcurrency;
+            if(Number.isInteger(turns) && turns>=0 && turns<=16) live.turnConcurrency=turns;
             for(const key of ['resourceGuard','selfHeal']) {
                 const value=saved[key] ?? next[key];
                 if(typeof value==='boolean')live[key]=value;

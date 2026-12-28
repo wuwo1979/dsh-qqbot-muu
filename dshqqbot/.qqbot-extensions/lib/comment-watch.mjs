@@ -3,7 +3,8 @@
 const __repoRoot = repoRoot
 // B 站仅对当前作者的公开作品巡检。抖音互动按评论 ID 记录回执。
 import { publicWorks } from './publish-bilibili.mjs';
-import { renameSync } from 'node:fs';
+import { renameSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as B from './bili-api.mjs';
@@ -501,18 +502,19 @@ export async function biliCheck(root, opt = {}) {
 }
 
 // 抖音手动草稿入口
-export async function douyinCheck(root, { url, limit = 15 } = {}) {
-  const parsed = await douyin.parseVideoLink(url);
+export async function douyinCheck(root, { url, limit = 15, api = douyin, generate = genReply } = {}) {
+  const parsed = await api.parseVideoLink(url);
   if (!parsed.ok) return parsed;
   const awemeId = parsed.awemeId;
-  const cl = await douyin.commentList(root, awemeId, { count: Math.max(5, Math.min(50, limit)) });
+  const cl = await api.commentList(root, awemeId, { count: Math.max(5, Math.min(50, limit)) });
   if (!cl.ok) return cl;
-  const rl = douyin.replyList(root,{all:true});
+  const rl = api.replyList(root,{all:true});
   const existing = (rl && rl.ok && Array.isArray(rl.replies)) ? rl.replies : [];
-  const seen = new Set(existing.map((r) => String(r.key || '')));
+  // 回执按 cid 归属；不能拿旧的“正文前缀”key 去比较，否则每次读评论都会给已回复者重新起草。
+  const handled = new Set(existing.filter((r) => String(r.awemeId) === awemeId && r.cid && ['pending','sent'].includes(r.status)).map((r) => String(r.cid)));
   let detailTitle = '';
   try {
-    const d = await douyin.videoDetail(root, awemeId);
+    const d = await api.videoDetail(root, awemeId);
     if (d && d.ok) detailTitle = String(d.title || '');
   } catch { /* 标题拿不到不挡 */ }
   // [qqbot-mod] dy-inbox 2026-10-29：贴过链接的视频进「关注清单」——
@@ -521,11 +523,10 @@ export async function douyinCheck(root, { url, limit = 15 } = {}) {
   const results = [];
   let drafted = 0;
   for (const c of (cl.comments || [])) {
-    const key = awemeId + '|' + String(c.text || '').slice(0, 60);
-    if (seen.has(key)) continue;                  // 出过草稿/已回复过的不再重复
-    const g = await genReply(root, { platform: 'douyin', title: detailTitle, user: c.nickname, comment: c.text });
-    await douyin.replyDraft(root, {
-      awemeId, nickname: c.nickname, comment: c.text, text: g.text,
+    if (!c.cid || handled.has(String(c.cid))) continue; // 已回复/已有占位的评论不再生成或改文案
+    const g = await generate(root, { platform: 'douyin', title: detailTitle, user: c.nickname, comment: c.text });
+    await api.replyDraft(root, {
+      awemeId, cid: c.cid, nickname: c.nickname, comment: c.text, text: g.text,
       videoUrl: 'https://www.douyin.com/video/' + awemeId,
     });
     drafted += 1;
@@ -539,8 +540,8 @@ export async function douyinCheck(root, { url, limit = 15 } = {}) {
 
 // ── 抖音收件箱（2026-10-29 主人需求）─────────────────────────────
 // 主人原话：抖音回复不了总能看到吧？能看到的话让它生成，我来回复（人手工发）。
-// 抖音写评论接口要设备级签名（硬发必风控，2026-10-28 已实测 403），所以终点永远是
-// 「小蓝写文案 → 复制 → 人去视频页发」；收件箱负责让评论一眼全看到 + 记住草稿/已发状态。
+// 当前真实回复走 replyDouyinOnce（人工确认）或 douyinPatrol（运营者启用自动回复）；
+// 两者共用 cid 台账。旧网页人工回复不再是必需步骤，收件箱只负责看清评论与起草。
 
 /** 关注清单：贴过一次链接的视频记住（最新在前，最多 20 个） */
 function watchedFile(root) {
@@ -569,15 +570,17 @@ export async function douyinInbox(root, { limit = 12 } = {}) {
   }
   const rl = douyin.replyList(root,{all:true});
   const drafts = Object.create(null);
-  for (const d of ((rl && rl.replies) || [])) drafts[String(d.key || '')] ??= d;
+  for (const d of ((rl && rl.replies) || [])) {
+    if (d.status === 'unwritten') continue; // 明确没有发出请求的旧人工稿不占位
+    drafts[String(d.key || '')] ??= d;
+  }
   const items = [];
   const errors = [];
   for (const w of watched.slice(0, 5)) {
     const cl = await douyin.commentList(root, w.awemeId, { count: Math.max(5, Math.min(50, limit)) });
     if (!cl.ok) { errors.push({ awemeId: w.awemeId, error: String(cl.error || '?').slice(0, 80) }); continue; }
     for (const c of (cl.comments || [])) {
-      const key = w.awemeId + '|' + String(c.text || '').slice(0, 60);
-      const d = drafts[w.awemeId+'|cid:'+c.cid] || drafts[key];
+const d = c.cid ? drafts[w.awemeId+'|cid:'+c.cid] : null; // 同文不同 cid 各归各的回执
       items.push({
         awemeId: w.awemeId, cid: String(c.cid || ''), title: w.title || '',
         videoUrl: 'https://www.douyin.com/video/' + w.awemeId,
@@ -593,16 +596,18 @@ export async function douyinInbox(root, { limit = 12 } = {}) {
     note: items.length ? '' : '关注清单里的视频暂时都没有新评论' };
 }
 
-/** 收件箱「小蓝写」：性格引擎出一条文案 → 存抖音待审队列（复制手动发） */
-export async function douyinGenOne(root, { awemeId, user, comment, title = '', via = 'cloud' } = {}) {
+/** 收件箱「小蓝写」：只起草到本地（不发送）；必须带目标 cid，不能用正文前缀冒认别人的评论。 */
+export async function douyinGenOne(root, { awemeId, cid, user, comment, title = '', via = 'cloud', generate = genReply } = {}) {
   if (!comment) return { ok: false, error: '缺评论内容' };
-  const g = await genReply(root, { platform: 'douyin', title, user, comment, via: via === 'local' ? 'local' : 'cloud' });
+  if (!cid) return { ok: false, code: 'reply_target_required', error: '缺目标评论 cid，不能起草：请刷新只读评论列表后再写' };
+  const g = await generate(root, { platform: 'douyin', title, user, comment, via: via === 'local' ? 'local' : 'cloud' });
   if (!g || !g.text) return { ok: false, error: '生成失败' };
-  douyin.replyDraft(root, {
-    awemeId, nickname: user, comment, text: g.text,
+  const d = douyin.replyDraft(root, {
+    awemeId, cid, rootId: cid, nickname: user, comment, text: g.text, source: 'draft-only',
     videoUrl: 'https://www.douyin.com/video/' + String(awemeId || ''),
   });
-  return { ok: true, text: g.text, via: g.via, fallback: !!g.fallback };
+  if (!d.ok) return { ok: false, code: 'draft_failed', error: d.error || '草稿落盘失败' };
+  return { ok: true, text: g.text, via: g.via, fallback: !!g.fallback, draftId: d.id };
 }
 
 /** [qqbot-mod] dy-interact 2026-10-29：抖音「互动消息」——对标 B 站消息中心，
@@ -612,9 +617,9 @@ export async function douyinInteract(root, { count = 15, group = '2', api=douyin
   if (!r.ok) return r;
   const rl = douyin.replyList(root,{all:true});
   const drafts = Object.create(null);
-  for (const d of ((rl && rl.replies) || [])) drafts[String(d.key || '')] ??= d;
+  for (const d of ((rl && rl.replies) || [])) { if (d.status !== 'unwritten') drafts[String(d.key || '')] ??= d; }
   const rows = (r.rows || []).map((x) => {
-    const d = drafts[x.awemeId+'|cid:'+x.cid] || drafts[(x.awemeId || '') + '|' + String(x.text || '').slice(0, 60)];
+    const d = x.cid ? drafts[x.awemeId+'|cid:'+x.cid] : null; // 只按 cid 对齐，不能拿正文回落给同文的另一个人
     return {
       ...x, reserved:!!d,
       retryId:d?.retryLogin && d.status==='pending' && d.cid===x.cid ? d.id : '',
@@ -623,61 +628,437 @@ export async function douyinInteract(root, { count = 15, group = '2', api=douyin
       sent: !!(d && d.status === 'sent'),
     };
   });
-  return { ok: true, rows, hasMore: r.hasMore, minTime: r.minTime,
+  return { ...r, ok: true, rows, hasMore: r.hasMore, minTime: r.minTime,
     note: rows.length ? '' : '（还没有新的互动消息）' };
 }
 
-// 同一视频两个人的同文评论必须有各自的回执。旧手动草稿不转为自动发送。
-export async function douyinPatrol(root, {group='2',count=15,maxNew=3,auto=false,via='local',
-  api=douyin,generate=genReply,active=()=>true,maxAgeHours=0}={}) {
-  const session=api.loadCookie?.(root)?.raw;
-  const feed=await douyinInteract(root,{group,count,api});
-  if (!feed.ok) return feed;
-  const results=[];
-  let drafted=0,sent=0,needLogin=false;
-  const cap=Math.min(5,Math.max(0,Number(maxNew)||0));
-  const seen=new Set();
-  for (const row of feed.rows) {
-    if (results.length>=cap || !active()) break;
-    const retry=auto && row.retryId;
-    if (!row.awemeId || !row.text || row.sent || (row.reserved && !retry) || row.isSelf || row.fromMe) continue;
-    if (auto && (!/^[1-9]\d*$/.test(row.cid||'') ||
-      (maxAgeHours && !(row.at>=Date.now()-maxAgeHours*3600000)))) continue;
-    const key=row.awemeId+'|cid:'+row.cid;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const g=retry ? {text:row.draftText} : await generate(root,{platform:'douyin',user:row.user,comment:row.text,via});
-    const item={user:row.user,comment:row.text.slice(0,120),reply:g.text};
-    results.push(item);
-    if (!g.text || (auto && g.fallback)) {item.error='模型不可用'; continue;}
-    if (!active()) break;
-    if (auto && api.loadCookie && (!session || api.loadCookie(root)?.raw!==session)) {
-      needLogin=true;break;
-    }
-    const prior=douyin.replyList(root,{all:true}).replies.find(d=>d.key===key);
-    if (retry ? !(prior?.retryLogin && prior.id===retry && prior.status==='pending') : prior) continue;
-    const draft=douyin.replyDraft(root,{awemeId:row.awemeId,cid:row.cid,nickname:row.user,
-      comment:row.text,text:g.text,videoUrl:row.videoUrl});
-    if (!draft.ok || !draft.id) {item.error='草稿写入失败';continue;}
-    drafted++;
-    douyinWatchAdd(root,{awemeId:row.awemeId});
-    if (!auto) continue;
-    // 写入草稿即预留，断线或无回执留给人工核对，不盲重发。
-    let r;
-    try {r=await api.publishComment(root,{awemeId:row.awemeId,text:g.text,replyId:String(row.cid)});}
-    catch {r={error:'发送结果未知'};}
-    if (r.ok && r.cid) {
-      item.sent=true;item.cid=r.cid;sent++;
-      if (!douyin.replyUpdate(root,{id:draft.id,status:'sent',receipt:r.cid}).ok) item.error='回执保存失败';
-    } else {
-      item.error=r.error || '缺少评论回执';
-      // 仅平台明确未登录且没有回执时可在下次读到同一互动后恢复。
-      if (r.needLogin && !r.cid) douyin.replyUpdate(root,{id:draft.id,retryLogin:true});
-      if (r.needLogin || r.needCookie) {needLogin=true;break;}
-    }
+// ── v39：授权代次（账号更新后旧任务/旧复检不得覆盖新结果） ──
+function authGenFile(root) { return join(opsPaths(root).root, 'comment-watch-auth.json') }
+export function authGeneration(root) {
+  try { const j = JSON.parse(readFileSync(authGenFile(root), 'utf8')); return Number(j && j.douyin) || 0 } catch { return 0 }
+}
+export function bumpAuthGeneration(root) {
+  const next = authGeneration(root) + 1;
+  try {
+    mkdirSync(opsPaths(root).root, { recursive: true });
+    const f = authGenFile(root), tmp = f + '.' + process.pid + '.tmp';
+    writeFileSync(tmp, JSON.stringify({ douyin: next, at: Date.now() }));
+    renameSync(tmp, f);
+  } catch { /* 写不进也不阻断授权保存 */ }
+  return next;
+}
+
+// 同一 root 的手动/定时/重载任务串行，共用预留与回执（防并发重复发送）。
+const __dyLocks = globalThis[Symbol.for('qqbot.douyin.patrol.locks')] ??= new Map();
+// Keep refusal evidence local. A timestamp or a re-save of the same session
+// must never unlock a rejected automatic write. Read checks remain available.
+function refusalFile(root) { return join(opsPaths(root).root, 'douyin-comment-pause.json'); }
+const refusalCache = globalThis[Symbol.for('qqbot.douyin.patrol.refusals')] ??= new Map();
+function sessionTag(ck) {
+  const m = ck?.map || {};
+  const session = m.sessionid || m.sessionid_ss || m.sid_tt || ck?.raw;
+  return session ? createHash('sha256').update('comment-session/v1:'+session).digest('hex') : '';
+}
+function isRefused(root, auth) {
+  if (!auth?.session) return false;
+  const f=refusalFile(root);
+  if (refusalCache.get(f)===auth.session) return true;
+  try {
+    const saved=JSON.parse(readFileSync(f,'utf8'));
+    return saved.session===auth.session || (Array.isArray(saved.sessions) && saved.sessions.includes(auth.session));
+  } catch(e) {return e.code!=='ENOENT';}
+}
+function rememberRefusal(root,auth) {
+  if (!auth?.session) return;
+  const f=refusalFile(root), tmp=f+'.'+process.pid+'.tmp';
+  refusalCache.set(f,auth.session);
+  try {
+    mkdirSync(opsPaths(root).root,{recursive:true});
+    let sessions=[];
+    try {
+      const prior=JSON.parse(readFileSync(f,'utf8'));
+      sessions=Array.isArray(prior.sessions)?prior.sessions:[prior.session].filter(Boolean);
+    } catch(e) { if(e.code!=='ENOENT') throw e; }
+    sessions=[...new Set([...sessions,auth.session])].slice(-64);
+    writeFileSync(tmp,JSON.stringify({sessions,at:Date.now()}),{mode:0o600});
+    renameSync(tmp,f);
+    refusalCache.delete(f);
+  } catch { /* retain the in-process pause on storage failure */ }
+}
+async function withDouyinLock(root, fn) {
+  try { root=realpathSync(root) } catch {}
+  const prev = __dyLocks.get(root) || Promise.resolve();
+  let release;
+  const hold = new Promise((res) => { release = res; });
+  const tail = prev.then(() => hold);
+  __dyLocks.set(root, tail);
+  await prev;
+  try { return await fn(); }
+  finally {
+    release();
+    if (__dyLocks.get(root) === tail) __dyLocks.delete(root);
   }
-  try {appendRecord(root,{type:'comment-watch',platform:'douyin-patrol',checked:feed.rows.length,drafted,sent,at:Date.now()});} catch {}
-  return {ok:true,checked:feed.rows.length,pending:results.length,drafted,sent,results,needLogin};
+}
+
+/**
+ * 人工指定文字回复一条评论：与自动巡检共用同一把账号锁和 replies.jsonl。
+ * 发送前先落 pending 预留；有 sent 回执的目标永不重发，结果不明也保留 pending 只核对。
+ * 只有明确未提交（如缺签到材料、登录缺失）才标 unwritten，允许修正后再次调用。
+ */
+export async function replyDouyinOnce(root, { awemeId, text, replyId = '', replyToReplyId = '', draftId = '', api = douyin } = {}) {
+  return withDouyinLock(root, async () => {
+    const id = String(awemeId || '').trim()
+    const cid = String(replyId || '').trim()
+    const nested = String(replyToReplyId || '').trim()
+    const t = String(text || '').replace(/\s+/g, ' ').trim()
+    const bad = (code, error, extra = {}) => ({ ok: false, code, error, wroteRequest: false, confirmed: false, retryable: false, ...extra })
+    if (!/^\d{15,25}$/.test(id)) return bad('invalid_input', '视频 ID 不正确')
+    if (!cid || !/^\d{1,30}$/.test(cid)) return bad('reply_target_required', '回复必须给出目标评论 cid；先只读列出评论，不要猜或另发顶层评论')
+    if (nested && !/^\d{1,30}$/.test(nested)) return bad('invalid_input', '被回复的楼中楼 cid 不正确')
+    if (!t) return bad('invalid_input', '回复内容不能为空')
+    if (t.length > 200) return bad('invalid_input', '回复太长了（抖音上限 200 字）')
+    const key = id + '|cid:' + cid
+    const rows = api.replyList(root, { all: true })?.replies || []
+    const prev = rows.find((d) => d.key === key && (d.status === 'pending' || d.status === 'sent'))
+    const queued = draftId ? rows.find((d) => d.id === String(draftId)) : null
+    if (draftId) {
+      if (!queued) return bad('draft_not_found', '找不到待发草稿')
+      if (queued.status === 'sent') return { ok: true, idempotent: true, alreadySent: true, confirmed: !!queued.receipt, receipt: queued.receipt || '', cid: queued.receipt || '', awemeId: id, wroteRequest: false }
+      if (queued.status !== 'pending') return bad('draft_not_pending', '这条草稿的状态不是待发送：' + String(queued.status || '未知'))
+      if (queued.source !== 'manual-queue') return bad('draft_source_not_manual', '只有经人工审阅的待发草稿可从界面发送；自动草稿/旧草稿请走各自流程')
+      if (queued.attemptedAt) return { ...bad('reply_already_reserved', '这条草稿已经尝试发送过，结果未确认；禁止再次发送，请先只读核对原评论'), idempotent: true, retainedReservation: true, draftId: queued.id }
+      if (String(queued.awemeId) !== id || String(queued.cid) !== cid) return bad('draft_target_mismatch', '草稿记录与目标评论/视频不一致')
+      if (String(queued.text || '').replace(/\s+/g, ' ').trim() !== t) return bad('draft_text_not_saved', '界面文字还没保存进草稿，先保存再审批发送')
+    } else if (prev?.status === 'sent') {
+      return { ok: true, idempotent: true, alreadySent: true, confirmed: !!prev.receipt, receipt: prev.receipt || '', cid: prev.receipt || '', awemeId: id, replyTo: cid, wroteRequest: false, msg: '该评论已有回复回执，本次未再次发送' }
+    } else if (prev?.status === 'pending') {
+      return { ok: false, code: 'reply_already_reserved', error: '该评论已有待核对回复；可能已送出，禁止再次发送，请只读核对原目标评论', idempotent: true, draftId: prev.id, wroteRequest: false, retryable: false }
+    }
+    if (api === douyin && typeof api.gateAction === 'function') {
+      let pace
+      try { pace = await api.gateAction(root, 'comment', { wait: false }) } catch { pace = { ok: false, reason: 'pacing_unavailable', msg: '节奏器暂时不可用，未发送' } }
+      if (!pace.ok) return { ...bad('pacing_limited', pace.msg || '现在不是可写时机，未发送', { retryable: true, reason: pace.reason || 'pacing_limited', retryAfterMs: Number(pace.waitMs || 0) || undefined }) }
+    }
+    let ident = { known: false, key: '', tag: '' }
+    try {
+      const ck = typeof api.loadCookie === 'function' ? api.loadCookie(root) : null
+      if (typeof api.accountIdentityOf === 'function') ident = api.accountIdentityOf(ck) || ident
+    } catch { /* 没有可靠身份时只记空，不阻断同一账号下的人工预留 */ }
+    if (queued && (!ident.known || !queued.accountKey || queued.accountKey !== ident.key))
+      return bad(ident.known ? 'draft_account_mismatch' : 'identity_unknown', '当前账号无法与草稿的账号依据核对，拒绝发送；旧稿/切号稿留待人工核对')
+    const draft = queued || douyin.replyDraft(root, {
+      awemeId: id, cid, rootId: cid, replyToReplyId: nested, nickname: '人工回复', comment: '', text: t,
+      videoUrl: 'https://www.douyin.com/video/' + id, accountKey: ident.key || '', accountTag: ident.tag || '', source: 'manual-once',
+    })
+    if (!draft || !draft.id) return bad('draft_failed', '回复预留落盘失败，未发送')
+    // 草稿里保留的是稳定目标：auto 通知稿 rootId=楼根、replyToReplyId=目标回复；
+    // manual-once/queue 同样是 rootId=所填 replyId、nested=楼中楼目标。
+    const sendReplyId = String(draft.rootId || cid)
+    const sendReplyToReplyId = String(draft.rootId ? (draft.replyToReplyId || '') : nested)
+    if (queued) {
+      const marked = douyin.replyUpdate(root, { id: draft.id, attempted: true })
+      if (!marked.ok) return bad('draft_failed', '发送前无法记录尝试标记，未发送')
+    }
+    let r
+    try {
+      r = await api.publishComment(root, { awemeId: id, text: t, replyId: sendReplyId, replyToReplyId: sendReplyToReplyId })
+    } catch (e) {
+      r = { ok: false, reason: 'result_unknown', wroteRequest: true, error: String(e?.message || e) }
+    }
+    const rr = r || {}
+    if (api === douyin && (rr.risk || rr.cooling || ['risk_control', 'rate_limited'].includes(String(rr.reason || '')))) {
+      try { api.noteCommentRisk(root, { code: rr.httpStatus || rr.statusCode || rr.reason, message: String(rr.reason || ''), cooldownMs: Math.max(30 * 60 * 1000, Number(rr.waitMs || 0)) }) } catch { /* 冷却落盘失败仍按本次 paused 处理 */ }
+    }
+    if (rr.ok === true && rr.cid) {
+      const receipt = String(rr.cid)
+      const upd = douyin.replyUpdate(root, { id: draft.id, status: 'sent', receipt })
+      return { ok: true, idempotent: false, confirmed: true, receipt, cid: receipt, awemeId: id, replyTo: sendReplyId, replyToReplyId: sendReplyToReplyId || undefined, wroteRequest: true, receiptSaved: upd.ok === true, draftId: draft.id, signer: rr.signer || '', text: t }
+    }
+    const reason = String(rr.reason || (rr.ok ? 'missing_receipt' : 'platform_error'))
+    // 本地签名预检没有出网；平台 403 的明确票据拒绝也没有接受评论。两者都不留“可能已发”的伪占位。
+    const definitelyUnwritten = rr.rejected === true || (rr.wroteRequest === false && ['invalid_input', 'missing_credential', 'signer_unavailable', 'signer_precheck_failed', 'signer_account_mismatch'].includes(reason))
+    if (definitelyUnwritten) {
+      douyin.replyUpdate(root, { id: draft.id, status: 'unwritten' })
+      return { ok: false, code: reason, error: String(rr.error || '没有发出请求'), wroteRequest: false, confirmed: false, retryable: true, draftId: draft.id }
+    }
+    // 无 cid、超时、断线或文案被拒：保留 pending 作为占位，不把未知当作安全重发。
+    return { ok: false, code: reason, error: String(rr.error || '平台未返回评论 cid，结果待核对'), wroteRequest: rr.wroteRequest !== false, confirmed: false, retryable: false, draftId: draft.id, retainedReservation: true }
+  })
+}
+
+// 待处理队列（给浮窗「查看待处理」；只返回本地待审摘要，不含凭据）。
+export function douyinPending(root, { limit = 30 } = {}) {
+  try {
+    const rl = douyin.replyList(root, { all: true });
+    const items = ((rl && rl.replies) || [])
+      .filter((x) => x && x.status === 'pending')
+      .slice(0, Math.max(1, Math.min(100, Number(limit) || 30)))
+      .map((x) => ({
+        id: String(x.id || ''), awemeId: String(x.awemeId || ''), cid: String(x.cid || ''),
+        user: String(x.nickname || ''), comment: String(x.comment || '').slice(0, 120),
+        draftText: String(x.text || ''), retryable: x.retryLogin === true,
+        reason: String(x.retryReason || ''), hasAccountBasis: !!x.accountKey,
+        createdAt: Number(x.createdAt) || 0, updatedAt: Number(x.updatedAt) || 0,
+      }));
+    return { ok: true, items, count: items.length, total: Number(rl.total) || items.length };
+  } catch (e) {
+    return { ok: false, items: [], count: 0, total: 0, error: String((e && e.message) || e) };
+  }
+}
+
+// 同一视频两个人的同文评论必须有各自的回执。旧手动草稿不转为自动发送。
+export async function douyinPatrol(root, opts = {}) {
+  return withDouyinLock(root, () => douyinPatrolInner(root, opts));
+}
+
+async function douyinPatrolInner(root, {group='2',count=15,maxNew=3,auto=false,via='local',pacing=true,
+  api=douyin,generate=genReply,active=()=>true,maxAgeHours=0}={}) {
+  const mk = (reason, extra = {}) => (douyin.makeResult ? douyin.makeResult(reason, extra) : { ok: reason === 'ok', reason, ...extra });
+  const identityOf = (ck) => {
+    try {
+      if (api && typeof api.accountIdentityOf === 'function') return api.accountIdentityOf(ck);
+      if (douyin && typeof douyin.accountIdentityOf === 'function') return douyin.accountIdentityOf(ck);
+    } catch { /* 身份不可知时按未知处理 */ }
+    return { known: false, key: '', tag: '', source: '' };
+  };
+  const readAuth = () => {
+    if (!api || typeof api.loadCookie !== 'function') return null;
+    let ck = null;
+    try { ck = api.loadCookie(root); } catch { ck = null; }
+    const raw = ck && ck.raw ? String(ck.raw) : '';
+    if (!raw) return { raw: '', present: false, known: false, key: '', tag: '' };
+    const id = identityOf(ck) || {};
+    return { raw, session:sessionTag(ck), present: true, known: !!id.known, key: id.known ? String(id.key || '') : '', tag: String(id.tag || '') };
+  };
+  const auth0 = readAuth();
+  const baseChecks = { credential: !!auth0?.present, selfCheck: null, read: false, write: null, accountTag: auth0 ? auth0.tag : '' };
+  const feed = await douyinInteract(root, { group, count, api });
+  if (auto && feed.ok && isRefused(root,auth0)) {
+    return {ok:true, checked:feed.rows?.length||0, pending:0, drafted:0,sent:0,results:[],
+      paused:true,reason:'write_auth_paused',needLogin:false,accountTag:auth0.tag,
+      checks:{...baseChecks,read:true,write:false},checkedAt:Date.now()};
+  }
+  if (!feed.ok) {
+    const reason = String(feed.reason || (feed.needLogin || feed.needCookie ? 'not_logged_in' : (feed.cooling || feed.risk ? 'risk_control' : 'network')));
+    const needLogin = !!(feed.needLogin === true || reason === 'not_logged_in' || reason === 'missing_credential');
+    const out = mk(reason, { ...feed, ok: false, stage: feed.stage || 'read_feed', needLogin, needCookie: !!(feed.needCookie || reason === 'missing_credential'), accountTag: auth0 ? auth0.tag : String(feed.accountTag || '') });
+    return {
+      ...out, ok: false, results: [], checked: 0, pending: 0, drafted: 0, sent: 0, needLogin,
+      paused: false, checkedAt: Date.now(), authGen: authGeneration(root),
+      checks: { ...baseChecks, read: false },
+    };
+  }
+  const results = [];
+  let drafted = 0, sent = 0, needLogin = false, paused = false, pauseReason = '', writeOk = null;
+  let needCookie = false;
+  const cap = Math.min(5, Math.max(0, Number(maxNew) || 0));
+  const seen = new Set();
+  const authNow = () => readAuth();
+  try {
+    for (const row of (feed.rows || [])) {
+      if (results.length >= cap || paused || !active()) break;
+      const retry = auto && row.retryId;
+      if (!row.awemeId || !row.text || row.sent || (row.reserved && !retry) || row.isSelf || row.fromMe) continue;
+      if (auto && (!/^[1-9]\d*$/.test(String(row.cid || '')) ||
+        (maxAgeHours && !(Number(row.at) >= Date.now() - maxAgeHours * 3600000)))) continue;
+      const key = String(row.awemeId) + '|cid:' + String(row.cid);
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      let prior = null;
+      if (retry) {
+        prior = douyin.replyList(root, { all: true }).replies.find((d) => d.key === key);
+        if (!prior || prior.id !== retry || prior.status !== 'pending' || !prior.retryLogin ||
+          String(prior.cid || '') !== String(row.cid) || String(prior.awemeId || '') !== String(row.awemeId)) continue;
+        if (auth0 && auth0.present) {
+          const cur = authNow();
+          if (!prior.accountKey || !cur || !cur.known) {
+            results.push({ user: row.user, comment: String(row.text || '').slice(0, 120), draftId: prior.id, reason: 'identity_unknown', retryable: false, error: '待重试草稿缺少账号身份依据或身份未知，留待人工核对' });
+            paused = true; pauseReason = 'identity_unknown';
+            break;
+          }
+          if (prior.accountKey !== cur.key) {
+            results.push({ user: row.user, comment: String(row.text || '').slice(0, 120), draftId: prior.id, reason: 'account_mismatch', retryable: false, error: '账号已切换，旧账号草稿不会发给新账号' });
+            paused = true; pauseReason = 'account_mismatch';
+            break;
+          }
+        }
+      }
+
+      if (auto && pacing && api === douyin && typeof api.gateAction === 'function') {
+        let pace
+        try { pace = await api.gateAction(root, 'comment', { wait: false }) } catch { pace = { ok: false, reason: 'pacing_unavailable', msg: '节奏器不可用，未发送' } }
+        if (!pace.ok) {
+          results.push({ user: row.user, comment: String(row.text || '').slice(0, 120), reply: '', reason: 'rate_limited', stage: 'pacing', retryable: true, error: pace.msg || '现在不是可写时机，未发送' })
+          paused = true; pauseReason = 'rate_limited'
+          break
+        }
+      }
+      let g;
+      if (retry) g = { text: prior.text || row.draftText || '' };
+      else {
+        try { g = await generate(root, { platform: 'douyin', user: row.user, comment: row.text, via }); }
+        catch { g = null; }
+      }
+      const item = { user: row.user, comment: String(row.text || '').slice(0, 120), reply: g && g.text ? g.text : '' };
+      results.push(item);
+      if (!g || !g.text || (auto && g.fallback)) {
+        item.error = '模型不可用'; item.reason = 'model_failed'; item.stage = 'generate'; item.retryable = true;
+        continue;
+      }
+      if (!active()) break;
+
+      // 发送前身份保护（生成之后、写草稿之前）
+      const authBefore = authNow();
+      if (auto && auth0 && auth0.present) {
+        if (!authBefore || !authBefore.present) {
+          item.error = '凭据在生成期间被移除，已暂停本次发送';
+          item.reason = 'credential_changed'; item.stage = 'auth'; item.retryable = false;
+          paused = true; pauseReason = 'credential_changed';
+          break;
+        }
+        if (authBefore.raw !== auth0.raw) {
+          if (!auth0.known || !authBefore.known) {
+            // 没有可靠身份来源：不确认是同一账号，不写草稿也不发送
+            item.error = '凭据在任务中变化，无法确认仍是同一账号，已暂停本次发送';
+            item.reason = 'identity_unknown'; item.stage = 'auth'; item.retryable = false;
+            paused = true; pauseReason = 'identity_unknown';
+            break;
+          }
+          if (auth0.key !== authBefore.key) {
+            item.error = '检测到抖音账号已切换，已停止；旧账号内容不会发给新账号';
+            item.reason = 'account_mismatch'; item.stage = 'auth'; item.retryable = false;
+            paused = true; pauseReason = 'account_mismatch';
+            break;
+          }
+          // 同一账号刷新：暂停本次发送，落草稿并标记下一轮有限恢复
+          const draft = douyin.replyDraft(root, { awemeId: row.awemeId, cid: row.cid, rootId: row.parentId || '', replyToReplyId: row.replyToReplyId || '', source: 'auto', nickname: row.user,
+            comment: row.text, text: g.text, videoUrl: row.videoUrl, accountKey: authBefore.key, accountTag: authBefore.tag });
+          if (!draft.ok || !draft.id) {
+            item.error = '草稿写入失败'; item.reason = 'draft_failed'; item.stage = 'reserve_draft'; item.retryable = false;
+            paused = true; pauseReason = 'draft_failed';
+            break;
+          }
+          douyin.replyUpdate(root, { id: draft.id, retryLogin: true, retryReason: 'credential_refresh' });
+          item.drafted = true; item.draftId = draft.id;
+          item.error = '凭据在生成期间刷新，已暂停本次发送；确认同一账号后下一轮有限恢复';
+          item.reason = 'credential_changed'; item.stage = 'auth'; item.retryable = true;
+          drafted++;
+          douyinWatchAdd(root, { awemeId: row.awemeId });
+          paused = true; pauseReason = 'credential_changed';
+          break;
+        }
+      }
+
+      const existing = douyin.replyList(root, { all: true }).replies.find((d) => d.key === key && (d.status === 'pending' || d.status === 'sent'));
+      if (retry ? !(existing && existing.retryLogin && existing.id === retry && existing.status === 'pending') : existing) continue;
+      const draft = douyin.replyDraft(root, { awemeId: row.awemeId, cid: row.cid, rootId: row.parentId || '', replyToReplyId: row.replyToReplyId || '', source: 'auto', nickname: row.user,
+        comment: row.text, text: g.text, videoUrl: row.videoUrl,
+        accountKey: (authBefore && authBefore.key) || (auth0 && auth0.key) || '',
+        accountTag: (authBefore && authBefore.tag) || (auth0 && auth0.tag) || '' });
+      if (!draft.ok || !draft.id) {
+        item.error = '草稿写入失败'; item.reason = 'draft_failed'; item.stage = 'reserve_draft'; item.retryable = false;
+        paused = true; pauseReason = 'draft_failed';
+        break;
+      }
+      drafted++;
+      item.drafted = true; item.draftId = draft.id;
+      douyinWatchAdd(root, { awemeId: row.awemeId });
+      if (!auto) continue;
+      if (!active()) break;
+
+      // 发送前身份保护（写完草稿之后、真正写请求之前）
+      const authSend = authNow();
+      if (auth0 && auth0.present) {
+        if (!authSend || !authSend.present) {
+          douyin.replyUpdate(root, { id: draft.id, retryLogin: true, retryReason: 'missing_credential' });
+          item.error = '发送前凭据缺失，已留草稿待恢复'; item.reason = 'missing_credential'; item.stage = 'auth'; item.retryable = true;
+          needCookie = true; needLogin = true; paused = true; pauseReason = 'missing_credential';
+          break;
+        }
+        if (authSend.raw !== authBefore.raw) {
+          const same = !!(authBefore && authBefore.known && authSend.known && authBefore.key === authSend.key);
+          if (same) {
+            douyin.replyUpdate(root, { id: draft.id, retryLogin: true, retryReason: 'credential_refresh' });
+            item.error = '发送前凭据刷新，已暂停本次发送，下一轮有限恢复';
+            item.reason = 'credential_changed'; item.stage = 'auth'; item.retryable = true;
+            paused = true; pauseReason = 'credential_changed';
+          } else {
+            const mismatch = !!(authBefore && authBefore.known && authSend.known);
+            item.error = mismatch ? '发送前检测到账号切换，已停止且不会发送' : '发送前身份不明，已停止且不会发送';
+            item.reason = mismatch ? 'account_mismatch' : 'identity_unknown'; item.stage = 'auth'; item.retryable = false;
+            paused = true; pauseReason = item.reason;
+          }
+          break;
+        }
+      }
+
+      // 写入草稿即预留，断线或无回执留给人工核对，不盲重发。
+      let r;
+      // 顶层：cid 本身就是楼根；楼中楼：reply_id 用通知 parent_id，reply_to_reply_id 用新回复 cid。
+      // 缺少 parentId 的旧行仍按顶层处理，兼容原夹具；真实楼中楼通知会带 parentId，不猜其它评论。
+      const destination = row.parentId && row.replyToReplyId ? { replyId: String(row.parentId), replyToReplyId: String(row.replyToReplyId) } : { replyId: String(row.cid) };
+      try { r = await api.publishComment(root, { awemeId: row.awemeId, text: g.text, ...destination }); }
+      catch { r = { ok: false, reason: 'result_unknown', wroteRequest: true, error: '发送结果未知' }; }
+      const rr = r || {};
+      const reason = String(rr.reason || (rr.ok && rr.cid ? 'ok' : (rr.needLogin || rr.needCookie) ? 'not_logged_in' : rr.risk ? 'risk_control' : rr.cooling ? 'rate_limited' : rr.ok ? 'missing_receipt' : 'platform_error'));
+      if (api === douyin && (rr.risk || rr.cooling || ['risk_control', 'rate_limited'].includes(reason))) {
+        try { api.noteCommentRisk(root, { code: rr.httpStatus || rr.statusCode || reason, message: reason, cooldownMs: Math.max(30 * 60 * 1000, Number(rr.waitMs || 0)) }) } catch { /* 冷却落盘失败仍按本次 paused 处理 */ }
+      }
+      if (rr.ok && rr.cid) {
+        item.sent = true; item.cid = String(rr.cid); item.reason = 'ok'; item.stage = rr.stage || 'publish'; item.confirmed = true;
+        writeOk = true;
+        sent++;
+        const upd = douyin.replyUpdate(root, { id: draft.id, status: 'sent', receipt: String(rr.cid) });
+        if (!upd.ok) {
+          item.error = '回执保存失败'; item.reason = 'receipt_save_failed'; item.stage = 'receipt'; item.retryable = false;
+          paused = true; pauseReason = 'receipt_save_failed';
+          break;
+        }
+      } else {
+        writeOk = false;
+        item.error = rr.error || (reason === 'missing_receipt' ? '缺少评论回执' : '未确认发出');
+        item.reason = reason; item.stage = rr.stage || 'publish';
+        item.wroteRequest = rr.wroteRequest === true || reason === 'result_unknown' || reason === 'non_json';
+        item.retryable = rr.retryable === true || ['not_logged_in', 'missing_credential', 'rate_limited', 'risk_control'].includes(reason);
+        const credentialReasons = ['not_logged_in', 'missing_credential', 'ticket_invalid', 'signer_account_mismatch', 'signer_unavailable', 'signer_precheck_failed'];
+        const isAuthReason = credentialReasons.includes(reason) || rr.rejected === true;
+        if (isAuthReason && !rr.cid) {
+          // 明确未登录、票据过期或本地签名预检失败且没有回执：未接受，修复后允许下一轮有限补答一次
+          if(reason==='not_logged_in') rememberRefusal(root,authSend);
+          // A recovery that is itself rejected goes to manual review.
+          douyin.replyUpdate(root, { id: draft.id, retryLogin: !retry, retryReason: reason });
+          if (reason === 'missing_credential') needCookie = true;
+          needLogin = reason==='not_logged_in' || reason==='missing_credential';
+          paused = true; pauseReason = reason;
+          break;
+        }
+        if (reason === 'missing_receipt') {
+          // 平台已接受但缺少回执：保留 pending 预留，不自动重发；本轮继续处理其它评论（与旧行为一致）
+          continue;
+        }
+        // 权限/风控/限流/网络/非JSON/结果未知/回执写失败：留待核对，绝不自动重发，账号级暂停本轮
+        paused = true; pauseReason = reason;
+        break;
+      }
+    }
+  } catch (e) {
+    return {
+      ...mk('platform_error', { stage: 'patrol', accountTag: auth0 ? auth0.tag : '', error: String((e && e.message) || e) }),
+      ok: false, results, checked: (feed.rows || []).length, pending: results.length, drafted, sent,
+      needLogin: needLogin || false, paused: true, reason: 'exception', authGen: authGeneration(root),
+      checks: { ...baseChecks, read: true, write: writeOk },
+    };
+  }
+  try { appendRecord(root, { type: 'comment-watch', platform: 'douyin-patrol', group: String(group), checked: (feed.rows || []).length, drafted, sent, at: Date.now() }); } catch { /* 记录失败不影响结果 */ }
+  const lastAuth = auth0 && auth0.present ? auth0 : (authNow() || auth0);
+  return {
+    ok: true, checked: (feed.rows || []).length, pending: results.length, drafted, sent, results,
+    needLogin: needLogin || false, needCookie: needCookie || false,
+    paused: paused || false, reason: pauseReason || (needLogin ? 'not_logged_in' : ''),
+    accountTag: (lastAuth && lastAuth.tag) || '', checkedAt: Date.now(), authGen: authGeneration(root),
+    checks: { credential: !!lastAuth?.present, selfCheck: null, read: true, write: writeOk, accountTag: (lastAuth && lastAuth.tag) || '' },
+  };
 }
 
 /** 台账读取（面板展示用） */
@@ -697,7 +1078,57 @@ export function repliedStore(root) {
 }
 
 // 设置页只读自检不调用模型，不改已读状态，不落草稿。
-export async function checkAccess(root,id) {
-  const r=id==='bili' ? await publicWorks(root) : await douyin.interactFeed(root,{group:'2',count:5});
-  return {ok:!!r.ok,needLogin:!!(r.needCookie || r.needLogin),count:r.rows?.length||0};
+// v39：自检成功 / 能读互动 / 能发评论三项分开报；读成功不能冒充可写。
+export async function checkAccess(root, id, { api } = {}) {
+  if (id === 'bili') {
+    const r = await publicWorks(root);
+    return { ok: !!r.ok, needLogin: !!(r.needCookie || r.needLogin), count: r.rows?.length || 0, checkedAt: Date.now(), reason: r.reason || (r.ok ? 'ok' : ''), checks: { read: !!r.ok, write: null } };
+  }
+  const dy = api || douyin;
+  let ck = null;
+  try { ck = typeof dy.loadCookie === 'function' ? dy.loadCookie(root) : null; } catch { ck = null; }
+  let ident = { tag: '', known: false };
+  try { ident = (dy.accountIdentityOf || douyin.accountIdentityOf)(ck) || ident; } catch { /* 身份未知 */ }
+  let lastWrite = null;
+  try {
+    const j = JSON.parse(readFileSync(join(root, 'data', 'comment-watch', 'douyin.json'), 'utf8'));
+    if (j && ident.tag && j.accountTag===ident.tag && j.checkedAt>=ck.savedAt && j.checks && typeof j.checks.write === 'boolean') lastWrite = j.checks.write;
+  } catch { /* 还没有巡检记录 */ }
+  const base = {
+    ok: false, needLogin: false, needCookie: false, count: 0, checkedAt: Date.now(),
+    accountTag: ident.tag || '', reason: '', error: '', action: '',
+    checks: { credential: !!ck, selfCheck: null, read: false, write: lastWrite },
+  };
+  if (!ck || !ck.raw) {
+    return { ...base, reason: 'missing_credential', needCookie: true, action: '去账号管理粘贴抖音 Cookie', error: '还没保存抖音 Cookie' };
+  }
+  let selfCheck = null;
+  try {
+    if (typeof dy.status === 'function') {
+      const st = await dy.status(root);
+      if (st && st.ok) selfCheck = st.loggedIn === true ? true : st.loggedIn === false ? false : null;
+    }
+  } catch { selfCheck = null; }
+  let read = null;
+  try {
+    read = typeof dy.interactFeed === 'function'
+      ? await dy.interactFeed(root, { group: '2', count: 5 })
+      : await douyin.interactFeed(root, { group: '2', count: 5 });
+  } catch (e) {
+    read = { ok: false, reason: 'network', error: String((e && e.message) || e) };
+  }
+  const okRead = !!(read && read.ok);
+  const paused=okRead && isRefused(root,{session:sessionTag(ck)});
+  if (paused) lastWrite=false;
+  return {
+    ...base,
+    ok: okRead,
+    needLogin: !!(read && (read.needLogin === true || read.reason === 'not_logged_in')),
+    needCookie: !!(read && (read.needCookie === true || read.reason === 'missing_credential')),
+    count: read && read.rows ? read.rows.length : 0,
+    reason: paused ? 'write_auth_paused' : String((read && read.reason) || (okRead ? 'ok' : 'network')),
+    error: String((read && read.error) || ''),
+    action: paused ? '互动可读，原授权被评论写入接口拒绝，自动写入已暂停。仅更新评论账号授权，不影响创作者投稿。' : String((read && read.action) || ''),
+    checks: { credential: true, selfCheck, read: okRead, write: lastWrite },
+  };
 }

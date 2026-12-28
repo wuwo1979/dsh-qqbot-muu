@@ -29,7 +29,7 @@ const add = (level, id, title, detail) => rows.push({ level, id, title, detail: 
 // 扫它会误报里面的 token 文本，把 CI 卡死。备份/.cache 同理。
 const SKIP_DIRS = new Set(['.git', '.models', 'node_modules', '.pnpm-store', 'out', 'logs', 'secrets', 'archive', '.trae', '.workbuddy', '.venv-draw', '.upload', '.uploads', 'dist-cache', '.tools', 'tmp', '.qqbot', '.cache', '.tmp-img', 'backups'])
 // 允许清单：本机网关 key 文件、文档里的示例、测试夹具、以及"拼出来"的令牌不当作泄漏
-const ALLOW_FILES = [/^services\/gateway\/clients\.json$/, /^docs\//, /\.md$/, /\.(test|spec)\.mjs$/, /^scripts\/(release-all|check-secrets|archive-secrets)\.mjs$/, /^qqbot-mod\/scripts\/(privacy|bili-ops)-test\.mjs$/]
+const ALLOW_FILES = [/^services\/gateway\/clients\.json$/, /^dshqqbot\/douyin-signing-key\.json$/, /^docs\//, /\.md$/, /\.(test|spec)\.mjs$/, /^scripts\/(release-all|check-secrets|archive-secrets)\.mjs$/, /^qqbot-mod\/scripts\/(privacy|bili-ops)-test\.mjs$/]
 const TEXT_EXT = /\.(mjs|js|cjs|ts|json|md|yml|yaml|py|ps1|sh|txt|example|toml)$/i
 
 function walk(dir, depth = 0, out = []) {
@@ -77,8 +77,9 @@ add(hits.length ? 'hard' : 'ok', 'secrets', '源码里没有明文凭证',
 let tracked = ''
 try { tracked = execFileSync('git', ['ls-files'], { cwd: ROOT, encoding: 'utf8', windowsHide: true }) } catch { tracked = '' }
 const suspicious = tracked.split(/\r?\n/).filter(Boolean)
-  // 只看"数据/凭证"类文件；名字里带 token/secret 的脚本不是凭证
-  .filter((f) => /(cookie|credential|\.pem$|\.key$|id_rsa)/i.test(f) || /(^|\/)(token|secret)s?\.(json|txt|env)$/i.test(f))
+  // 只看"数据/凭证"类文件；名字里带 token/secret 的脚本不是凭证。
+  // 运行时签名材料允许留在本机供签名使用，但绝不能随源码/包提交。
+  .filter((f) => /(cookie|credential|signing-key|\.pem$|\.key$|id_rsa)/i.test(f) || /(^|\/)(token|secret)s?\.(json|txt|env)$/i.test(f))
   .filter((f) => !/(example|sample|\.md$)/i.test(f))
 add(suspicious.length ? 'hard' : 'ok', 'git-cred', 'git 没有跟踪凭证文件',
   suspicious.length ? suspicious.slice(0, 10).join('\n') : '已检查 ' + tracked.split(/\r?\n/).filter(Boolean).length + ' 个跟踪文件')

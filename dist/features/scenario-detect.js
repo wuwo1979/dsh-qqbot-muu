@@ -107,7 +107,10 @@ export function collectSessionSignals(agent, { msgLimit = DEFAULT_SIGNAL_WINDOW,
 
 /** 中文二元组（不引分词库；够用的粗粒度「同目标」判据） */
 function bigramsOf(text) {
-    const s = String(text ?? '').replace(/[\s\p{P}\p{S}]+/gu, '');
+    // 场景分类只抽样长文本首尾，避免超长日志生成数十万个二元组和 Set。
+    const raw = String(text ?? '');
+    const sample = raw.length>4096 ? raw.slice(0,2048)+raw.slice(-2048) : raw;
+    const s = sample.replace(/[\s\p{P}\p{S}]+/gu, '');
     const out = new Set();
     for (let i = 0; i + 2 <= s.length; i++)
         out.add(s.slice(i, i + 2));

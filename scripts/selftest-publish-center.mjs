@@ -13,7 +13,7 @@ const modUrl = (rel) => pathToFileURL(join(ROOT, rel)).href
 const PC = await import(modUrl('dshqqbot/.qqbot-extensions/lib/publish-center.mjs'))
 const Ops = await import(modUrl('dshqqbot/.qqbot-extensions/lib/bili-ops.mjs'))
 const Tool = await import(modUrl('dshqqbot/.qqbot-extensions/tools/publish_center.mjs'))
-const { prepareDraft, authorizeSubmit, submitTask, queryTask, resumeTask, inspectCenter, migrateLegacyBili, centerPaths } = PC
+const { prepareDraft, authorizeSubmit, submitTask, queryTask, resumeTask, inspectCenter, migrateLegacyBili, centerPaths, withLock } = PC
 
 const TMP = mkdtempSync(join(tmpdir(), 'qqbot-publish-v24-'))
 let passed = 0
@@ -228,6 +228,60 @@ try {
     let s = await submitTask({ dataRoot: fx.root, taskId: r.task.id, confirm: true, auth: fx.ownerAuth }, fx.deps); assert.equal(s.ok, true, s.error || s.code); assert.equal(fx.douyin.submitCalls, 1); assert.equal(fx.douyin.uploadCalls, 1); assert.equal(s.task.publicVerified, false)
   })
 
+  await t('抖音点击前断线可重新授权，点击后断线只能核对回执', async () => {
+    const fx=fixture('dy-preclick',{douyinAccountId:'40004'})
+    fx.douyin.auto=true
+    await PC.setPublishMode({dataRoot:fx.root,platform:'douyin',mode:'auto_after_authorization',auth:fx.ownerAuth},fx.deps)
+    const r=await prepareDraft(fx.args({platform:'douyin',expectedAccountId:fx.douyin.accountId}),fx.deps)
+    const args={dataRoot:fx.root,taskId:r.task.id,confirm:true,auth:fx.ownerAuth}
+    assert.equal((await queryTask({...args,platform:'bili'},fx.deps)).code,'platform_mismatch')
+    fx.douyin.submitQueue=[{outcome:'definite_failure',beforeClick:true,code:'browser_unreachable'},{outcome:'unknown',code:'network'}]
+    assert.ok((await authorizeSubmit(args,fx.deps)).ok)
+    const first=await submitTask(args,fx.deps)
+    assert.equal(first.zeroSubmit,true)
+    assert.equal(first.task.submitAttempted,false)
+    assert.equal(first.task.submitAttempts,0)
+    assert.ok((await authorizeSubmit(args,fx.deps)).ok)
+    const second=await submitTask(args,fx.deps)
+    assert.equal(second.task.phase,'unknown')
+    fx.douyin.queryResult={ok:false,code:'browser_unreachable',error:'offline'}
+    const failed=await PC.resumeTask(args,fx.deps)
+    assert.equal(failed.recovered,false)
+    assert.equal(failed.nextAction,'query_only')
+    assert.equal(failed.task.lastQueryError.code,'browser_unreachable')
+    assert.equal(failed.task.lastError.code,'network')
+    fx.douyin.queryResult={ok:true,status:'draft'}
+    assert.equal((await queryTask(args,fx.deps)).task.phase,'unknown')
+    assert.equal((await submitTask(args,fx.deps)).zeroSubmit,true)
+    assert.equal(fx.douyin.submitCalls,2)
+  })
+
+  await t('有效授权经只读 status/resume 不被降级，随后仍可一次提交；过期授权不再显示 authorized', async () => {
+    const fx=fixture('dy-auth-not-downgraded',{platform:'douyin',douyinAccountId:'40004'})
+    fx.douyin.prepareResult={ok:true,draftId:'douyin-cdp:fixture',phase:'awaiting_operator_confirmation',draftState:{problems:[]}}
+    const r=await prepareDraft(fx.args({platform:'douyin',expectedAccountId:fx.douyin.accountId}),fx.deps)
+    const a=await authorizeSubmit({dataRoot:fx.root,taskId:r.task.id,confirm:true,auth:fx.ownerAuth},fx.deps)
+    assert.equal(a.ok,true,a.error||a.code); assert.equal(a.task.phase,'authorized')
+    fx.douyin.queryResult={ok:true,status:'awaiting_operator_confirmation',reviewStatus:'awaiting_operator_confirmation',publicVerified:false,evidence:{source:'fixture-publish-page'}}
+    const q=await queryTask({dataRoot:fx.root,taskId:r.task.id},fx.deps)
+    assert.equal(q.ok,true); assert.equal(q.task.phase,'authorized','只读观察到 awaiting 不能清掉刚获得的授权')
+    assert.equal(q.task.authorized,true)
+    const s=await submitTask({dataRoot:fx.root,taskId:r.task.id,confirm:true,auth:fx.ownerAuth},fx.deps)
+    assert.equal(s.ok,true,s.error||s.code); assert.equal(fx.douyin.submitCalls,1)
+    const tf=join(centerPaths(fx.root).tasks,r.task.id+'.json'); const raw=JSON.parse(readFileSync(tf,'utf8')); raw.authorization.expiresAt=Date.now()-1; writeFileSync(tf,JSON.stringify(raw))
+    assert.equal(inspectCenter({dataRoot:fx.root,taskId:r.task.id}).task.authorized,false,'过期授权不能显示为可提交')
+  })
+
+  await t('withLock：同进程仍持有的锁超过 staleMs 不可被第二个调用抢走', async () => {
+    const fx=fixture('lock-lease-owner'); let releaseFirst; let firstEntered=false
+    const first=withLock(fx.root,'same-lease',async()=>{firstEntered=true;await new Promise((done)=>{releaseFirst=done})},{staleMs:50,timeoutMs:1000})
+    while(!firstEntered) await new Promise((done)=>setTimeout(done,5))
+    await new Promise((done)=>setTimeout(done,80))
+    await assert.rejects(withLock(fx.root,'same-lease',async()=>true,{staleMs:50,timeoutMs:120}),{code:'lock_timeout'})
+    releaseFirst(); await first
+    assert.equal(await withLock(fx.root,'same-lease',async()=>true,{staleMs:50,timeoutMs:500}),true)
+  })
+
   await t('抖音平台本人验证：真实点击后需扫码/短信/刷脸→保存待验证且绝不重提；回读真实 ID 后进入审核', async () => {
     const fx = fixture('douyin-verification', { platform: 'douyin', accountId: '30003', douyinAccountId: '40004' }); fx.douyin.auto = true
     await PC.setPublishMode({ dataRoot: fx.root, platform: 'douyin', mode: 'auto_after_authorization', auth: fx.ownerAuth }, fx.deps)
@@ -241,20 +295,81 @@ try {
     const q = await queryTask({ dataRoot: fx.root, taskId: r.task.id }, fx.deps); assert.equal(q.ok, true); assert.equal(q.task.phase, 'reviewing'); assert.equal(q.task.platformId, '7390000000000000001'); assert.equal(q.publicVerified, false); assert.equal(fx.douyin.submitCalls, 1)
   })
 
-  await t('抖音适配器纯逻辑：封面诊断仅警告不阻断；验证类型识别；真实列表映射审核中且不冒充公开', async () => {
+  await t('抖音适配器纯逻辑：未确认封面必阻断；已选封面证据只放行封面预览告警；缺帧不偷换；验证类型与状态映射', async () => {
     const D = await import(modUrl('dshqqbot/.qqbot-extensions/lib/publish-douyin.mjs'))
     assert.equal(typeof D.preflightSubmit, 'function'); assert.equal(typeof D.submit, 'function')
-    assert.deepEqual(D.blockingProblems(['cover_failed', 'title_mismatch', 'cover_not_saved', 'upload_or_transcode_pending']), ['title_mismatch', 'upload_or_transcode_pending'])
+    const coverProblems = ['cover_failed', 'title_mismatch', 'cover_not_saved', 'upload_or_transcode_pending', 'cover_detecting']
+    assert.deepEqual(D.blockingProblems(coverProblems), coverProblems, '没有已选封面证据，任何封面问题都不能静默放行')
+    assert.deepEqual(D.blockingProblems(coverProblems, { saved: false }), coverProblems)
+    assert.deepEqual(D.blockingProblems(coverProblems, { method: 'video_frame', saved: true, verified: false, uiClosed: true }), coverProblems, '弹窗关闭/只点完成不是封面保存证据')
+    assert.deepEqual(D.blockingProblems(coverProblems, { method: 'video_frame', saved: true, verified: true }), ['title_mismatch', 'upload_or_transcode_pending'])
+    const boundEvidence = { method: 'custom', saved: true, verified: true, copyHash: 'copy-a', coverHash: 'cover-a', targetId: 'tab-a', draftId: 'douyin-cdp:tab-a' }
+    const gateBinding = { copyHash: 'copy-a', coverHash: 'cover-a', targetId: 'tab-a', draftId: 'douyin-cdp:tab-a' }
+    assert.ok(!D.blockingProblems(coverProblems, boundEvidence, gateBinding).includes('cover_not_saved'))
+    for (const changed of [{ ...gateBinding, copyHash: 'copy-b' }, { ...gateBinding, coverHash: 'cover-b' }, { ...gateBinding, targetId: 'tab-b' }, { ...gateBinding, draftId: 'douyin-cdp:tab-b' }]) {
+      assert.ok(D.blockingProblems(coverProblems, boundEvidence, changed).includes('cover_not_saved'), '旧版本/旧标签的封面证据不能放行：' + JSON.stringify(changed))
+    }
+    assert.equal(D.chooseVideoFrame([{ i: 0 }, { i: 1 }], 1).chosen.i, 1)
+    assert.equal(D.chooseVideoFrame([{ i: 0 }, { i: 1 }], 9).code, 'video_frame_not_found', '请求帧缺失时不能偷偷选别的帧')
+    assert.equal(D.chooseVideoFrame([{ i: 0 }, { i: 1 }], -1).code, 'invalid_frame_index')
+    assert.equal(D.isUnownedPublishPage({ pageKind:'publish' }, {}, { uploadVideo:true }), true, '新任务无 draftId 不能接管别人的编辑页')
+    assert.equal(D.isUnownedPublishPage({ pageKind:'publish' }, { draftId:'douyin-cdp:mine' }, { uploadVideo:true }), false)
+    assert.equal(D.isUnownedPublishPage({ pageKind:'publish' }, { submitIntent:{token:'once'} }, { uploadVideo:true }), false)
     assert.equal(D.verificationKind('为确保是本人操作抖音账号，请输入当前手机号收到的短信验证码'), 'sms')
     assert.equal(D.verificationKind('身份验证 为保障账号安全，请使用「抖音 APP」扫码验证，以确保为本人操作'), 'qr')
     const task = { createdAt: 1798291350870, copy: { title: '小肥鱼 0.1.37 冒泡了：陪伴不止一种样子' } }
     assert.equal(D.resolvePlatformWork(task, { aweme_list: [{ aweme_id: '1', item_title: '别稿', create_time: 1798293258 }] }), null)
     const item = { aweme_id: '7723610673397189924', item_title: task.copy.title, create_time: 1798293258, duration: 61152, status_value: 102, status: { is_private: false, self_see: false, reviewed: false, in_reviewing: false }, video: { cover: { uri: 'tos-cn-i-dy/frame' } } }
+    const other={...item,aweme_id:'7723610673397189925',create_time:item.create_time+1}
+    const bound={...task,platformId:item.aweme_id}
+    assert.equal(D.resolvePlatformWork(bound,{aweme_list:[other]}),null)
+    assert.equal(D.resolvePlatformWork(bound,{aweme_list:[other,item]}).platformId,item.aweme_id)
+    assert.equal(D.resolvePlatformWork(task,{aweme_list:[other,item]}).code,'work_ambiguous')
     let w = D.resolvePlatformWork(task, { aweme_list: [item] }, '小肥鱼 0.1.37 冒泡了：陪伴不止一种样子 审核中')
     assert.equal(w.status, 'reviewing'); assert.equal(w.publicVerified, false); assert.equal(w.platformId, item.aweme_id); assert.equal(w.reviewStatus, '审核中'); assert.equal(w.durationSec, 61.152)
     w = D.resolvePlatformWork(task, { aweme_list: [item] }, '已发布')
     assert.equal(w.status, 'public'); assert.equal(w.publicVerified, true)
     assert.equal(D.resolvePlatformWork(task, { aweme_list: [{ ...item, status_value: 102 }] }, '审核不通过').status, 'rejected')
+  })
+
+  await t('抖音回执回读不覆盖已保存的封面/文案证据；模型也能看到 adapterData.coverEvidence', async () => {
+    const fx = fixture('dy-evidence-preserve', { platform: 'douyin', douyinAccountId: '40004' })
+    const evidence = { method: 'video_frame', saved: false, uiClosed: true, frameIndex: 1, verified: false, warning: 'frame_selected_but_private_cover_preview_pending', at: 123 }
+    fx.douyin.prepareResult = {
+      ok: true, draftId: 'douyin-cdp:fixture-draft', phase: 'awaiting_operator_confirmation',
+      draftState: { problems: ['cover_not_saved', 'cover_detecting'], coverEvidence: evidence, readyForPublish: true },
+      adapterData: { targetId: 'fixture-draft', cdpUrl: 'http://127.0.0.1:7777', coverEvidence: evidence },
+    }
+    const r = await prepareDraft(fx.args({ platform: 'douyin', expectedAccountId: fx.douyin.accountId }), fx.deps)
+    assert.equal(r.ok, true); assert.equal(r.task.phase, 'awaiting_operator_confirmation'); assert.equal(r.task.adapterData.coverEvidence.saved, false)
+    fx.douyin.queryResult = { ok: true, status: 'reviewing', reviewStatus: '审核中', publicVerified: false, platformId: '7390000000000000001', url: 'https://fixture.invalid/video', coverUri: 'tos-cn-i-dy/final-cover', evidence: { source: 'fixture-work-list' } }
+    const q = await queryTask({ dataRoot: fx.root, taskId: r.task.id }, fx.deps)
+    assert.equal(q.ok, true); assert.equal(q.task.phase, 'reviewing'); assert.equal(q.task.adapterData.coverEvidence.uiClosed, true)
+    assert.deepEqual(q.task.draftState.problems, ['cover_not_saved', 'cover_detecting'], '管理页回执不能覆盖发布草稿的封面证据')
+    assert.equal(q.task.draftState.coverEvidence.method, 'video_frame')
+    assert.equal(q.task.coverUri, 'tos-cn-i-dy/final-cover', '平台最终作品记录的封面引用要单独落账，不能拿它冒充已核对选定图')
+  })
+
+  await t('抖音新封面版本清除旧证据；授权后替换封面文件不得上传或提交', async () => {
+    const fx = fixture('dy-cover-evidence-binding', { platform: 'douyin', douyinAccountId: '40004' })
+    fx.douyin.prepareResult = { ok: true, draftId: 'douyin-cdp:fixture', phase: 'awaiting_operator_confirmation', draftState: { problems: ['cover_not_saved'], coverEvidence: { method: 'custom', saved: true, verified: true } }, adapterData: { coverEvidence: { method: 'custom', saved: true, verified: true } } }
+    const r = await prepareDraft(fx.args({ platform: 'douyin', expectedAccountId: fx.douyin.accountId }), fx.deps)
+    assert.equal(r.ok, true); assert.equal(r.task.adapterData.coverEvidence.saved, true)
+    const otherCover = join(fx.dir, 'next-cover.png'); writeFileSync(otherCover, 'different-cover')
+    fx.douyin.prepareResult = { ok: true, phase: 'prepared', draftState: { problems: ['cover_not_saved'] } }
+    const r2 = await prepareDraft(fx.args({ platform: 'douyin', cover: otherCover, expectedAccountId: fx.douyin.accountId }), fx.deps)
+    assert.equal(r2.ok, true); assert.notEqual(r2.task.copyHash, r.task.copyHash)
+    assert.equal(r2.task.adapterData.coverEvidence, undefined, '换封面版本后旧 saved/verified 证据必须清除')
+    assert.equal(r2.task.phase, 'prepared')
+
+    const fx2 = fixture('dy-cover-file-swap', { platform: 'douyin', douyinAccountId: '40004' })
+    fx2.douyin.prepareResult = { ok: true, draftId: 'douyin-cdp:fixture', phase: 'awaiting_operator_confirmation', draftState: { problems: [] } }
+    const p = await prepareDraft(fx2.args({ platform: 'douyin', expectedAccountId: fx2.douyin.accountId }), fx2.deps)
+    const au = await authorizeSubmit({ dataRoot: fx2.root, taskId: p.task.id, confirm: true, auth: fx2.ownerAuth }, fx2.deps); assert.equal(au.ok, true, au.error || au.code)
+    writeFileSync(fx2.cover, 'cover-was-swapped-after-authorization')
+    const s = await submitTask({ dataRoot: fx2.root, taskId: p.task.id, confirm: true, auth: fx2.ownerAuth }, fx2.deps)
+    assert.equal(s.ok, false); assert.equal(s.code, 'cover_changed'); assert.equal(s.zeroSubmit, true)
+    assert.equal(fx2.douyin.uploadCalls, 0); assert.equal(fx2.douyin.submitCalls, 0)
   })
 
   await t('登录失效→login_required；控件映射/标题正文写入失败/上传转码中/封面检测中/封面失败/人工确认都不得报已就绪或公开', async () => {

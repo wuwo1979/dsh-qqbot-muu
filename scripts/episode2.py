@@ -13,7 +13,7 @@
      sidechain ducking），不再各脚本里写死数字。
 
 用法：
-  python scripts/episode2.py --story config/episodes/xiaolan-intro-v2.json --only all --force all
+  python scripts/episode2.py --story config/episodes/xiaolan-intro-v2.json --only all
   python scripts/episode2.py --story ... --only images --force images     # 只重出图
   python scripts/episode2.py --story ... --dry-run                        # 只打印最终提示词 + 文案
 产物：out/episodes/<slug>/{prompts,frames,voices,clips,md}/ + final.mp4 + report.json
@@ -23,6 +23,7 @@ import json
 import os
 import re
 import subprocess
+import shutil
 import sys
 import time
 import urllib.request
@@ -55,7 +56,7 @@ ROOT = _resolve_root()
 SCRIPTS = os.path.join(ROOT, "scripts")
 PY = sys.executable
 FFMPEG = os.environ.get("FFMPEG") or os.path.join(ROOT, "bin", "ffmpeg", "ffmpeg.exe")
-FFPROBE = FFMPEG.replace("ffmpeg.exe", "ffprobe.exe")
+FFPROBE = os.environ.get("FFPROBE") or str(Path(FFMPEG).with_name("ffprobe" + Path(FFMPEG).suffix))
 LOCALAI = os.environ.get("LOCALAI_URL", "http://127.0.0.1:8188")
 MIX_CFG = os.path.join(ROOT, "config", "mix-profiles.json")
 SHARED = os.path.join(ROOT, "out", "episodes", "_shared")
@@ -293,16 +294,16 @@ def step_refs(story, work, recipe, force=False, timeout=1800, dry=False):
     if not rel:
         return {"skipped": "story 没配 character_ref"}
     dst = ref_path_of(story, work)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
     sheet = (story.get("character_sheet_prompt") or "").strip()
     prompt = ". ".join([p.strip().rstrip(".") for p in
                         [recipe["suffix"], story.get("character") or "", sheet, story.get("extra") or ""]
                         if p and p.strip()]) + "."
-    with open(os.path.join(os.path.dirname(dst), "character.prompt.txt"), "w", encoding="utf-8") as f:
-        f.write(prompt + "\n")
     if dry:
         log("refs: %s" % prompt[:120] + "...")
         return {"dry": True, "path": dst, "prompt": prompt}
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(os.path.join(os.path.dirname(dst), "character.prompt.txt"), "w", encoding="utf-8") as f:
+        f.write(prompt + "\n")
     if os.path.exists(dst) and not force:
         log("角色设定图已存在，跳过：%s" % dst)
         return {"path": dst, "cached": True, "prompt": prompt}
@@ -344,6 +345,25 @@ def gen_size(story):
     return 1216, 832
 
 
+def install_image(candidate, dst, key):
+    # Preserve untracked artwork (old projects and manually retouched frames).
+    if os.path.isfile(dst):
+        previous = media.file_hash(dst)
+        try:
+            tracked = json.loads(Path(dst + ".cache.json").read_text("utf8"))["sha256"] == previous
+        except (OSError, ValueError, KeyError, TypeError):
+            tracked = False
+        if not tracked:
+            backup = Path(dst).parent.parent / "previous-frames" / previous / Path(dst).name
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            if not backup.exists():
+                shutil.copyfile(dst, backup)
+            if media.file_hash(backup) != previous:
+                raise RuntimeError("旧图备份校验失败，保留原图")
+    os.replace(candidate, dst)
+    media.remember(dst, key)
+
+
 def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
     """逐镜出图：有角色的镜走 kontext（参考图锁角色），场景镜走 t2i。
 
@@ -353,8 +373,9 @@ def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
     """
     fdir = os.path.join(work, "frames")
     pdir = os.path.join(work, "prompts")
-    os.makedirs(fdir, exist_ok=True)
-    os.makedirs(pdir, exist_ok=True)
+    if not dry:
+        os.makedirs(fdir, exist_ok=True)
+        os.makedirs(pdir, exist_ok=True)
     ref = ref_path_of(story, work)
     model_fg = story.get("model") or (recipe.get("params") or {}).get("model") or "kontext"
     model_bg = story.get("model_bg") or "krea"
@@ -365,20 +386,15 @@ def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
     for s in story["shots"]:
         mode = shot_mode(story, s, ref, assume_ref=dry)
         prompt = build_prompt(story, s, recipe, mode)
+        if dry:
+            out.append({"id": s["id"], "mode": mode, "prompt": prompt})
+            continue
         # 可审计：每镜最终提示词落盘（含配方句 + 走的模式）
         with open(os.path.join(pdir, "shot-%s.txt" % s["id"]), "w", encoding="utf-8") as f:
             f.write("# mode=%s model=%s ref=%s\n" % (mode, model_fg if mode == "kontext" else model_bg,
                                                      os.path.relpath(ref, work) if mode == "kontext" else "-"))
             f.write(prompt + "\n")
-        if dry:
-            out.append({"id": s["id"], "mode": mode, "prompt": prompt})
-            log("prompt %s [%s]: %s" % (s["id"], mode, prompt[:90] + "..."))
-            continue
         dst = os.path.join(fdir, "shot-%s.png" % s["id"])
-        if os.path.exists(dst) and not force:
-            out.append({"id": s["id"], "path": dst, "cached": True, "mode": mode})
-            log("image %s 已存在，跳过" % s["id"])
-            continue
         if mode == "kontext":
             model, steps = model_fg, (story.get("steps") or 20)
             guidance = story.get("guidance") or 2.5
@@ -399,8 +415,19 @@ def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
             args += ["--timeout", str(img_timeout)]
         # 2026-12-26: krea2 在 2080Ti 上单张可能超过 gen-image 默认 600s；
         # 内层等待与外层子进程超时统一由 image_timeout 决定，外层留 180s 收尾余量。
-        r = run_json(args, max(timeout, img_timeout + 180))
-        ok = bool(r.get("json") and r["json"].get("ok"))
+        key = media.signature(["image-v1", mode, prompt, model, steps, guidance, s["seed"],
+                               (gw, gh, negative) if mode != "kontext" else None],
+                              [ref] if mode == "kontext" else [])
+        if not force and media.current(dst, key):
+            out.append({"id": s["id"], "path": dst, "cached": True, "mode": mode})
+            continue
+        with tempfile.TemporaryDirectory(dir=fdir) as temp:
+            candidate = os.path.join(temp, os.path.basename(dst))
+            args[args.index("-o") + 1] = candidate
+            r = run_json(args, max(timeout, img_timeout + 180))
+            ok = bool(r.get("json") and r["json"].get("ok") and os.path.isfile(candidate) and os.path.getsize(candidate))
+            if ok:
+                install_image(candidate, dst, key)
         out.append({"id": s["id"], "path": dst, "ok": ok, "mode": mode, "prompt": prompt,
                     "params": {"model": model, "steps": steps, "guidance": guidance,
                                "w": gw, "h": gh, "seed": s["seed"],
@@ -415,7 +442,7 @@ def step_images(story, work, recipe, force=False, timeout=1800, dry=False):
                    r.get("stdout_tail"), r.get("stderr_tail")))
     # 出图后立刻量配色：不给「看着差不多」留模糊空间（按镜各自的 palette 判）
     if not dry and out:
-        story_copy = os.path.join(work, "story.json")
+        story_copy = os.path.join(work, "working-story.json")
         args = [PY, "-u", os.path.join(SCRIPTS, "palette-check.py"),
                 "--frames", fdir, "--json", os.path.join(work, "palette.json")]
         if os.path.exists(story_copy):
@@ -433,17 +460,22 @@ def step_enhance(story, work, force=False):
     for s in story["shots"]:
         src = os.path.join(edir, "shot-%s.png" % s["id"])
         dst = os.path.join(edir, "shot-%s.enhanced.png" % s["id"])
-        if os.path.exists(dst) and not force:
+        key = media.signature(["enhance-v1", "anime", 2], [src])
+        if not force and media.current(dst, key):
             out.append({"id": s["id"], "path": dst, "cached": True})
             log("enhance %s 已存在，跳过" % s["id"])
             continue
-        r = run_json([PY, "-u", os.path.join(SCRIPTS, "media-enhance.py"), "image",
-                      "-i", src, "-o", dst, "--preset", "anime", "--scale", "2", "--json"], 600)
-        j = r.get("json") or {}
+        with tempfile.TemporaryDirectory(dir=edir) as temp:
+            candidate = os.path.join(temp, os.path.basename(dst))
+            r = run_json([PY, "-u", os.path.join(SCRIPTS, "media-enhance.py"), "image",
+                          "-i", src, "-o", candidate, "--preset", "anime", "--scale", "2", "--json"], 600)
+            j = r.get("json") or {}
+            if j.get("ok") and os.path.isfile(candidate) and os.path.getsize(candidate):
+                install_image(candidate, dst, key)
+            else:
+                raise RuntimeError("增强失败 shot=%s，已保留原输出" % s["id"])
         out.append({"id": s["id"], "path": dst, "ok": bool(j.get("ok")), "call": r})
         log("enhance %s -> %s" % (s["id"], "ok" if j.get("ok") else "FAIL"))
-        if not j.get("ok"):
-            raise RuntimeError("增强失败 shot=%s" % s["id"])
     return out
 
 
@@ -456,6 +488,10 @@ def step_tts(story, work, force=False, *, audit_only=False):
     voice = "zh_female"
     ref, ref_text = ensure_shared_ref(story, work, voice)
     checker = media.voice_checker(ROOT,story,ref,log)
+    strict = bool(story.get("voice_strict_review"))
+    if strict and not callable(getattr(checker, "cohesion", None)):
+        raise RuntimeError("严格审听需要参考音和片内一致性检查，当前检查器不可用")
+    threshold, target, tries = media.voice_policy(story, bool(checker))
     reference = media.file_hash(ref)
     if story.get("voice_ref_sha256",reference).lower() != reference.lower():
         raise RuntimeError("本片指定的旁白参考音指纹不匹配")
@@ -481,11 +517,9 @@ def step_tts(story, work, force=False, *, audit_only=False):
             body.update(params)
             if media.file_hash(ref) != reference:
                 raise RuntimeError("参考音在合成过程中发生变化，请从 tts 重新开始")
-            key = media.signature(["voice-v4-normalized", reference, body, bool(checker), story.get("voice_min_similarity",0.55)])
-            threshold = float(story.get("voice_min_similarity",0.55))
-            # 旧缓存只有在文本、参考音、参数、文件内容一致且能重新实测时才复用。
-            legacy = media.signature(["voice-v3", reference, body, True, story.get("voice_min_similarity",0.55)])
-            if not force and (media.current(dst, key) or (checker and media.current(dst, legacy))):
+            keys = media.voice_cache_keys(story, reference, body, bool(checker))
+            key = keys[0]
+            if not force and any(media.current(dst, candidate) for candidate in keys):
                 score = checker.score(Path(dst)) if checker else None
                 if not checker or score >= threshold:
                     s_lines.append({"i": i, "path": dst, "dur": round(probe_dur(dst), 2),
@@ -497,6 +531,7 @@ def step_tts(story, work, force=False, *, audit_only=False):
             with tempfile.TemporaryDirectory(dir=vdir) as temp:
                 src, normalized = Path(temp)/"take.wav", Path(temp)/"normalized.wav"
                 j = {}
+                take_stats = {}
                 def normalized_take(*args, **kwargs):
                     nonlocal j
                     src.write_bytes(http_post(*args, **kwargs))
@@ -506,11 +541,15 @@ def step_tts(story, work, force=False, *, audit_only=False):
                     j = r.get("json") or {}
                     if not j.get("ok") or probe_dur(str(normalized)) <= 0:
                         raise RuntimeError("配音归一失败 %s-%02d: %s" % (s["id"], i, j.get("error")))
+                    take_stats[args[1]['seed']] = j
                     return normalized.read_bytes()
-                _,score,used_seed = media.take_voice(normalized_take,body,checker,story,vdir,
+                chosen,score,used_seed = media.take_voice(normalized_take,body,checker,story,vdir,
                                                       "镜头 %s 第 %d 句" % (s["id"],i),log)
                 if media.file_hash(ref) != reference:
                     raise RuntimeError("参考音已变化")
+                # The best take can precede the last attempt. Commit its actual bytes and metadata.
+                normalized.write_bytes(chosen)
+                j = take_stats[used_seed]
                 os.replace(normalized,dst)
             media.remember(dst, key, reference=reference, seed=used_seed, similarity=score)
             s_lines.append({"i": i, "path": dst, "dur": round(probe_dur(dst), 2),
@@ -518,10 +557,27 @@ def step_tts(story, work, force=False, *, audit_only=False):
                             "loudness": [j.get("loudness_before"), j.get("loudness_after")]})
             log("tts %s-%02d -> %.2fs" % (s["id"], i, probe_dur(dst)))
         out.append({"id": s["id"], "lines": s_lines})
-    audit = {"reference":reference,"checked":bool(checker),"lines":[
+    audit = {"reference":reference,"checked":bool(checker),
+        "policy":{"minimum":threshold,"target":target,"attempts":tries,"strict":strict},"lines":[
         {"file":os.path.basename(x["path"]),"score":x["similarity"]} for shot in out for x in shot["lines"]]}
+    if checker and hasattr(checker,'cohesion'):
+        paths = [x["path"] for shot in out for x in shot["lines"]]
+        scores = checker.cohesion(paths)
+        review = []
+        for idx, row in enumerate(audit["lines"]):
+            similarity = scores[idx] if idx < len(scores) else None
+            row["cohesion"] = similarity
+            consistent = (not strict) if similarity is None else similarity >= 0.65
+            if not (row["score"] >= 0.60 and consistent):
+                review.append(row["file"])
+        audit["review"] = review
+        if review:
+            log("建议复听音色差异较大的句子 " + ", ".join(review))
     Path(work,"voice-audit.json").write_text(json.dumps(audit,indent=2),"utf8")
+    if story.get("voice_strict_review") and (not checker or audit.get("review")):
+        raise RuntimeError("音色待复核，见 voice-audit.json。请复听后调整对应台词或重录")
     return out, ref
+
 
 
 def step_clips(story, work, force=False):
@@ -533,6 +589,11 @@ def step_clips(story, work, force=False):
     out = []
     for s in story["shots"]:
         img = os.path.join(work, "frames", "shot-%s.enhanced.png" % s["id"])
+        source = os.path.join(work, "frames", "shot-%s.png" % s["id"])
+        if os.path.isfile(source) and os.path.isfile(img + ".cache.json"):
+            enhance_key = media.signature(["enhance-v1", "anime", 2], [source])
+            if not media.current(img, enhance_key):
+                raise RuntimeError("镜头 %s 增强图已过期，请先运行 enhance" % s["id"])
         n = len(s.get("lines") or [1])
         line_paths = [os.path.join(vdir, "line-%s-%02d.wav" % (s["id"], i)) for i in range(1, n + 1)]
         durs = [probe_dur(p) if os.path.exists(p) else 0.0 for p in line_paths]
@@ -540,16 +601,23 @@ def step_clips(story, work, force=False):
         dur = round(adur + 0.7, 2) if adur > 0 else float(s.get("dur") or 5.0)
         frames = int(round(dur * fps))
         dst = os.path.join(cdir, "clip-%s.mp4" % s["id"])
-        meta = {"id": s["id"], "dur": dur, "lines": [round(d, 2) for d in durs]}
+        meta = {"id": s["id"], "frames": frames, "dur": frames / fps, "lines": durs}
         if any(d <= 0 for d in durs):
             raise RuntimeError("配音缺失，请先运行 tts")
         key = media.signature(["motion-v2", w, h, fps, frames, s.get("motion","in")], [img]+line_paths)
         if not force and media.current(dst, key):
-            out.append(dict(meta, path=dst, cached=True))
-            log("clip %s 已存在（%.2fs），跳过" % (s["id"], dur))
-            continue
+            try:
+                verify_master(dst, story, frames)
+            except (ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+                log(f"clip {s['id']} 旧缓存时序失效，重新合成：{exc}")
+            else:
+                out.append(dict(meta, path=dst, cached=True))
+                log("clip %s 已核验（%.2fs），跳过" % (s["id"], frames / fps))
+                continue
+        dur = frames / fps
         # 画面
-        r = media.render(FFMPEG, img, dst, s.get("motion","in"), frames, w, h, fps)
+        video = os.path.join(cdir, "video-%s.mp4" % s["id"])
+        media.render(FFMPEG, img, video, s.get("motion","in"), frames, w, h, fps)
         # 音轨：逐句拼接，句间 250ms 静音，尾部补到整镜
         parts, delays = [], []
         t = 0.0
@@ -559,8 +627,8 @@ def step_clips(story, work, force=False):
             delays.append(int(round(t * 1000)))
             t += d + (0.25 if i < n - 1 else 0.0)
         if len(parts) == 1:
-            af = "aresample=48000,adelay=%d|%d,apad=whole_dur=%.2f" % (delays[0], delays[0], dur)
-            args = [FFMPEG, "-y", "-i", parts[0], "-af", af, "-t", "%.2f" % dur,
+            af = "aresample=48000,adelay=%d|%d,apad=whole_dur=%.8f" % (delays[0], delays[0], dur)
+            args = [FFMPEG, "-y", "-i", parts[0], "-af", af, "-t", "%.8f" % dur,
                     "-ar", "48000", "-ac", "2"]
             padwav = os.path.join(cdir, "voice-%s-pad.wav" % s["id"])
             args += [padwav]
@@ -573,18 +641,20 @@ def step_clips(story, work, force=False):
                          for i in range(len(parts)))
             fc += "".join("[a%d]" % i for i in range(len(parts)))
             fc += "amix=inputs=%d:duration=longest:normalize=0[am];" % len(parts)
-            fc += "[am]apad=whole_dur=%.2f[a]" % dur
+            fc += "[am]apad=whole_dur=%.8f[a]" % dur
             padwav = os.path.join(cdir, "voice-%s-pad.wav" % s["id"])
             r2 = run([FFMPEG, "-y"] + ins + ["-filter_complex", fc, "-map", "[a]",
-                     "-t", "%.2f" % dur, "-ar", "48000", "-ac", "2", padwav], 300)
+                     "-t", "%.8f" % dur, "-ar", "48000", "-ac", "2", padwav], 300)
         if r2["rc"] != 0:
             raise RuntimeError("音轨垫底失败 %s: %s" % (s["id"], r2["stderr_tail"]))
         mix = os.path.join(cdir, "clip-%s-av.mp4" % s["id"])
-        r3 = run([FFMPEG, "-y", "-i", dst, "-i", padwav, "-c:v", "copy",
-                  "-c:a", "aac", "-b:a", "192k", "-shortest", mix], 600)
+        r3 = run([FFMPEG, "-y", "-i", video, "-i", padwav, "-c:v", "copy",
+                  "-c:a", "aac", "-b:a", "192k", mix], 600)
         if r3["rc"] != 0:
             raise RuntimeError("合流失败 %s: %s" % (s["id"], r3["stderr_tail"]))
+        verify_master(mix, story, frames)
         os.replace(mix, dst)
+        os.remove(video)
         media.remember(dst,key)
         out.append(dict(meta, path=dst, cached=False, call=r3))
         log("clip %s -> %.2fs（%d 句）" % (s["id"], dur, n))
@@ -592,25 +662,29 @@ def step_clips(story, work, force=False):
 
 
 def ass_time(t):
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = t % 60
-    return "%d:%02d:%05.2f" % (h, m, s)
+    minutes, cs = divmod(max(0, round(t * 100)), 6000)
+    hours, minutes = divmod(minutes, 60)
+    return "%d:%02d:%02d.%02d" % (hours, minutes, cs // 100, cs % 100)
 
 
 def write_ass(story, work, clips):
-    lines, t = [], 0.0
+    lines, frame = [], 0
+    fps = story["fps"]
+    if len(clips) != len(story["shots"]):
+        raise ValueError("镜头与字幕数量不符")
     for s, c in zip(story["shots"], clips):
-        d = float(c.get("dur") or 5.0)
-        durs = c.get("lines") or [d]
-        n = len(durs)
-        tt = t + 0.22
-        for i, text in enumerate(s.get("lines") or [s.get("line") or ""]):
-            seg = float(durs[i]) if i < len(durs) else max(0.8, d / max(1, n))
-            end = min(t + d - 0.12, tt + seg + (0.18 if i < n - 1 else 0))
-            lines.append("Dialogue: 0,%s,%s,CN,,0,0,0,,%s" % (ass_time(tt), ass_time(end), text))
-            tt += seg + 0.25
-        t += d
+        start = frame / fps
+        frame += c["frames"]
+        texts = s.get("lines") or [s.get("line") or ""]
+        if c["id"] != s["id"] or len(texts) != len(c["lines"]):
+            raise ValueError("镜头顺序或配音句数不符")
+        elapsed = 0.0
+        for i, (text, seg) in enumerate(zip(texts, c["lines"])):
+            tt = start + round(elapsed, 3)
+            end = min(frame / fps, tt + seg + 0.12)
+            literal = " ".join(text.split()).translate(str.maketrans({"\\": "＼", "{": "｛", "}": "｝"}))
+            lines.append("Dialogue: 0,%s,%s,CN,,0,0,0,,%s" % (ass_time(tt), ass_time(end), literal))
+            elapsed += seg + 0.25
     head = """[Script Info]
 ScriptType: v4.00+
 PlayResX: %d
@@ -628,7 +702,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path = os.path.join(work, "subs.ass")
     with open(path, "w", encoding="utf-8") as f:
         f.write(head + "\n".join(lines) + "\n")
-    return path, round(t, 2)
+    return path, frame / fps
 
 
 def step_final(story, work, clips, mix, force=False, bgm=""):
@@ -639,76 +713,90 @@ def step_final(story, work, clips, mix, force=False, bgm=""):
         if story.get("bgm_enabled", True) and cand and os.path.exists(cand):
             bgm_path = cand
             break
-    final_key = media.signature(["final-v2",story,mix,[(c["id"],c["dur"],c.get("lines")) for c in clips]],
-                                [c["path"] for c in clips]+([bgm_path] if bgm_path else []))
-    if not force and media.current(final,final_key):
-        log("final 已存在，跳过（要重做加 --force final）")
-        return {"path": final, "cached": True, "dur": round(probe_dur(final), 2)}
-    lst = os.path.join(work, "concat.txt")
-    with open(lst, "w", encoding="utf-8") as f:
-        for c in clips:
-            f.write("file '%s'\n" % c["path"].replace("\\", "/"))
-    merged = os.path.join(work, "merged.mp4")
-    r = run([FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", merged], 900)
-    if r["rc"] != 0:
-        raise RuntimeError("拼接失败: %s" % r["stderr_tail"])
-    ass, total = write_ass(story, work, clips)
-    v = float(mix["vocal"]["target_lufs"])
-    tp = float(mix["vocal"]["true_peak"])
-    lra = float(mix["vocal"].get("lra") or 11)
-    music_lufs = float(mix["music"]["target_lufs"])
-    duck = float(mix["music"].get("ducking_ratio") or 3.0)
-    fade_out = max(0.0, total - float(mix["master"].get("fade_out_s") or 0.8))
-    vf = "ass=subs.ass,fade=t=in:st=0:d=%.2f,fade=t=out:st=%.2f:d=%.2f" % (
-        float(mix["master"].get("fade_in_s") or 0.6), fade_out,
-        float(mix["master"].get("fade_out_s") or 0.8))
+    final_key = media.signature(["final-v3", story, mix, [(c["id"], c["frames"], c["lines"]) for c in clips]],
+                                [c["path"] for c in clips] + ([bgm_path] if bgm_path else []))
+    fps = story["fps"]
+    frames = sum(c["frames"] for c in clips)
+    total = frames / fps
+    if not force and media.current(final, final_key):
+        checks = verify_master(final, story, frames)
+        if not os.path.isfile(os.path.join(work, "subs.ass")):
+            write_ass(story, work, clips)
+        return {"path": final, "cached": True, **checks}
+
+    # Build the video and audio clocks independently from frame/sample counts.
+    # MP4 container duration includes padding from each AAC encoder.
+    inputs, graph, video, audio = [], [], [], []
+    samples = elapsed = 0
+    for i, clip in enumerate(clips):
+        inputs += ["-threads", "1", "-i", os.path.abspath(clip["path"])]
+        elapsed += clip["frames"]
+        end = round(elapsed * 48000 / fps)
+        count = end - samples
+        samples = end
+        graph += [f"[{i}:v]setpts=PTS-STARTPTS[v{i}]",
+                  f"[{i}:a]aresample=48000,apad=whole_len={count},atrim=end_sample={count},asetpts=N/SR/TB[a{i}]"]
+        video.append(f"[v{i}]")
+        audio.append(f"[a{i}]")
+    graph += ["".join(video) + f"concat=n={len(clips)}:v=1:a=0[picture]",
+              "".join(audio) + f"concat=n={len(clips)}:v=0:a=1[speech]"]
+    master = mix["master"]
+    fade_in = min(total, float(master.get("fade_in_s", 0.6)))
+    fade_out = min(total, float(master.get("fade_out_s", 0.8)))
+    vf = [f"setpts=N/({fps}*TB)"]
+    if fade_in > 0:
+        vf.append(f"fade=t=in:st=0:d={fade_in}")
+    if fade_out > 0:
+        vf.append(f"fade=t=out:st={total-fade_out}:d={fade_out}")
+    # Burn text after fades so the first spoken line is readable immediately.
+    graph.append("[picture]" + ",".join(vf + ["ass=subs.ass"]) + "[v]")
+    vocal = mix["vocal"]
+    norm = "loudnorm=I=%.1f:TP=%.1f:LRA=%.1f" % (vocal["target_lufs"], vocal["true_peak"], vocal.get("lra") or 11)
+    rate = int(master.get("sample_rate") or 48000)
     if bgm_path:
-        # 人声归一 → BGM 先归一（两遍先扫一遍还是单遍？这里用 loudnorm 单遍，误差 <1dB）
-        # → sidechaincompress 让 BGM 在人声出现时自动压低 duck dB → 限幅收尾
-        fc = ("[0:v]%s[v];" % vf
-              + "[0:a]aresample=48000,highpass=f=%d,loudnorm=I=%.1f:TP=%.1f:LRA=%.0f[vo];"
-                % (int(mix["vocal"].get("eq_highpass_hz") or 80), v, tp, lra)
-              + "[1:a]aresample=48000,loudnorm=I=%.1f:TP=-3:LRA=8,volume=%.1fdB[bgm];"
-                % (music_lufs, float(mix["music"].get("gain_db") or 0))
-              + "[bgm][vo]sidechaincompress=threshold=0.03:ratio=%.1f:attack=%d:release=%d[bgmd];"
-                % (duck, int(mix["music"].get("ducking_attack_ms") or 30),
-                   int(mix["music"].get("ducking_release_ms") or 350))
-              + "[vo][bgmd]amix=inputs=2:duration=first:normalize=0,"
-                "loudnorm=I=%.1f:TP=%.1f:LRA=%.0f[a]" % (v, tp, lra))
-        args = [FFMPEG, "-y", "-i", merged, "-stream_loop", "-1", "-i", bgm_path,
-                "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", "%.2f" % total,
-                "-c:v", "libx264", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", str(mix["master"].get("sample_rate") or 48000),
-                "-movflags", "+faststart", final]
-        r2 = run(args, 1800, cwd=work)
-        # sidechaincompress 在这台 ffmpeg 上若不可用，退回普通垫底
-        if r2["rc"] != 0:
-            log("sidechain 失败，退回普通垫底: %s" % r2["stderr_tail"][-1:])
-            fc2 = ("[0:v]%s[v];" % vf
-                   + "[0:a]aresample=48000,loudnorm=I=%.1f:TP=%.1f:LRA=%.0f[vo];" % (v, tp, lra)
-                   + "[1:a]aresample=48000,loudnorm=I=%.1f:TP=-3:LRA=8[bg];" % music_lufs
-                   + "[vo][bg]amix=inputs=2:duration=first:normalize=0,"
-                     "loudnorm=I=%.1f:TP=%.1f:LRA=%.0f[a]" % (v, tp, lra))
-            args = [FFMPEG, "-y", "-i", merged, "-stream_loop", "-1", "-i", bgm_path,
-                    "-filter_complex", fc2, "-map", "[v]", "-map", "[a]", "-t", "%.2f" % total,
-                    "-c:v", "libx264", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k",
-                    "-ar", str(mix["master"].get("sample_rate") or 48000),
-                    "-movflags", "+faststart", final]
-            r2 = run(args, 1800, cwd=work)
-    else:
-        args = [FFMPEG, "-y", "-i", merged, "-vf", vf,
-                "-af", "loudnorm=I=%.1f:TP=%.1f:LRA=%.0f" % (v, tp, lra),
-                "-c:v", "libx264", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k",
-                "-ar", str(mix["master"].get("sample_rate") or 48000),
-                "-movflags", "+faststart", final]
-        r2 = run(args, 1800, cwd=work)
-    if r2["rc"] != 0:
-        raise RuntimeError("终混失败: %s" % r2["stderr_tail"])
-    media.remember(final,final_key)
-    return {"path": final, "cached": False, "dur": round(probe_dur(final), 2),
-            "subs_seconds": total, "bgm": bgm_path, "mix": mix, "call": r2}
+        music = mix["music"]
+        inputs += ["-stream_loop", "-1", "-i", os.path.abspath(bgm_path)]
+        graph += [
+            f"[speech]highpass=f={int(vocal.get('eq_highpass_hz') or 80)},{norm},aresample=48000,asplit=2[vo][key]",
+            f"[{len(clips)}:a]atrim=duration={total},loudnorm=I={float(music['target_lufs'])}:TP=-3:LRA=8,"
+            f"aresample=48000,volume={float(music.get('gain_db') or 0)}dB[bg]",
+            "[bg][key]sidechaincompress=threshold=0.03:ratio=%.2f:attack=%d:release=%d[ducked]" %
+            (music.get("ducking_ratio") or 3, music.get("ducking_attack_ms") or 30, music.get("ducking_release_ms") or 350),
+            "[vo][ducked]amix=inputs=2:duration=first:normalize=0[mixed]"]
+    graph.append(("[mixed]" if bgm_path else "[speech]") + norm + f",aresample={rate}[a]")
+    with tempfile.TemporaryDirectory(dir=work) as stage:
+        ass, _ = write_ass(story, stage, clips)
+        candidate = os.path.abspath(os.path.join(stage, "final.mp4"))
+        args = [FFMPEG, "-y", "-filter_complex_threads", "2", *inputs, "-filter_complex", ";".join(graph),
+                "-map", "[v]", "-map", "[a]", "-r", str(fps), "-t", str(total),
+                "-c:v", "libx264", "-threads", "4", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ar", str(rate), "-movflags", "+faststart", candidate]
+        result = run(args, 1800, cwd=stage)
+        if result["rc"]:
+            raise RuntimeError("终混失败，旧成片保留: %s" % result["stderr_tail"])
+        checks = verify_master(candidate, story, frames)
+        os.replace(candidate, final)
+        os.replace(ass, os.path.join(work, "subs.ass"))
+    media.remember(final, final_key, **checks)
+    return {"path": final, "cached": False, **checks, "subs_seconds": total,
+            "bgm": bgm_path, "mix": mix, "call": result}
+
+
+def verify_master(path, story, frames):
+    cmd = [FFPROBE, "-v", "error", "-show_entries",
+           "stream=codec_type,start_time,duration,nb_frames,width,height,avg_frame_rate", "-of", "json", path]
+    probe = subprocess.run(cmd, capture_output=True, timeout=90, check=True, creationflags=CREATE_NO_WINDOW)
+    streams = json.loads(probe.stdout)["streams"]
+    video, = [s for s in streams if s["codec_type"] == "video"]
+    audio, = [s for s in streams if s["codec_type"] == "audio"]
+    fps = story["fps"]
+    start = abs(float(video["start_time"]) - float(audio["start_time"]))
+    dur = float(video["duration"])
+    drift = abs(dur - float(audio["duration"]))
+    if (int(video["nb_frames"]) != frames or (video["width"], video["height"]) != (story["width"], story["height"])
+            or abs(dur - frames/fps) > 0.001 or max(start, drift) > 1/fps):
+        raise RuntimeError(f"成片校验失败，实测 {video['nb_frames']}/{frames} 帧，起点差 {start:.4f}s，时长差 {drift:.4f}s")
+    return dict(frames=frames, dur=dur, av_start_ms=round(start*1000, 2), av_duration_ms=round(drift*1000, 2))
 
 
 def main(argv=None):
@@ -724,17 +812,14 @@ def main(argv=None):
     with open(a.story, "r", encoding="utf-8") as f:
         story = json.load(f)
     recipe = load_recipe(story.get("style") or "lineart-anime-orig")
+    if not re.fullmatch(r"[\w-][\w.-]*", story["slug"]) or story["slug"].endswith("."):
+        ap.error("slug 必须是单层作品名")
     work = os.path.join(ROOT, "out", "episodes", story["slug"])
-    os.makedirs(work, exist_ok=True)
     todo = [x.strip() for x in a.only.split(",") if x.strip()]
     if "all" in todo:
         todo = ["lint", "refs", "images", "enhance", "tts", "clips", "final"]
     frc = [x.strip() for x in (a.force or "").split(",") if x.strip()]
     mix = load_mix("video")
-
-    # 分镜是唯一真源：往产物目录拷一份，以后只看产物目录就能重跑，不依赖 config/
-    with open(os.path.join(work, "story.json"), "w", encoding="utf-8") as f:
-        json.dump(story, f, ensure_ascii=False, indent=2)
 
     # 文案闸门：lint 不过就不出图（出图 25 分钟，文案 30 秒就能改完）
     lint = None
@@ -750,11 +835,26 @@ def main(argv=None):
             % (lint.get("total_chars", 0), lint.get("est_seconds", 0), lint.get("target_seconds") or "未设"))
 
     if a.dry_run:
-        step_refs(story, work, recipe, dry=True)
-        step_images(story, work, recipe, dry=True)
+        refs = step_refs(story, work, recipe, dry=True)
+        prompts = step_images(story, work, recipe, dry=True)
         print(json.dumps({"ok": True, "dry": True, "shots": len(story["shots"]),
+                          "refs": refs, "prompts": prompts,
                           "style": recipe["name"], "mix": mix}, ensure_ascii=False, indent=2))
         return 0
+
+    if set(todo) == {"lint"}:
+        print(json.dumps(lint, ensure_ascii=False))
+        return 0
+    if not todo or set(todo) - {"lint", "refs", "images", "enhance", "tts", "clips", "final"}:
+        ap.error("无效的 --only 步骤")
+    import episode_library as library
+    folder = Path(work)
+    master = folder / "final.mp4"
+    if master.exists() and library.protected(Path(ROOT), master):
+        print(json.dumps({"ok": False, "stage": "protected", "error": "该母版已有投稿记录或归档，请复制稿件并更换 slug 后修改"}, ensure_ascii=False))
+        return 3
+    folder.mkdir(parents=True, exist_ok=True)
+    library.save(folder / "working-story.json", story)
 
     report = {"ok": True, "slug": story["slug"], "title": story["title"], "style": recipe["name"],
               "work": work, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -809,8 +909,7 @@ def main(argv=None):
         report["ok"] = False
         report["error"] = "%s: %s" % (type(e).__name__, e)
         report["seconds_total"] = round(time.time() - t_all, 1)
-        with open(os.path.join(work, "report.json"), "w", encoding="utf-8") as f:
-            json.dump(report, f, ensure_ascii=False, indent=2)
+        library.save(folder / "failed-report.json", report)
         print(json.dumps({"ok": False, "error": report["error"], "work": work}, ensure_ascii=False))
         return 4
     finally:
@@ -828,11 +927,15 @@ def main(argv=None):
     report["seconds_total"] = round(time.time() - t_all, 1)
     fin = report["steps"].get("final") or {}
     report["final"] = fin.get("path", "")
-    with open(os.path.join(work, "report.json"), "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
+    if fin:
+        report["binding"] = {"master": media.file_hash(master), "story": media.signature(story)}
+    if fin or not master.exists():
+        library.save(folder / "story.json", story)
+    report_path = folder / ("report.json" if fin or not master.exists() else "partial-report.json")
+    library.save(report_path, report)
     print(json.dumps({"ok": True, "slug": story["slug"], "final": fin.get("path", ""),
                       "duration": fin.get("dur"), "work": work,
-                      "report": os.path.join(work, "report.json"),
+                      "report": str(report_path),
                       "seconds_total": report["seconds_total"]}, ensure_ascii=False))
     return 0
 

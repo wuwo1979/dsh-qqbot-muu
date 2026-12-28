@@ -156,7 +156,35 @@ function pidAlive(pid) {
 }
 
 function readJson(file) {
-  try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
+  try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } catch { return null }
+}
+
+export function readPublishConfig(dataRoot, opts = {}) {
+  const value = readJson(centerPaths(dataRoot,opts).config)
+  return value && typeof value==='object' && !Array.isArray(value) ? value : {}
+}
+
+/**
+ * 持久专窗的调试端口由 Chrome 每次启动随机分配；绑定成功后写回运行时配置，
+ * 后续 status/resume 才能直接找到同一份持久登录。只更新连接字段，保留发布模式等设置。
+ */
+export async function rememberDouyinBinding(dataRoot, binding = {}, opts = {}) {
+  const cdpUrl = String(binding.cdpUrl || '').replace(/\/+$/, '')
+  const targetId = String(binding.targetId || '')
+  if (!dataRoot || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(cdpUrl) || !targetId) return false
+  try {
+    return await withLock(dataRoot, 'center:store', async () => {
+      const paths = centerPaths(dataRoot, opts)
+      const cfg = readJson(paths.config) || {}
+      const prev = cfg.douyin || {}
+      if (prev.cdpUrl === cdpUrl && prev.targetId === targetId) return true
+      atomicWriteJson(paths.config, {
+        ...cfg,
+        douyin: { ...prev, cdpUrl, targetId, bindingUpdatedAt: Date.now() },
+      })
+      return true
+    }, { timeoutMs: Math.max(3000, Number(opts.timeoutMs || 10000)) })
+  } catch { return false }
 }
 
 export function normalizePublishMode(value) {
@@ -172,7 +200,7 @@ export function normalizePublishMode(value) {
 /** 读取运营者在运行时配置里选择的抖音提交模式；文件可改，不是硬编码能力。 */
 export function publishModeFor(dataRoot, platform = 'douyin', opts = {}) {
   if (platform !== 'douyin') return { platform, mode: 'automatic', modeLabel: '平台自动提交', configured: false, source: 'capability', supportedModes: PUBLISH_MODES, labels: PUBLISH_MODE_LABEL }
-  const cfg = readJson(centerPaths(dataRoot, opts).config) || {}
+  const cfg = readPublishConfig(dataRoot, opts)
   const douyin = cfg.douyin || {}
   const raw = douyin.publishMode ?? douyin.mode ?? cfg.publishModes?.douyin ?? cfg.douyinPublishMode ?? ''
   const mode = normalizePublishMode(raw) || DEFAULT_DOUYIN_MODE
@@ -221,9 +249,12 @@ export async function withLock(dataRoot, key, fn, opts = {}) {
       try { mtime = statSync(file).mtimeMs } catch { /* 锁已消失 */ }
       const age = Date.now() - (Number(old?.at) || mtime || 0)
       const dead = old && old.pid !== process.pid && !pidAlive(old.pid)
-      if (old && ((dead && age > 150) || age > staleMs) && !ACTIVE_LEASES.has(token)) {
-        try { unlinkSync(file) } catch { /* 别的进程先清掉了 */ }
-        continue
+      if (old && ((dead && age > 150) || age > staleMs) && !ACTIVE_LEASES.has(old.token)) {
+        // 回收前再核对仍是同一把锁；同进程仍持有的 lease 绝不因超时而回收。
+        try {
+          const again = JSON.parse(readFileSync(file, 'utf8'))
+          if (again?.token === old.token) { unlinkSync(file); continue }
+        } catch { /* 别人已释放，重新竞争 */ }
       }
       if (Date.now() - start >= timeoutMs) {
         throw new PublishError('lock_timeout', '同一作品正被另一个进程处理，请稍后重试', { key: String(key) })
@@ -259,8 +290,8 @@ function publicTask(t) {
     copyHash: t.copyHash, copy: t.copy,
     phase: t.phase, phaseLabel: PHASE_LABEL[t.phase] || t.phase,
     draftId: t.draftId || '', platformId: t.platformId || '', url: t.url || '',
-    reviewStatus: t.reviewStatus || '', publicVerified: t.phase === PHASE.PUBLIC && t.publicVerified === true,
-    authorized: !!t.authorization && !t.authorization.revokedAt,
+    reviewStatus: t.reviewStatus || '', coverUri: t.coverUri || '', publicVerified: t.phase === PHASE.PUBLIC && t.publicVerified === true,
+    authorized: !!t.authorization && !t.authorization.revokedAt && Number(t.authorization.expiresAt || 0) > Date.now(),
     authorizationRef: t.authorization?.ref || '',
     publishMode: t.publishMode || t.authorization?.mode || '',
     verificationRequired: t.phase === PHASE.AWAITING_PLATFORM_VERIFICATION,
@@ -268,6 +299,7 @@ function publicTask(t) {
     uploadAttempts: Number(t.uploadAttempts || 0),
     createdAt: t.createdAt, updatedAt: t.updatedAt,
     submittedAt: t.submittedAt || 0, publicAt: t.publicAt || 0,
+    lastQueryError: t.lastQueryError || null,
     lastError: t.lastError ? { code: t.lastError.code || '', message: String(t.lastError.message || '').slice(0, 400) } : null,
     evidence: t.evidence || [], legacy: t.legacy || null,
     adapterData: t.adapterData || {},
@@ -406,7 +438,9 @@ export async function resolveAdapter(platform, deps = {}) {
 }
 
 function adapterCtx(dataRoot, platform, deps = {}) {
-  return { dataRoot, root: centerRoot(dataRoot), platform, deps, options: { ...(deps.options?.[platform] || {}) }, now: Date.now() }
+  const dy = platform==='douyin' ? readPublishConfig(dataRoot,deps.opts).douyin : null
+  const binding = dy ? {cdpUrl:dy.cdpUrl,targetId:dy.targetId} : {}
+  return { dataRoot, root: centerRoot(dataRoot), platform, deps, options: { ...binding, ...(deps.options?.[platform] || {}) }, now: Date.now() }
 }
 
 /** ffprobe 读取精确时长/画面/音轨；不信任旧任务 durationSec。 */
@@ -433,10 +467,10 @@ export function probeMedia(file, opts = {}) {
   }
 }
 
-async function computeAccount(ctx, adapter, args) {
+async function computeAccount(ctx, adapter, args, task = null) {
   if (typeof adapter.account !== 'function') return { ok: false, code: 'capability_missing', error: '当前平台没有账号核验能力' }
   let a
-  try { a = await adapter.account(ctx) } catch (e) { const x = normalizeError(e); return { ok: false, code: x.code, error: x.message } }
+  try { a = await adapter.account(ctx,{task,args}) } catch (e) { const x = normalizeError(e); return { ok: false, code: x.code, error: x.message } }
   if (!a || !a.ok) return { ok: false, code: a?.code || (a?.needLogin ? 'login_required' : 'account_unavailable'), error: a?.error || '无法核验当前登录账号', needLogin: !!a?.needLogin }
   const accountId = String(a.accountId || '').trim()
   if (!accountId) return { ok: false, code: 'account_unverified', error: '平台没有返回可核验的创作者账号 ID' }
@@ -488,6 +522,19 @@ export async function prepareDraft(args = {}, deps = {}) {
     const coverHash = (deps.hashFile ? await deps.hashFile(cover) : sha256File(cover)).toUpperCase()
     if (Array.isArray(deps.masterHashes) && !deps.masterHashes.includes(masterHash)) return { ok: false, code: 'master_hash_mismatch', error: '母版哈希不在本次允许列表' }
     if (Array.isArray(deps.coverHashes) && deps.coverHashes.length && !deps.coverHashes.includes(coverHash)) return { ok: false, code: 'cover_hash_mismatch', error: '封面哈希不在本次允许列表' }
+    if (platform==='douyin' && args.dedicatedWindow===true && args.uploadVideo===true) {
+      const user=operatorOf(args.auth)
+      if(!user.ok)return {ok:false,code:'not_authorized',error:'专窗仅允许运营者使用'}
+      if(!args.expectedAccountId)return {ok:false,code:'expected_account_required',error:'专窗需要明确预期账号'}
+      const existing=readJson(taskFile(dataRoot,opts,'pub_'+idempotencyFor(platform,String(args.expectedAccountId),masterHash).slice(0,16)))
+      if(existing?.submitIntent||existing?.platformId||existing?.draftId)
+        return resultFor(existing,{ok:false,code:'existing_task',error:'已有稿件或回执，请先查询原任务，未新建窗口'})
+      const {dedicatedBinding}=await import('./douyin-creator-window.mjs')
+      const binding=await dedicatedBinding({upload:true})
+      args={...args,...binding}
+      Object.assign(ctx.options,binding)
+      await rememberDouyinBinding(dataRoot,binding,opts)
+    }
     const acct = await computeAccount(ctx, adapter, args)
     if (!acct.ok) return { ok: false, code: acct.code, error: acct.error, needLogin: !!acct.needLogin }
     const expected = String(args.expectedAccountId || args.expectedAccount || '').trim()
@@ -575,6 +622,8 @@ export async function prepareDraft(args = {}, deps = {}) {
       } else if (!sameCopy) {
         task.copyHash = cpHash; task.copy = copy
         task.authorization = null; task.uploadArtifact = null
+        if (task.adapterData) delete task.adapterData.coverEvidence
+        task.draftState = null
         if (!ACTIVE_AFTER_INTENT.has(task.phase)) task.phase = PHASE.PREPARED
         task.lastError = null
         addEvent(task, task.phase, '文案/封面版本变更；旧授权失效')
@@ -628,6 +677,14 @@ export async function prepareDraft(args = {}, deps = {}) {
           return resultFor(fresh,{ok:false,code:'stale_prepare',error:'草稿状态已变化，忽略过期结果'})
         if (!pr || pr.ok === false) {
           fresh.lastError = { code: pr?.code || 'draft_prepare_failed', message: String(pr?.error || '平台侧草稿未准备好').slice(0, 400) }
+          if (fresh.platform === 'douyin' && pr?.coverEvidence) {
+            // 新一次封面尝试失败必须覆盖旧证据，不能让上一个版本的放行凭据残留。
+            fresh.adapterData = { ...(fresh.adapterData || {}), coverEvidence: pr.coverEvidence }
+            if (fresh.draftState) fresh.draftState.coverEvidence = pr.coverEvidence
+          } else if (fresh.platform === 'douyin') {
+            if (fresh.adapterData) delete fresh.adapterData.coverEvidence
+            if (fresh.draftState) delete fresh.draftState.coverEvidence
+          }
           fresh.updatedAt = Date.now(); atomicWriteJson(tf, fresh)
           const m2 = readJson(mf); if (m2) { syncTarget(m2, fresh); m2.updatedAt = Date.now(); atomicWriteJson(mf, m2) }
           return { ok: false, code: fresh.lastError.code, error: fresh.lastError.message, task: publicTask(fresh), phase: fresh.phase }
@@ -643,6 +700,12 @@ export async function prepareDraft(args = {}, deps = {}) {
             else if (pr.phase === PHASE.AWAITING_OPERATOR_CONFIRMATION) nextPhase = PHASE.AWAITING_OPERATOR_CONFIRMATION
           }
           fresh.phase = nextPhase
+        }
+        if (fresh.platform === 'douyin') {
+          // 每次新的平台核对都刷新封面证据；本次没有重新确认就清掉旧凭据。
+          const nextCover = pr.adapterData?.coverEvidence || pr.draftState?.coverEvidence || null
+          if (fresh.adapterData) delete fresh.adapterData.coverEvidence
+          if (nextCover) fresh.adapterData = { ...(fresh.adapterData || {}), coverEvidence: nextCover }
         }
         if (pr.draftState) fresh.draftState = pr.draftState
         if (pr.adapterData) fresh.adapterData = { ...(fresh.adapterData || {}), ...pr.adapterData }
@@ -771,7 +834,10 @@ export async function submitTask(args = {}, deps = {}) {
     if (!manifest.assets?.masterPath || !existsSync(manifest.assets.masterPath)) return resultFor(t, { ok: false, code: 'master_missing', error: '母版已不存在' })
     const liveHash = (deps.hashFile ? await deps.hashFile(manifest.assets.masterPath) : sha256File(manifest.assets.masterPath)).toUpperCase()
     if (liveHash !== t.masterHash) return resultFor(t, { ok: false, code: 'master_changed', error: '母版内容与批准时不一致，旧批准已失效', zeroSubmit: true })
-    const acct = await computeAccount(ctx, adapter, args)
+    if (!manifest.assets?.coverPath || !existsSync(manifest.assets.coverPath)) return resultFor(t, { ok: false, code: 'cover_missing', error: '批准时绑定的封面文件已不存在，旧批准已失效', zeroSubmit: true })
+    const liveCover = (deps.hashFile ? await deps.hashFile(manifest.assets.coverPath) : sha256File(manifest.assets.coverPath)).toUpperCase()
+    if (!manifest.coverHash || liveCover !== String(manifest.coverHash).toUpperCase()) return resultFor(t, { ok: false, code: 'cover_changed', error: '封面内容与批准时不一致，旧批准已失效', zeroSubmit: true })
+    const acct = await computeAccount(ctx, adapter, args, t)
     if (!acct.ok) return resultFor(t, { ok: false, code: acct.code, error: acct.error, zeroSubmit: true })
     if (accountRefOf(t.platform, acct.accountId) !== t.accountRef) return resultFor(t, { ok: false, code: 'account_mismatch', error: '当前登录账号与任务绑定账号不一致', zeroSubmit: true })
 
@@ -850,12 +916,23 @@ export async function submitTask(args = {}, deps = {}) {
     const outcome = String(sr.outcome || '').toLowerCase()
     t = await withLock(dataRoot, 'task:' + taskId, async () => {
       const cur = readJson(tf); const now = Date.now(); cur.updatedAt = now
-      if (outcome === 'accepted') {
+      // A concurrent receipt or a newer intent always wins over a late adapter response.
+      if (cur.submitIntent?.token !== intent.token || cur.platformId || cur.publicVerified) return cur
+      if (cur.platform==='douyin' && sr.beforeClick===true && outcome==='definite_failure' &&
+          cur.phase===PHASE.SUBMITTING && cur.submitAttempts===1) {
+        cur.submitIntent=null
+        cur.submitAttempts=0
+        cur.authorization=null
+        cur.phase=PHASE.AWAITING_OPERATOR_CONFIRMATION
+        cur.reviewStatus='not_clicked'
+        cur.lastError={code:sr.code||'preclick_failed',message:String(sr.error||'点击前已停止，请重新核验草稿').slice(0,400)}
+      } else if (outcome === 'accepted') {
         cur.phase = PHASE.SUBMITTED; cur.submittedAt = Number(sr.submittedAt || now)
         cur.platformId = String(sr.platformId || cur.platformId || '')
         cur.url = String(sr.url || cur.url || '')
         if (sr.aid) cur.adapterData = { ...(cur.adapterData || {}), aid: sr.aid }
         cur.reviewStatus = String(sr.reviewStatus || 'submitted')
+        if (sr.coverUri) cur.coverUri = String(sr.coverUri).slice(0, 160)
         cur.publicVerified = false
         cur.lastError = null
       } else if (outcome === 'verification_required') {
@@ -878,6 +955,8 @@ export async function submitTask(args = {}, deps = {}) {
       appendAudit(dataRoot, opts, { type: 'submit_result', taskId, platform: cur.platform, phase: cur.phase, platformId: cur.platformId || '' })
       return cur
     })
+    if (t.platform==='douyin' && !t.submitIntent && t.reviewStatus==='not_clicked')
+      return resultFor(t,{ok:false,zeroSubmit:true,code:t.lastError.code,error:t.lastError.message})
     if (outcome === 'accepted') return resultFor(t, { ok: true, accepted: true, msg: '平台已接收提交，正在审核；目前不算公开成功，需继续回读' })
     if (outcome === 'verification_required') return resultFor(t, { ok: false, code: t.lastError?.code || 'platform_verification_required', error: t.lastError?.message || '平台要求本人验证；完成验证后只查询，不要重复提交', requiresOperator: true, verificationRequired: true, verification: sr.verification || null })
     if (outcome === 'rejected' || outcome === 'definite_failure') return resultFor(t, { ok: false, code: t.lastError?.code || 'submit_rejected', error: t.lastError?.message || '平台拒绝提交' })
@@ -904,16 +983,32 @@ export async function queryTask(args = {}, deps = {}) {
   const opts = deps.opts || {}
   const tf = taskFile(dataRoot, opts, taskId)
   try {
-    const adapter = await resolveAdapter(args.platform || readJson(tf)?.platform || 'bili', deps)
     const before = readJson(tf)
     if (!before) return { ok: false, code: 'task_not_found', error: '找不到发布任务' }
+    if (args.platform && args.platform!==before.platform) return {ok:false,code:'platform_mismatch',error:'平台与原任务不一致'}
+    const adapter = await resolveAdapter(before.platform, deps)
     const ctx = adapterCtx(dataRoot, before.platform, deps)
     let q
     try { q = await adapter.query(ctx, { task: before, args }) } catch (e) { const x = normalizeError(e); q = { ok: false, code: x.code, error: x.message } }
+    // 专窗重启后端口和 target 都会变，但登录仍保存在同一个持久 profile。
+    // 只对已有提交记录/未知结果的任务自愈并重开专窗去“读作品列表”；草稿绝不借此改绑。
+    const recoverable = ['browser_unreachable','browser_endpoint_not_configured','target_not_found','target_not_bound','browser_disconnected']
+    if (before.platform === 'douyin' && !deps.adapters?.[before.platform] && !q?.ok && recoverable.includes(String(q?.code || '')) &&
+        (before.submitIntent || before.platformId || Number(before.submitAttempts || 0) > 0)) {
+      try {
+        const { dedicatedBinding } = await import('./douyin-creator-window.mjs')
+        const binding = await dedicatedBinding({ upload: false })
+        await rememberDouyinBinding(dataRoot, binding, opts)
+        const reboundTask = { ...before, adapterData: { ...(before.adapterData || {}), ...binding } }
+        q = await adapter.query({ ...ctx, options: { ...ctx.options, ...binding } }, { task: reboundTask, args: { ...args, ...binding } })
+      } catch (e) { const x = normalizeError(e); q = { ok: false, code: x.code, error: x.message } }
+    }
     if (!q || q.ok === false) {
       const cur = await withLock(dataRoot, 'task:' + taskId, async () => {
         const c = readJson(tf); if (!c) return null
-        c.lastError = { code: q?.code || 'query_failed', message: String(q?.error || '平台状态查询失败').slice(0, 400) }; c.updatedAt = Date.now()
+        c.lastQueryError = { code: q?.code || 'query_failed', message: String(q?.error || '平台状态查询失败').slice(0, 400), at: Date.now() }
+        if (!c.submitIntent && !c.lastError) c.lastError = c.lastQueryError
+        c.updatedAt = Date.now()
         atomicWriteJson(tf, c); return c
       })
       return resultFor(cur, { ok: false, code: q?.code || 'query_failed', error: q?.error || '平台状态查询失败' })
@@ -935,10 +1030,20 @@ export async function queryTask(args = {}, deps = {}) {
       else if (status === 'not_submitted' || status === 'draft') next = hadIntent ? c.phase : (c.phase === PHASE.AWAITING_OPERATOR_CONFIRMATION ? c.phase : (c.uploadArtifact ? PHASE.UPLOADED : PHASE.PREPARED))
       else if (status === 'not_found' || status === 'unknown') next = hadIntent ? (c.phase === PHASE.AWAITING_PLATFORM_VERIFICATION ? c.phase : PHASE.UNKNOWN) : c.phase
       else if (q.phase && PHASE_LABEL[q.phase]) next = q.phase
+      // Draft DOM is not a receipt and must never demote a clicked task to a fresh draft.
+      const weakRead = c.platform==='douyin' && hadIntent && ['awaiting_operator_confirmation','uploading','uploaded','not_submitted','draft','not_found','unknown'].includes(status)
+      if (weakRead) {
+        next = c.platformId || c.phase===PHASE.AWAITING_PLATFORM_VERIFICATION ? c.phase : PHASE.UNKNOWN
+      }
+      // 只读草稿页仍是 awaiting/uploaded，不能把尚在有效期内的 AUTHORIZED 降级；
+      // 否则授权记录还在、submitTask 却以 not_authorized_or_ready 拒绝。
+      if (!hadIntent && c.phase === PHASE.AUTHORIZED && c.authorization && !c.authorization.revokedAt && Number(c.authorization.expiresAt || 0) > now &&
+          [PHASE.PREPARED, PHASE.UPLOADED, PHASE.UPLOADING, PHASE.UPLOAD_FAILED, PHASE.AWAITING_OPERATOR_CONFIRMATION].includes(next)) next = PHASE.AUTHORIZED
       if (next) c.phase = next
       c.platformId = String(q.platformId || c.platformId || '')
       c.url = String(q.url || c.url || '')
-      c.reviewStatus = String(q.reviewStatus || (status === 'public' ? 'public' : status === 'not_found' ? c.reviewStatus : status || c.reviewStatus) || '')
+      if (!weakRead) c.reviewStatus = String(q.reviewStatus || (status === 'public' ? 'public' : status === 'not_found' ? c.reviewStatus : status || c.reviewStatus) || '')
+      if (q.coverUri) c.coverUri = String(q.coverUri).slice(0, 160)
       if (c.phase === PHASE.PUBLIC && q.publicVerified === true) { c.publicVerified = true; if (!c.publicAt) c.publicAt = Number(q.at || now) }
       if (c.phase !== PHASE.PUBLIC) c.publicVerified = false
       if (q.draftState) c.draftState = q.draftState
@@ -954,9 +1059,11 @@ export async function queryTask(args = {}, deps = {}) {
         c.submittedAt = c.submittedAt || confirmedAt
         addEvent(c, 'platform_receipt_recovered', '平台已有真实作品记录，补记提交回执并阻止重投：' + c.platformId)
       }
-      const ev = { at: now, kind: 'status-readback', source: String(q.evidence?.source || adapter.id || before.platform), status, reviewStatus: c.reviewStatus || '', platformId: c.platformId || '', title: q.title ? String(q.title).slice(0, 120) : undefined, durationSec: q.durationSec ? Number(q.durationSec) : undefined, publicVerified: c.publicVerified === true }
+      const ev = { at: now, kind: 'status-readback', source: String(q.evidence?.source || adapter.id || before.platform), status, reviewStatus: c.reviewStatus || '', platformId: c.platformId || '', coverUri: c.coverUri || undefined, title: q.title ? String(q.title).slice(0, 120) : undefined, durationSec: q.durationSec ? Number(q.durationSec) : undefined, publicVerified: c.publicVerified === true }
       c.evidence = (c.evidence || []).concat(ev).slice(-20)
-      c.lastError = null; c.updatedAt = now
+      c.lastQueryError = null
+      if (!weakRead) c.lastError = null
+      c.updatedAt = now
       addEvent(c, c.phase, '平台回读：' + status + (c.platformId ? ' · ' + c.platformId : ''))
       atomicWriteJson(tf, c)
       const m = readJson(manifestFile(dataRoot, opts, c.masterHash)); if (m) { syncTarget(m, c); m.updatedAt = now; atomicWriteJson(manifestFile(dataRoot, opts, c.masterHash), m) }
@@ -977,7 +1084,7 @@ export async function resumeTask(args = {}, deps = {}) {
     if (q.task) {
       const t = q.task
       const action = t.phase === PHASE.PUBLIC ? 'done' : t.phase === PHASE.AWAITING_PLATFORM_VERIFICATION ? 'complete_platform_verification_then_query' : t.phase === PHASE.AWAITING_OPERATOR_CONFIRMATION || t.phase === PHASE.PREPARED || t.phase === PHASE.UPLOADED || t.phase === PHASE.AUTHORIZED || t.phase === PHASE.UPLOAD_FAILED ? 'open_bound_draft_or_authorize' : t.phase === PHASE.SUBMITTING || t.phase === PHASE.UNKNOWN || t.phase === PHASE.SUBMITTED || t.phase === PHASE.REVIEWING ? 'query_only' : 'inspect_failure'
-      return { ...q, recovered: true, nextAction: action }
+      return { ...q, recovered: q.ok===true, nextAction: t.platform==='douyin' && t.submitAttempted && !t.platformId && !t.verificationRequired ? 'query_only' : action }
     }
     return q
   }

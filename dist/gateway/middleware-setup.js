@@ -38,6 +38,7 @@ import { chatLedgerRecorder } from '../features/chat-ledger.js';
 import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
 import { createInboundDedupeMiddleware } from '../features/inbound-dedupe.js';
+import { resourceReply } from '../features/resource-chat.js';
 import { isOwnEcho } from '../features/self-echo.js';
 export async function setupMiddlewares(bot, config, manager, logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
@@ -184,6 +185,13 @@ pluginCtx) {
             }
         },
     }));
+    // 保留准入后的原始身份和正文，扩展改写、引用、聚合文本不能变成配置指令。
+    const resourceInputs = new WeakMap();
+    bot.use(async (ctx,next) => {
+        const {kind,content,senderId,senderIsBot,attachments} = ctx.message;
+        resourceInputs.set(ctx,{kind,content,senderId,senderIsBot,attachments});
+        return next();
+    });
     // 3.9. 引用消息解析（记录每条消息 + 解析被引用原文）
     //   ⚠️ 2026-10-01 **前移**（原在第 11 步）: 群历史缓冲在第 4 步, 而它记 content 时要读
     //   `ctx.state.quote` —— 顺序反了的话这里永远是 undefined, 历史行里就永远没有 `[引]…[/引]`,
@@ -389,6 +397,16 @@ pluginCtx) {
             logger.warn("auto-recall(mw) error: " + (e instanceof Error ? e.message : String(e)));
         }
         return next();
+    });
+    bot.use(async (ctx,next) => {
+        const mentioned = ctx.state.mention?.wasMentioned === true;
+        const original = resourceInputs.get(ctx);
+        if (!original || (original.kind === 'group' && !mentioned && !original.content?.trim().startsWith('/')))
+            return next();
+        const reply = resourceReply(config,original,mentioned);
+        if (!reply) return next();
+        ctx.stop('resource-chat');
+        await ctx.bot.sendText(ctx.replyTarget,reply);
     });
     bot.use(debounceLayer(config, manager, logger, lastDispatchAt));
     // 8. 斜杠命令（在 concurrencyGuard 之前，命令匹配后不排队直接响应）

@@ -33,7 +33,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { ModelResolver } from '../model/model-resolver.js';
 import { IdleEvictor } from './idle-evictor.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { queueFollowup } from '../features/queued-followup.js';
+import { queueFollowup, detachQueuedRecord } from '../features/queued-followup.js';
 import { apply as mountChannelTools, readContextPending, clearContextPending, ensureContextToolsGlobal, restrictContextTools, ensureExtToolsGlobal } from '../channel-tools.js';
 import { createGroupAdmin } from '../api/group-admin.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -118,8 +118,9 @@ export class SessionManager {
     modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
     channelSender;
-    /** 最近一次 setup 收到的 agent ctx(工具自愈用；getOrCreate 完成后读走并清空) */
-    lastSetupCtx;
+    // 每个 peer 同一时刻只创建一个句柄。setup 上下文只保存在对应创建操作内。
+    opening = new Map();
+    closed = false;
     /** 群守则热更新: 每次 system prompt 渲染现读 settings.yaml(SettingsReader fresh 模式) */
     liveSettingsReader;
     /** 注入 QQ 通道发送能力(供通道工具)；bootstrap 调用 */
@@ -173,6 +174,7 @@ export class SessionManager {
         this.logger.info?.(`[resource] turns=${budget.turns} prep=${budget.prep} backlog=${budget.backlog} small=${budget.small}`);
         this.evictor = new IdleEvictor(this.sessions, config.sessionIdleTimeout, (key, record) => {
             this.logger.info(`evicting idle session: key=${key}`);
+            this.detachSession(record);
             retireRecord(record); this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });
             void record.handle.dispose().catch(() => { });
@@ -253,6 +255,7 @@ export class SessionManager {
      * @returns 'forked'=从当前会话 fork 出新档 | 'rotated'=无活跃记录另起全新档 | 'failed'=创建失败
      */
     async startNewSession(scope, peerId, inherit = false, presetId, fallback) {
+        this.lastCreateError = '';
         const key = this.sessionKey(scope, peerId);
         const record = this.sessions.get(key);
         // 2026-09-11 主人反馈「炸了的会话在 QQ 上没法弃号重开」:
@@ -292,7 +295,13 @@ export class SessionManager {
         //   表现就是"所有会话都换成了某一个会话的模型"。改成优先读实际生效模型(getEffectiveModel)。
         const route = this.getEffectiveModel(scope, peerId)
             ?? this.modelResolver.getEffectiveRoute(key, record.sessionId);
-        await this.forkCurrentSession(key, record, route, inherit);
+        try {
+            await this.forkCurrentSession(key, record, route, inherit);
+        } catch (err) {
+            this.logger.warn('startNewSession: ' + (err?.message ?? err));
+            this.lastCreateError = record.queuedFollowupPending ? '仍有待发消息，请稍后重试' : '会话切换未完成，请稍后重试';
+            return 'failed';
+        }
         // 顺手记进 override（绑到 fork 后的新 sessionId）—— 不然下次 fork / 重启还会掉回默认
         if (route) {
             try {
@@ -490,34 +499,32 @@ export class SessionManager {
         }
         catch { /* 留痕失败无所谓 */ }
     }
-    /** fork 当前会话 → 新 childId; inherit=true 用旧历史做 seed(切模型), false 全新空档; 失败降级 dispose */
+    detachSession(record) {
+        try { this.onSessionDetached?.(record); } catch { this.logger.warn?.("旧会话出站状态释放失败"); }
+        detachQueuedRecord(record);
+    }
+    /** 只有新句柄创建、持久化均成功后才替换旧会话。 */
     async forkCurrentSession(key, record, route, inherit) {
+        if (record.switching || record.queuedFollowupPending)
+            throw Error('正在切换或仍有待发消息，请稍后重试');
+        record.switching = true;
+        try { await this.replaceSession(key, record, route, inherit); }
+        finally { delete record.switching; }
+    }
+    async replaceSession(key, record, route, inherit) {
+        if (this.closed || this.sessions.get(key)!==record) throw Error('会话已失效');
+        const oldHandle = record.handle;
+        const oldSid = record.sessionId;
         const sessionsService = this.getSessionsService();
-        if (!sessionsService) {
-            this.logger.warn(`fork unavailable, fallback to dispose: key=${key}`);
-            retireRecord(record); this.sessions.delete(key);
-            record.agent.cancel({ kind: 'user' });
-            await record.handle.dispose().catch(() => { });
-            return;
-        }
-        let seed;
-        if (inherit) {
-            try {
-                seed = sessionsService.fork(record.agent.session).events;
-            }
-            catch (err) {
-                this.logger.warn(`fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
-                retireRecord(record); this.sessions.delete(key);
-                record.agent.cancel({ kind: 'user' });
-                await record.handle.dispose().catch(() => { });
-                return;
-            }
-        }
+        if (inherit && !sessionsService) throw Error('当前宿主无法继承历史，已保留原会话');
+        const capture = {};
         const childId = SessionId(randomUUID());
         // 2026-12-13 星星复核：网页热切过人格、但 override 没落盘时，effectivePreset 只认
         //   override || config.preset → 会跳回默认人格（"切了新会话性格变了"）。
         //   会话当前挂着的 record.agentPreset 才是它真正在用的，优先取它。
-        const composed = await this.composePreset(record?.agentPreset || this.effectivePreset(key));
+        const composed = await this.composePreset(record?.agentPreset || this.effectivePreset(key), capture);
+        if (this.closed || this.sessions.get(key)!==record) throw Error('会话已失效');
+        const seed = inherit ? sessionsService.fork(record.agent.session).events : undefined;
         const created = await this.agents.create({
             sessionId: childId,
             ...(seed ? { seed } : {}),
@@ -530,17 +537,32 @@ export class SessionManager {
             ...(route ? { agentOptions: route } : {}),
             ...(composed.setup ? { setup: composed.setup } : {}),
         });
-        this.modelResolver.setSessionId(key, childId);
-        const oldHandle = record.handle;
-        releaseTurn(record);
+        try {
+            if (!created?.agent || this.closed || this.sessions.get(key)!==record ||
+                record.sessionId!==oldSid || record.handle!==oldHandle || record.queuedFollowupPending)
+                throw Error('会话已变更，取消此次切换');
+            if (this.modelResolver.setSessionId(key, childId) === false)
+                throw Error('新会话标识保存失败，已保留旧会话');
+        } catch (err) {
+            try { await created?.dispose?.(); } catch {}
+            throw err;
+        }
+        const oldAgent = record.agent;
+        this.detachSession(record);
         record.turnActive=false;
         record.turnStartedAt=undefined;
         record.sessionId = childId;
         record.agent = created.agent;
         record.handle = created;
         record.agentPreset = composed.agentPreset;
+        record.agentCtx = capture.ctx ?? created.agent.ctx;
+        record.channelToolsReady = record.agentCtx?.[CTX_TOOLS_READY] === true;
+        record.retryCatchup = undefined;
+        record.interjectSeq = 0;
         record.lastActivity = Date.now();
-        void oldHandle.dispose().catch(() => { });
+        releaseTurn(record);
+        try { oldAgent.cancel?.({kind:'user'}); } catch {}
+        try { await oldHandle.dispose(); } catch { this.logger.warn('旧会话句柄释放失败'); }
         this.logger.info(`forked session: key=${key} → ${childId} ${seed ? '(继承历史)' : '(全新空档, 旧会话存档为 parent)'} route=${route ? `${route.provider}/${route.model}` : 'session-own'}`);
     }
     clearModelOverride(scope, peerId) {
@@ -634,7 +656,7 @@ export class SessionManager {
     currentSessionId(sessionKey) {
         return this.modelResolver.getSessionId(sessionKey) ?? this.deriveSessionId(sessionKey);
     }
-    async composePreset(presetId) {
+    async composePreset(presetId, capture) {
         let presets;
         try {
             presets = this.ctx.get('agentPresets');
@@ -651,7 +673,7 @@ export class SessionManager {
         const provideChannel = this.channelSender === undefined
             ? undefined
             : (agentCtx) => {
-                this.lastSetupCtx = agentCtx;
+                if (capture) capture.ctx = agentCtx;
                 try {
                     agentCtx.provide?.('qqChannel', {
                         manager: this,
@@ -707,6 +729,22 @@ export class SessionManager {
     }
     /** 获取或恢复或创建会话（get → resume → create） */
     async getOrCreate(scope, peerId, senderId, replyTarget, opts) {
+        if (this.closed) throw Error('会话管理器已关闭');
+        const key = this.sessionKey(scope,peerId);
+        const opening = this.opening ??= new Map();
+        const pending = opening.get(key);
+        if (pending) {
+            const record = await pending;
+            if (opts?.forceNew) throw Error('会话正在创建，请稍后再切换');
+            if (this.sessions.get(key)!==record) throw Error('会话已失效');
+            return record;
+        }
+        const job = this.openSession(scope,peerId,senderId,replyTarget,opts);
+        opening.set(key,job);
+        try { return await job; }
+        finally { if (opening.get(key)===job) opening.delete(key); }
+    }
+    async openSession(scope, peerId, senderId, replyTarget, opts) {
         const key = this.sessionKey(scope, peerId);
         const wantCwd = this.config.cwd || process.cwd();
         const prevCfg = this.modelResolver.getSessionCfg(key);
@@ -726,6 +764,7 @@ export class SessionManager {
                 const route = this.getEffectiveModel(scope, peerId)
                     ?? this.modelResolver.getEffectiveRoute(key, active.sessionId);
                 await this.forkCurrentSession(key, active, route, true);
+                this.modelResolver.setSessionCfg(key, {cwd:wantCwd});
                 active.replyTarget = replyTarget;
                 active.lastActivity = Date.now();
                 return active;
@@ -737,7 +776,7 @@ export class SessionManager {
         // ── 提交 B：QQ 会话轮换（默认关；config.sessionRotate === true 才动）──
         //   放在 getOrCreate 入口 = 每轮入站正好一次，且发生在 agent 被本回合使用**之前**
         //   （回合中换档会坏会话记录）。够轮数/够 token + 中途空闲 ≥5 分钟才真换。
-        if (this.config.sessionRotate === true) {
+        if (this.config.sessionRotate === true && !opts?.forceNew) {
             try {
                 const rot = await maybeRotate({
                     manager: this,
@@ -794,24 +833,10 @@ export class SessionManager {
             void unarchiveSession(this.ctx, existing.sessionId, this.logger);
             return existing;
         }
-        // 2026-09-11 主人反馈「炸了的会话在 QQ 上没法弃号重开」: 磁盘会话损坏(历史加载失败)时
-        // resume 必失败, 且 sessionId 是 sessionKey 确定性派生的(重试还是同一个坏档)。
-        // forceNew → 先把本 peer 的 sessionId 轮换成全新随机 id(断开坏档, 旧档文件原样保留),
-        // 后面走标准创建链: resume 命中不到 → 落到 create, 得到干净新档; 下次入站也 resume 新档。
-        if (opts?.forceNew) {
-            const rotated = SessionId(randomUUID());
-            try {
-                this.modelResolver.setSessionId(key, rotated);
-            }
-            catch { /* ignore */ }
-            try {
-                this.modelResolver.setSessionCfg(key, { cwd: wantCwd });
-            }
-            catch { /* ignore */ }
-            this.logger.info(`getOrCreate(forceNew): 弃档重开 key=${key} new=${rotated}`);
-        }
-        // 2026-09-11: 先定 sessionId, 再按「会话级」查模型路由 —— 新会话(sessionId 无 override)回落全局默认
-        const sessionId = SessionId(this.currentSessionId(key));
+        // 新档 ID 在句柄可用后再提交，创建失败不能留下空映射。
+        const previousId = this.currentSessionId(key);
+        const sessionId = SessionId(opts?.forceNew ? randomUUID() : previousId);
+        const capture = {};
         // 2026-12-25：路由必须真实存在于宿主模型目录，否则自动回退（修 NO_ADAPTER 新建即坏）
         let route = this.modelResolver.getEffectiveRoute(key, sessionId);
         try {
@@ -854,7 +879,7 @@ export class SessionManager {
         else {
             // preset 只解析一次：resume/create 共用同一组合(会话当前挂着 > 会话覆盖 > config), 避免重复 resolve/mount 目录
             // 2026-12-13 星星复核：effectivePreset 不读会话实际挂着的 agentPreset，网页热切过人格会跳回默认
-            const composed = await this.composePreset(this.sessions.get(key)?.agentPreset || this.effectivePreset(key));
+            const composed = await this.composePreset(this.sessions.get(key)?.agentPreset || this.effectivePreset(key), capture);
             agentPreset = composed.agentPreset;
             try {
                 let resumeRoute = this.modelResolver.getResumeRoute(key, sessionId);
@@ -889,6 +914,8 @@ export class SessionManager {
                 const _gone = /not found/i.test(_rmsg);
                 for (const waitMs of (_gone ? [] : (_owned ? [400, 1200] : [250, 1000, 2500]))) {
                     await sleep(waitMs);
+                    if (this.closed) throw Error('会话管理器已关闭');
+                    capture.ctx = undefined;
                     const again = this.agents.get(sessionId);
                     if (again) {
                         agent = again;
@@ -918,6 +945,8 @@ export class SessionManager {
                 }
                 if (!agent) {
                     try {
+                        if (this.closed) throw Error('会话管理器已关闭');
+                        capture.ctx = undefined;
                         const created = await this.agents.create({
                             sessionId,
                             meta: {
@@ -938,13 +967,9 @@ export class SessionManager {
                             throw createErr;
                         // 会话已在宿主 store 里（多半是 web 端打开过 / 上一轮 agent 还活着，但不是同一个对象）
                         // → 换一个新 id 重开一次；旧档文件原样保留，侧边栏可回看。
-                        const rotated = SessionId(randomUUID());
-                        this.logger.warn(`create 撞已存在会话 → 轮换 sessionId 重开: key=${key} old=${sessionId} new=${rotated}`);
-                        try {
-                            this.modelResolver.setSessionId(key, rotated);
-                        }
-                        catch { /* ignore */ }
-                        return this.getOrCreate(scope, peerId, senderId, replyTarget, { ...opts, forceNew: true });
+                        if (opts?.forceNew || this.closed) throw createErr;
+                        this.logger.warn('会话已存在，尝试一次新档重开');
+                        return this.openSession(scope,peerId,senderId,replyTarget,{...opts,forceNew:true});
                     }
                 }
                 try {
@@ -953,11 +978,16 @@ export class SessionManager {
                 catch { /* ignore */ }
             }
         }
-        // [qqbot-mod] session-rescue —— 把定下来的 sessionId 持久化，别下次又靠派生去猜
         try {
-            this.modelResolver.setSessionId(key, sessionId);
+            if (!agent || this.closed || this.currentSessionId(key)!==previousId)
+                throw Error('创建期间会话已失效');
+            if (this.modelResolver.setSessionId(key,sessionId)===false && opts?.forceNew)
+                throw Error('新会话标识保存失败');
+        } catch (err) {
+            try { await handle?.dispose?.(); } catch {}
+            throw err;
         }
-        catch { /* ignore */ }
+        const agentCtx = capture.ctx ?? agent.ctx;
         const record = {
             sessionKey: key,
             sessionId,
@@ -970,10 +1000,9 @@ export class SessionManager {
             lastActivity: Date.now(),
             agentPreset,
             // 自愈用：setup 若正常跑到 channelSetup，此处拿到 agent ctx 且标记已装载
-            agentCtx: this.lastSetupCtx,
-            channelToolsReady: this.lastSetupCtx?.[CTX_TOOLS_READY] === true,
+            agentCtx,
+            channelToolsReady: agentCtx?.[CTX_TOOLS_READY] === true,
         };
-        this.lastSetupCtx = undefined;
         this.sessions.set(key, record);
         // ★★ 2026-11-30 会话标题规范化 ★★
         //   群聊：群·<群名> 会话N；私聊：私聊·<昵称> 会话N（N 按 peer 递增、落盘）。
@@ -1833,6 +1862,7 @@ export class SessionManager {
         }
         // 文件已提交：若同 key 已被别的路径替换成新记录，绝不能误删新记录/释放新句柄。
         if (this.sessions.get(key) === record) {
+            this.detachSession(record);
             retireRecord(record); this.sessions.delete(key);
             try {
                 record.agent?.cancel?.({ kind: 'user' });
@@ -1854,6 +1884,7 @@ export class SessionManager {
         const record = this.sessions.get(key);
         if (!record)
             return;
+        this.detachSession(record);
         retireRecord(record); this.sessions.delete(key);
         this.modelResolver.clearSessionId(key);
         record.agent.cancel({ kind: 'user' });
@@ -1861,14 +1892,17 @@ export class SessionManager {
         this.logger.info(`session removed: key=${key}`);
     }
     async disposeAll() {
+        this.closed = true;
+        this.opening?.clear();
         this.evictor.dispose();
         const records = [...this.sessions.values()];
         this.sessions.clear();
         for (const record of records) {
+            this.detachSession(record);
             retireRecord(record);
-            record.agent.cancel({ kind: 'user' });
+            try { record.agent.cancel?.({ kind: 'user' }); } catch {}
         }
-        await Promise.allSettled(records.map((r) => r.handle.dispose()));
+        await Promise.allSettled(records.map(async (r) => r.handle.dispose()));
         this.logger.info(`all sessions disposed (count=${records.length})`);
     }
     get size() {

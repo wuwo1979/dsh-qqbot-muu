@@ -236,11 +236,15 @@ export function configureSelfGuard(opts = {}) {
 
 export function selfGuardStatus() {
     const m = G.metrics || {};
+    // OS 高水位也包含两次 5 秒采样之间的短时突增，范围是整个宿主。
+    let peakRss=0, currentRss=0;
+    try { peakRss=process.resourceUsage().maxRSS*1024; } catch {}
+    try { currentRss=process.memoryUsage.rss(); } catch {}
     const heartbeatAt=G.heartbeatAt||0;
     const externalAlive=!!(G.ready && G.child?.connected);
     return {
         enabled: G.enabled, running: G.running, tickMs: G.tickMs, stallMs: G.stallMs, hardTicks: G.hardTicks,
-        lagMs: G.lagMs, rss: m.rss || 0, heapUsed: m.heapUsed || 0, heapLimit: m.heapLimit || 0, memLimit: m.memLimit || 0,
+        currentRss, peakRss, lagMs: G.lagMs, rss: m.rss || 0, heapUsed: m.heapUsed || 0, heapLimit: m.heapLimit || 0, memLimit: m.memLimit || 0,
         criticalTicks: G.criticalTicks, stallHits: G.stallHits, rescues: G.rescues, restarts: G.restarts,
         lastAction: G.lastAction, lastActionAt: G.lastActionAt, cooldownUntil: G.cooldownUntil,
         externalPid: G.externalPid, externalAlive, heartbeatAt,
@@ -249,18 +253,24 @@ export function selfGuardStatus() {
 
 // A process has one queue and one watchdog. A new generation supersedes the same namespace.
 const owners=globalThis[Symbol.for('qqbot.guard-owners.v1')] ??= new Map();
-export function bindProtection(ns,logger) {
+export function protectionFor(config) {
+    const token = owners.get(config.settingsNs?.trim() || 'im-qqbot');
+    return token?.config === config ? token : undefined;
+}
+export function bindProtection(ns,logger,paths) {
     const token={};
     const sync=()=>{
         const live=[...owners.values()];
-        setResourceGuardEnabled(!live.length || live.some(x=>x.guard));
+        const overrides = live.filter(x=>x.guard).map(x=>x.config?.turnConcurrency)
+            .filter(n=>Number.isInteger(n) && n>=1 && n<=16);
+        setResourceGuardEnabled(!live.length || live.some(x=>x.guard), overrides.length ? Math.min(...overrides) : 0);
         configureSelfGuard({enabled:live.some(x=>x.heal),external:true,logger:live.at(-1)?.logger||logger});
     };
     owners.set(ns,token);
     return {
         update(cfg) {
             if(owners.get(ns)!==token)return;
-            Object.assign(token,{guard:cfg.resourceGuard!==false,heal:cfg.selfHeal!==false,logger});
+            Object.assign(token,{config:cfg,paths,sync,guard:cfg.resourceGuard!==false,heal:cfg.selfHeal!==false,logger});
             sync();
         },
         dispose() {
