@@ -16,7 +16,8 @@ function readAutoRecallFromDiskMw(cfg) {
 }
 import {handleCamera} from '../features/ha-camera.js';
 import {persistAccepted} from '../features/ha-inbox.js';
-import { classifyMessage, recordQuarantine, recordBlocked } from '../features/message-boundary.js';
+import { classifyMessage, recordQuarantine, recordBlocked, stripRestrictedQuote, checkOutboundBoundary } from '../features/message-boundary.js';
+import { assertCanSend } from '../features/ha-authority.js';
 import { localScreen, combineVerdicts, buildReminder, verdictLabel } from '../features/boundary-review.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -62,6 +63,43 @@ pluginCtx) {
     const cleanups = [];
     setupCleanups.set(manager, cleanups);
     const registerDispose = (fn) => { if (typeof fn === 'function') cleanups.push(fn); };
+    // 0.0 出站统一闸门：所有 QQ 发送方法（被动/主动/媒体/卡片）在真正调用 SDK 前复核消息边界与主副机发信权。
+    //     断联对象主动/被动触达、群禁止公开自动回复、暂停/失租一律不发；被拦截返回 false，不抛错不泄露原因。
+    try {
+        const b = bot;
+        if (b && !b.__qqBoundaryOutboundWrapped) {
+            const outRoot = dataRootOf(config); const outAccount = String(config.appId ?? '');
+            const methods = ['sendText', 'sendTextWithKeyboard', 'sendMarkdown', 'sendWakeup', 'sendMedia', 'sendImage', 'sendVideo', 'sendVoice', 'sendFile', 'sendProactiveMessage'];
+            for (const name of methods) {
+                if (typeof b[name] !== 'function') continue;
+                const original = b[name];
+                b[name] = async function (...args) {
+                    try {
+                        const t0 = args[0]?.target ?? args[0];
+                        const scope = String(t0?.scope || '');
+                        if (scope === 'group' || scope === 'c2c') {
+                            const kind = scope;
+                            const target = {
+                                kind,
+                                groupOpenid: kind === 'group' ? String(t0?.targetId || t0?.groupOpenid || '') : '',
+                                senderId: kind === 'c2c' ? String(t0?.targetId || t0?.requester || '') : String(t0?.requester || t0?.senderId || ''),
+                                proactive: !(t0?.msgId || t0?.eventId),
+                            };
+                            const verdict = checkOutboundBoundary({ dataRoot: outRoot, account: outAccount, target, now: Date.now() });
+                            if (!verdict.allowed) {
+                                try { logger?.warn?.(`[message-boundary] 出站已拦截：${verdict.reason}（未发送，不记录正文）`); } catch {}
+                                return false;
+                            }
+                            try { assertCanSend({ dataRoot: outRoot, node: process.env.DSH_HA_NODE || 'pc', deployment: process.env.DSH_HA_DEPLOYMENT, appId: outAccount, now: Date.now() }); }
+                            catch { try { logger?.warn?.('[ha-authority] 出站已拦截：无当前发信权'); } catch {} return false; }
+                        }
+                    } catch { try { logger?.warn?.('[message-boundary] 出站校验异常，保守拦截'); } catch {} return false; }
+                    return original.apply(this, args);
+                };
+            }
+            try { Object.defineProperty(b, '__qqBoundaryOutboundWrapped', { value: true, configurable: true }); } catch { b.__qqBoundaryOutboundWrapped = true; }
+        }
+    } catch (e) { try { logger?.warn?.('出站闸门安装失败：' + String(e?.message || e)); } catch {} }
     // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。
     //   面板的启停开关要立即生效就得调 manager.reloadAllChannelTools()，
     //   但 settings-host 是旁路桥、拿不到 manager；这里手里就有，登记一下最省事。
@@ -276,6 +314,29 @@ pluginCtx) {
         maxSize: 500,
         preferMsgElements: true,
     }));
+    // 3.92. 引用来源边界过滤：先于被引用媒体预取/群历史/上下文/记忆；受限或无法核验来源时清空引用正文与附件。
+    bot.use(async (ctx, next) => {
+        try {
+            const q = ctx.state?.quote;
+            if (!q) return next();
+            const m = ctx.message || {};
+            const quotedSender = String(q.entry?.senderId || q.senderId || q.authorId || '');
+            const quotedKind = q.entry?.scope === 'c2c' ? 'c2c' : 'group';
+            const res = stripRestrictedQuote({
+                dataRoot, account: String(config.appId ?? ''), platform: 'qq',
+                quotedSenderId: quotedSender, quotedContent: String(q.text || q.rawContent || ''),
+                quotedKind, quotedGroupOpenid: String(m.groupOpenid || m.groupId || ''),
+            });
+            if (res.stripped) {
+                ctx.state.quote = { refKey: q.refKey, source: q.source, text: '', rawContent: '', attachments: [], stripped: true, reason: res.reason };
+                ctx.state.qqBoundaryQuoteStripped = true;
+            }
+        } catch {
+            // 规则读取异常时 fail-closed：清空引用，但不拦截当前消息本身
+            if (ctx.state?.quote) ctx.state.quote = { refKey: ctx.state.quote.refKey, source: ctx.state.quote.source, text: '', rawContent: '', attachments: [], stripped: true, reason: 'QUOTE_BOUNDARY_ERROR' };
+        }
+        return next();
+    });
     // 3.95. 用户「入站中间件」扩展点（第五套扩展，2026-10-12）—— ★早挂点 onInbound ★
     //   `{dataRoot}/.qqbot-extensions/inbound/*.mjs` 里导出的 `onInbound` 挂**这里**：
     //   **quoteRef 之后、记群历史（下一步）之前** —— 四个动作里三个只有这个位置做得到：
