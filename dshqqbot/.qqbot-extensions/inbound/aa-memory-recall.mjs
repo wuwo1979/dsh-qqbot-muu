@@ -41,6 +41,7 @@ import { formatEchoBlock } from '../lib/self-echo.mjs';
 import { currentStyle } from '../lib/imitate.mjs';
 // 记忆"过一遍小模型"：把 2 条以上的召回压成一句她自己的回忆（省 token + 去念资料感）
 import { rewriteRecall } from '../lib/memory-llm.mjs';
+import { isMemoryRecallable, loadMemoryRecallRestrictions, classifyMessage } from '../../../dist/features/message-boundary.js';
 // 群等级：特别关心群/私聊走完整档；普通群只看信息本身，但保留一个极短认人块（避免不认人）
 import { tierOf, recallPolicyFor, isPriorityPerson } from '../lib/group-tiers.mjs';
 import { compactBlockFor } from '../lib/profile-core.mjs';
@@ -468,6 +469,14 @@ export async function onInbound(ctx, next) {
   const dataRoot = dataRootOf(cfg);
   _lastRoot = dataRoot;               // 供 blockIfChanged 把"已发过什么"落到 chat_meta
   installRotationHook(ctx);           // P1-4：订阅会话轮换/压缩，轮换时账本纪元 +1（只装一次）
+  const boundaryAccount = String(ctx?.caps?.appId ?? ctx?.appId ?? ctx?.message?.appId ?? process.env.QQBOT_APP_ID ?? '');
+  let recallRestrictions = { restrictedSenders: [], restrictedGroups: [], ok: true };
+  try {
+    // 生产召回路径接入消息隔离：当前消息受限时不召回/不沉淀；历史命中按受限来源过滤。
+    const curClass = classifyMessage({ dataRoot, account: boundaryAccount, platform: 'qq', message: ctx?.message || {} });
+    if (curClass.action !== 'normal') return next();
+    recallRestrictions = loadMemoryRecallRestrictions({ dataRoot, account: boundaryAccount });
+  } catch { /* 规则读取异常：不因记忆过滤失败泄露受限内容，按保守空过滤继续 */ }
   const original = stripMemoryBlock(ctx.text).replace(/\[(?:用户更正|投喂线索|本轮表达)\][\s\S]*?\[\/\1\]/g, '').trim();
   if (!original) return next();
 
@@ -529,6 +538,7 @@ export async function onInbound(ctx, next) {
     const qNorm = normText(original);
     const seenHit = new Set();
     const kept = (Array.isArray(hits) ? hits : []).filter((h) => {
+      if (!isMemoryRecallable(h, { restrictedSenders: recallRestrictions.restrictedSenders, restrictedGroups: recallRestrictions.restrictedGroups })) return false;
       if (/^\s*\[微信\]/.test(h?.text)) return false;
       const t = normText(h && h.text);
       if (!t) return false;

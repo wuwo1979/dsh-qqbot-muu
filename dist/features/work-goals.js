@@ -23,11 +23,26 @@ const localMaintainers=new WeakMap();
 export async function bindMaintainers(config,dataRoot) {
     try {
         const {ownerIds,configuredOwnerIds}=await import(pathToFileURL(join(dataRoot,'.qqbot-extensions','lib','personal-ids.mjs')).href);
-        localMaintainers.set(config,configuredOwnerIds || ownerIds);
+        const bound = (typeof configuredOwnerIds === 'function' ? configuredOwnerIds() : configuredOwnerIds)
+            || (typeof ownerIds === 'function' ? ownerIds() : ownerIds);
+        if (Array.isArray(bound) && bound.length) localMaintainers.set(config, () => bound);
+        else localMaintainers.delete(config);
     } catch { localMaintainers.delete(config); }
 }
-function roster(config,db) {
-    const saved=db.roles(config.appId);
+/** 私密提醒可用的维护者/主人列表：不创建数据库，只读配置与已绑定的本机身份。 */
+export function maintainersOfConfig(config) {
+    let ids = config?.groupAdmin?.owners;
+    if (!ids?.length) ids = config?.owners;
+    if (!ids?.length) {
+        try {
+            const bound = localMaintainers.get(config);
+            ids = typeof bound === 'function' ? bound() : bound;
+        } catch { ids = []; }
+    }
+    if (!Array.isArray(ids)) return [];
+    return [...new Set(ids.map((id) => String(id || '').trim()).filter((id) => id && !id.includes('*')))];
+}
+function roster(config,db) {    const saved=db.roles(config.appId);
     if(saved) return Object.assign(saved.members.map(m=>m.qq).sort(),{version:saved.version});
     let ids=config.groupAdmin?.owners;
     if(!ids?.length) ids=config.owners;

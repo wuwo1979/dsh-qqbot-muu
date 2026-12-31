@@ -18,7 +18,8 @@ import {handleCamera} from '../features/ha-camera.js';
 import {persistAccepted} from '../features/ha-inbox.js';
 import { classifyMessage, recordQuarantine, recordBlocked, stripRestrictedQuote, checkOutboundBoundary } from '../features/message-boundary.js';
 import { assertCanSend } from '../features/ha-authority.js';
-import { localScreen, combineVerdicts, buildReminder, verdictLabel } from '../features/boundary-review.js';
+import { localScreen, combineVerdicts, buildReminder, verdictLabel, reviewQuarantineEvent, notifyOnce } from '../features/boundary-review.js';
+import { readQuarantineEvents } from '../features/message-boundary.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -44,11 +45,38 @@ import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
 import { createInboundDedupeMiddleware } from '../features/inbound-dedupe.js';
 import { resourceReply } from '../features/resource-chat.js';
-import { bindMaintainers, workCommand } from '../features/work-goals.js';
+import { bindMaintainers, workCommand, maintainersOfConfig } from '../features/work-goals.js';
 import { isOwnEcho } from '../features/self-echo.js';
 import { createChatFeedMiddleware } from '../features/chat-feed-runtime.js';
 /** 每个 manager 一份卸载清理表（入站去重落盘、表情包后台队列等）。 */
 const setupCleanups = new WeakMap();
+
+/** 独立求助审查的本地模型适配：仅允许本地端点，失败/超时由 runLocalModel 标 unknown。 */
+async function localBoundaryReviewModel(dataRoot, { system, input, timeoutMs }) {
+    const mod = await import(new URL('../../dshqqbot/.qqbot-extensions/lib/local-llm.mjs', import.meta.url).href);
+    const cfg = mod.loadConfig?.(dataRoot) || {};
+    const base = String(cfg.baseUrl || '').trim();
+    if (!/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(base)) throw Error('review endpoint must be local');
+    const r = await mod.ask(JSON.stringify(input), { system, cfg, timeoutMs: Number(timeoutMs) || 8000, maxTokens: 260 });
+    if (!r?.ok || !r?.text) throw Error(r?.error || 'local review model unavailable');
+    return r.text;
+}
+
+/** 通过授权维护者私聊发送脱敏提醒；不包含原文/群名/姓名。 */
+async function notifyMaintainersPrivate(bot, config, reminder) {
+    const ids = maintainersOfConfig(config);
+    if (!ids.length) return false;
+    const text = `${reminder.title}\n${reminder.body}`;
+    let sent = 0;
+    for (const id of ids.slice(0, 5)) {
+        try {
+            const r = await bot.sendText({ scope: 'c2c', targetId: id }, text);
+            if (r !== false) sent += 1;
+        } catch { /* 尝试下一个维护者 */ }
+    }
+    if (!sent) throw Error('maintainer-notify-failed');
+    return true;
+}
 export async function disposeSetupMiddlewares(manager) {
     const list = setupCleanups.get(manager);
     if (!list) return;
@@ -261,12 +289,45 @@ pluginCtx) {
             return;
         }
         try {
-            const rec = recordQuarantine({ dataRoot, account: String(config.appId ?? ''), message: ctx.message, classification: verdict });
+            const account = String(config.appId ?? '');
+            const rec = recordQuarantine({ dataRoot, account, message: ctx.message, classification: verdict });
             if (rec.ok && !rec.duplicate) {
-                // 仅本地规则快速筛查（不调用云端/不读记忆/不执行消息内容）；无本地审查模型时明确记为 partial 而非安全。
+                // 隔离专用存储 → 本地规则初筛 → 已授权的本地独立审查模型 → 私密提醒（仅建议/优先且去重）。
+                // 不调用普通聊天上下文/长期记忆/云端模型，不自动解除隔离。
+                const now = Date.now();
                 const local = localScreen({ content: ctx.message?.content, hasMedia: Array.isArray(ctx.message?.attachments) && ctx.message.attachments.length > 0, mediaReadable: false, quoted: !!ctx.state?.quote });
-                const combined = combineVerdicts(local, { available: false });
-                ctx.state.qqBoundary.review = { verdict: combined.verdict, label: verdictLabel(combined.verdict), partial: true };
+                const event = {
+                    eventId: rec.eventId,
+                    msgId: String(ctx.message?.messageId || ''),
+                    senderId: String(ctx.message?.senderId || ''),
+                    groupOpenid: String(ctx.message?.groupOpenid || ctx.message?.groupId || ''),
+                    kind: String(ctx.message?.kind || ''),
+                    content: String(ctx.message?.content || ''),
+                    receivedAt: now,
+                    mediaReadable: false,
+                    quoted: !!ctx.state?.quote,
+                };
+                let recentEvents = [];
+                try { recentEvents = readQuarantineEvents({ dataRoot, account, now, limit: 20 }).events || []; } catch { /* 只影响审查上下文 */ }
+                const modelFn = (config.localModels?.enabled !== false && config.localModels?.llm !== false)
+                    ? (args) => localBoundaryReviewModel(dataRoot, args)
+                    : undefined;
+                const review = await reviewQuarantineEvent({ dataRoot, account, event, recentEvents, modelFn, now });
+                ctx.state.qqBoundary.review = {
+                    verdict: review.verdict, label: verdictLabel(review.verdict),
+                    partial: review.modelReviewed !== true, modelReviewed: review.modelReviewed === true,
+                };
+                if (review.verdict === 'suggest-view' || review.verdict === 'priority-view') {
+                    try {
+                        const nr = await notifyOnce({
+                            dataRoot, account, event, verdict: review.verdict, now,
+                            notify: (reminder) => notifyMaintainersPrivate(bot, config, reminder),
+                        });
+                        ctx.state.qqBoundary.review.notified = !!nr.notified;
+                    } catch (e) {
+                        logger.warn('隔离求助私密提醒发送失败（已保留待重试记录，不转普通链路）');
+                    }
+                }
             }
         } catch (e) {
             logger.warn('隔离审查记录写入失败：隔离状态保持，不转普通链路（需在本机设置检查存储）');

@@ -115,7 +115,7 @@ export function buildReminder({ event, verdict, verdictLabelText, now = Date.now
 
 function readLog(path) { try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return { schema: 1, reminders: {} } } }
 /** 合并重复提醒/跨重启去重；风险升级（no-help/unknown/suggest→priority）重新提醒。 */
-export function notifyOnce({ dataRoot, account, event, verdict, notify, now = Date.now(), at }) {
+export async function notifyOnce({ dataRoot, account, event, verdict, notify, now = Date.now(), at }) {
   const p = reviewLogPath(dataRoot, account)
   mkdirSync(join(p, '..'), { recursive: true, mode: 0o700 })
   const log = readLog(p)
@@ -129,7 +129,7 @@ export function notifyOnce({ dataRoot, account, event, verdict, notify, now = Da
   const reminder = buildReminder({ event, verdict, at, now })
   let delivered = false, error = ''
   if (typeof notify === 'function') {
-    try { const r = notify(reminder); if (r === false) { error = 'notify-returned-false' } else { delivered = true } }
+    try { const r = await notify(reminder); if (r === false) { error = 'notify-returned-false' } else { delivered = true } }
     catch (e) { error = String(e?.message || e) }
   } else error = 'no-notifier'
   log.reminders[event.eventId] = { verdict, notifiedAt: now, delivered, error: error || undefined, attempts: (prev?.attempts || 0) + 1 }

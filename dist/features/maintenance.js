@@ -2,6 +2,7 @@
 // 只处理调用方明确给出的目录/文件；不做系统临时目录扫描；不删除用户附件、历史、长期记忆或数据库。
 import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { join, basename } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 /** 有界 Map：超过 max 时按插入顺序删除最旧项，返回删除数。 */
 export function trimMap(map, max) {
@@ -93,4 +94,32 @@ export function maintenanceSummary(dataRoot, opts = {}) {
     out.ok = true;
   } catch { /* ignore */ }
   return out;
+}
+
+/** 对指定数据库文件执行只读 quick_check；不改变/不重建/不删除数据库。 */
+export function checkDatabaseFile(file) {
+  if (!file || !existsSync(file)) return { ok: true, skipped: true, file: String(file || '') };
+  let db;
+  try {
+    db = new DatabaseSync(String(file), { readOnly: true });
+    const r = sqliteHealth(db);
+    return { ...r, file: String(file), skipped: false };
+  } catch (e) {
+    return { ok: false, file: String(file), result: String(e?.message || e), skipped: false };
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+/** 周期性维护：临时文件/日志 + 已知 memory.db 只读健康检查；不扫描未知目录、不改数据库正文。 */
+export function runPeriodicMaintenance(dataRoot, opts = {}) {
+  const root = String(dataRoot || '');
+  const base = runStartupMaintenance(root, opts);
+  if (!root) return { ...base, dbHealth: { ok: true, skipped: true } };
+  let dbHealth = { ok: true, skipped: true };
+  try {
+    const file = opts.dbFile || join(root, '.qqbot', 'memory.db');
+    dbHealth = checkDatabaseFile(file);
+  } catch (e) { dbHealth = { ok: false, result: String(e?.message || e), skipped: false }; }
+  return { ...base, dbHealth };
 }

@@ -149,7 +149,7 @@ function assertPrivateMediaTarget(localPath, target, config) {
         throw new Error('私密图像/数据只允许主人或特别关心的人查看');
 }
 import { ensureSingleInstance } from '../../scripts/dsh-instance-guard.mjs';
-import { runStartupMaintenance } from '../features/maintenance.js';
+import { runStartupMaintenance, runPeriodicMaintenance } from '../features/maintenance.js';
 import { handlePlatformRecall } from '../features/recall-control.js';
 // [qqbot-mod] bot-status —— bot ws 在线状态**事件驱动落盘**（2026-10-31 主人反馈"🟢 QQ 在线无效"）：
 // ready/resumed/error/start-failed 每次都写 {dataRoot}/.qqbot/bot-status.json，
@@ -322,6 +322,28 @@ function replyTargetOfInteraction(event, _ctx, _manager) {
     // 兜底: 群聊 member_openid 只能推群, 但没有 group_openid 无法构造 → 空 target(上层会忽略)
     return { scope: (e?.chat_type === 1 || e?.scene === 'group') ? 'group' : 'c2c', targetId: e?.group_member_openid ?? '' };
 }
+/** 宿主 cordis-plugin-timer 可用时使用 ctx.interval（随 fiber 自动释放），仅在宿主缺服务时退回原生定时器。 */
+export function hostInterval(ctx, fn, ms) {
+    if (ctx && typeof ctx.interval === 'function') {
+        try {
+            const dispose = ctx.interval(fn, ms);
+            try { globalThis.__qqbotHostCapabilities = { ...(globalThis.__qqbotHostCapabilities || {}), timer: 'cordis-plugin-timer' }; } catch { /* 诊断标记失败不影响定时器 */ }
+            return { host: true, dispose };
+        }
+        catch { /* 退回原生定时器 */ }
+    }
+    const timer = setInterval(fn, ms);
+    timer.unref?.();
+    return { host: false, dispose: () => clearInterval(timer) };
+}
+export function stopHostInterval(handle) {
+    if (!handle) return;
+    try {
+        if (typeof handle.dispose === 'function') handle.dispose();
+        else clearInterval(handle);
+    }
+    catch { /* 清理失败不影响后续拆卸 */ }
+}
 export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     const manager = new SessionManager(ctx, agents, config, logger);
     // 2026-10-22: 账号包要用机器人 token 通道（素材上传），这里把凭据放全局供 pack 读取
@@ -342,10 +364,18 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     catch { /* ignore */ }
     // 实例标识(settingsNs), 全 bootstrap 共用: 注册表按 ns 隔离(B类修复 2026-09-11)
     const myNs = config.settingsNs?.trim() || 'im-qqbot';
-    // 长期运行维护：只清理插件自有 .qqbot/*.tmp（24h）并轮转已知插件日志；不碰用户附件/历史/数据库。
+    // 长期运行维护：只清理插件自有 .qqbot/*.tmp（24h）、轮转已知插件日志，并对 memory.db 做只读 quick_check。
+    let maintenanceTimer;
     try {
-        const _m = runStartupMaintenance(dataRootOf(config));
-        if (_m.removedTemp || _m.rotated) logger.info(`[maintenance] 启动回收 temp=${_m.removedTemp} rotated=${_m.rotated}`);
+        const _m = runPeriodicMaintenance(dataRootOf(config));
+        if (_m.removedTemp || _m.rotated || (_m.dbHealth && _m.dbHealth.ok === false)) logger.info(`[maintenance] 启动回收 temp=${_m.removedTemp} rotated=${_m.rotated} db=${_m.dbHealth?.ok === false ? '异常' : '正常'}`);
+        // 每 6 小时一次；不逐条消息执行，异常只记录诊断不自动改库。
+        maintenanceTimer = hostInterval(ctx, () => {
+            try {
+                const r = runPeriodicMaintenance(dataRootOf(config));
+                if (r.dbHealth && r.dbHealth.ok === false) logger.warn(`[maintenance] memory.db 健康检查异常（未自动修改数据库）: ${String(r.dbHealth.result || '').slice(0, 120)}`);
+            } catch { /* 周期维护失败不影响聊天 */ }
+        }, 6 * 60 * 60 * 1000);
     } catch { /* 维护失败不影响启动 */ }
     // ★★ 0.1.6 首装补丁（只缺省才写 + 只补缺失文件，绝不覆盖用户改动）★★
     //   为什么放在这里：settings 服务此时可用，且早于 bot 连接 —— 扩展必须在网关起链之前就位，
@@ -1512,11 +1542,10 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         // 实时心跳证据（5s）：bot-status.json 只在 ready/resumed/error 事件时写，
         // 长时间在线时其时间戳会变旧。心跳独立落盘，供主副机状态判定与设置页区分
         // 「实时心跳在线」与「历史事件在线」，不把 ready 当成永久在线凭证。
-        gatewayHeartbeatTimer = setInterval(writeGatewayHeartbeat, 5000);
-        if (gatewayHeartbeatTimer.unref) gatewayHeartbeatTimer.unref();
+        gatewayHeartbeatTimer = hostInterval(ctx, writeGatewayHeartbeat, 5000);
         writeGatewayHeartbeat();
         // 面板「立即重连 / 修白名单后重连」：settings-host 只写一个请求文件，这里消费
-        requestTimer = setInterval(() => {
+        requestTimer = hostInterval(ctx, () => {
             const f = join(connDataRoot, '.qqbot', 'reconnect-request.json');
             try {
                 if (!qqExistsSync(f))
@@ -1528,12 +1557,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             retryStep = 0;
             void forceReconnect('panel-request');
         }, 5000);
-        if (requestTimer.unref)
-            requestTimer.unref();
         // 校园网出口 IP 会漂 —— 30 分钟核一次，别等断了 60 秒一轮才发现
-        ipWatchTimer = setInterval(() => { void checkIpDrift(); }, 30 * 60 * 1000);
-        if (ipWatchTimer.unref)
-            ipWatchTimer.unref();
+        ipWatchTimer = hostInterval(ctx, () => { void checkIpDrift(); }, 30 * 60 * 1000);
         // M3 定时唤醒调度器(与 bot 同生命周期; 任务到点 followup → 回复经出站链路主动推送)
         stopScheduler = startScheduler(manager, config, logger);
         // 2026-11-18（v0.1.7）：profile 依赖自检 —— 老用户升级后如果 profile 里还是
@@ -1612,8 +1637,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         // 重启后尽快补一次（10s 内），之后每 2 分钟巡检：积压必须自己冒出来，不能等人催。
         catchupKick = setTimeout(() => { void runQqCatchup(); }, 10_000);
         catchupKick.unref?.();
-        catchupTimer = setInterval(() => { void runQqCatchup(); }, 2 * 60_000);
-        catchupTimer.unref?.();
+        catchupTimer = hostInterval(ctx, () => { void runQqCatchup(); }, 2 * 60_000);
         // 入群申请轮询(2026-09-09 主人定, 事件驱动兜底): 定时拉各群审批列表,
         // 有新增就唤醒 LLM 提醒主人; live config 控制(Web 设置热更, 无需重启)。
         stopJoinPoll = startJoinRequestPolling(manager, config, logger);
@@ -1765,17 +1789,15 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         };
         // 会话自设定时 ticker: 5s 粒度(原 30s → 一次性任务延迟上限 30s 太大, 主人实测 11:35 任务 11:36 才发;
         // 任务量小 store 内存读, 5s 开销可忽略) → 延迟压到 ≤5s。
-        scheduleTicker = setInterval(tickSchedule, 5_000);
-        scheduleTicker.unref?.();
+        scheduleTicker = hostInterval(ctx, tickSchedule, 5_000);
         logger.info(`[schedule] ticker 启动 (5s, dataDir=${scheduleDataDir})`);
         // botplay 过期卡定期清理(Phase2): 60s 扫一次, 防内存积压(卡默认最长 600s 存活)
-        botplaySweeper = setInterval(() => {
+        botplaySweeper = hostInterval(ctx, () => {
             try {
                 botplayController?.sweepExpired();
             }
             catch { /* ignore */ }
         }, 60_000);
-        botplaySweeper.unref?.();
     };
     ctx.effect(() => {
         let hostLease, hostRetry;
@@ -1811,11 +1833,12 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             writeGatewayHeartbeat();
             clearTimeout(hostRetry);
             clearTimeout(retryTimer);
-            clearInterval(gatewayHeartbeatTimer);
-            clearInterval(ipWatchTimer);
-            clearInterval(requestTimer);
+            stopHostInterval(gatewayHeartbeatTimer);
+            stopHostInterval(ipWatchTimer);
+            stopHostInterval(requestTimer);
             clearTimeout(catchupKick);
-            clearInterval(catchupTimer);
+            stopHostInterval(catchupTimer);
+            stopHostInterval(maintenanceTimer);
             logger.info('Shutting down');
             registerApprovalController(myNs, undefined);
             registerQuestionController(myNs, undefined);
@@ -1830,10 +1853,10 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             stopJoinPoll?.();
             outboundHandler.dispose?.();
             if (scheduleTicker) {
-                clearInterval(scheduleTicker);
+                stopHostInterval(scheduleTicker);
                 scheduleTicker = undefined;
             }
-            clearInterval(botplaySweeper);
+            stopHostInterval(botplaySweeper);
             flushStickerGate();
             try { await disposeSetupMiddlewares(manager); } catch { /* 清理失败不影响拆卸 */ }
             try {
