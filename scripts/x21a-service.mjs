@@ -9,7 +9,7 @@ import {promisify} from 'node:util'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {configOf} from '../dist/features/dsh-pair.js'
 
-import {applyControl,configure,account,owner,enable,disable,gateway,leaseValid,renew,handlePhoneControl,handleHandbackRequest,observePeerHeartbeat,cachedAck,controlPaused,readControl,applyArbiterGrant,applyArbiterRenewal,fenceArbiterGrant,fingerprint,phoneWorkState,archiveReleasedHandback,freezeAdmission,clearAdmissionFreeze,wxOwner,wxLeaseValid,enableWx,disableWx,releaseArbiterWechat,nodeId} from './x21a-live.mjs'
+import {applyControl,configure,account,owner,enable,disable,gateway,leaseValid,renew,handlePhoneControl,handleHandbackRequest,observePeerHeartbeat,cachedAck,controlPaused,readControl,applyArbiterGrant,applyArbiterRenewal,fenceArbiterGrant,fingerprint,phoneWorkState,archiveReleasedHandback,freezeAdmission,clearAdmissionFreeze,wxOwner,wxLeaseValid,enableWx,disableWx,releaseArbiterWechat,nodeId,nodePublicKeyPem,releaseWxForHandoff,renewWx} from './x21a-live.mjs'
 import {createArbiterClient} from './ha-arbiter-client.mjs'
 import {phoneBuildId} from './ha-module.mjs'
 const root=process.cwd()
@@ -84,7 +84,8 @@ function wxStateInfo(){
     inFlight,
     queued,
     work:work||null,
-    error:wxLastError||''
+    error:wxLastError||'',
+    nodePublicKey:nodePublicKeyPem()
   }
 }
 function wxPort(){
@@ -694,6 +695,28 @@ const server=createServer({cert:c.cert,ca:c.ca,key:readFileSync(c.dir+'/node.key
           const saved=disableWx(JSON.parse(data))
           return json(res,200,{ok:true,wx:wxStateInfo(),released:true,epoch:saved.epoch})
         }catch(e){return json(res,409,{ok:false,error:'wx-return-rejected',detail:String(e?.message||e)})}
+      }
+      case '/wx-handoff': {
+        // 当前持权端主动交接给指定目标：在途任务清空后签发新代次凭证并原子停发本机。
+        if(!appMode||!flashKey())return res.writeHead(409).end()
+        let data=''
+        for await(const part of req){data+=part;if(data.length>16384)throw Error()}
+        try{
+          if(!wxWorkIdle())return json(res,409,{ok:false,error:'wx-in-flight',wx:wxStateInfo()})
+          const body=JSON.parse(data||'{}')
+          const {grant,issuerPublicKey}=releaseWxForHandoff({target:body.target,leaseExpiresAt:body.leaseExpiresAt})
+          return json(res,200,{ok:true,released:true,grant,issuerPublicKey,epoch:grant.epoch,wx:wxStateInfo()})
+        }catch(e){return json(res,409,{ok:false,error:'wx-handoff-rejected',detail:String(e?.message||e)})}
+      }
+      case '/wx-renew': {
+        // 同一签发者、同一代次的续租凭证；签名/部署/账号/租约增长任一不满足即拒绝。
+        if(!appMode||!flashKey())return res.writeHead(409).end()
+        let data=''
+        for await(const part of req){data+=part;if(data.length>16384)throw Error()}
+        try{
+          const saved=renewWx(JSON.parse(data))
+          return json(res,200,{ok:true,wx:wxStateInfo(),epoch:saved.epoch,leaseExpiresAt:saved.leaseExpiresAt})
+        }catch(e){return json(res,409,{ok:false,error:'wx-renew-rejected',detail:String(e?.message||e)})}
       }
       case '/model-test': {
         if(!appMode || !flashKey())return res.writeHead(403).end()

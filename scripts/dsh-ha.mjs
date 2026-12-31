@@ -253,13 +253,44 @@ export function applyPrimaryArbiterResult(state, result, cfg) {
   return state;
 }
 
-let cachedAddress,validUntil=0;
-export function phoneAddress() {
-  if (cachedAddress && Date.now()<validUntil)return cachedAddress;
+const NODE_HOST_PATTERNS = { x21a: /^vivo[ _-]X21A$/i, tb132fu: /^pad-pro-2022/i };
+const addressCache = new Map();
+/** 按节点名解析在线备用端（手机优先；平板为可选第二微信备用）。 */
+export function phoneAddress(node = 'x21a') {
+  const key = String(node || 'x21a');
+  const hit = addressCache.get(key);
+  if (hit && Date.now() < hit.validUntil) return hit.address;
+  const pattern = NODE_HOST_PATTERNS[key];
+  if (!pattern) throw new Error('未知备用节点 ' + key);
   const hosts = JSON.parse(execFileSync('tailscale', ['status', '--json'], { windowsHide: true, encoding: 'utf8', timeout: 7000 }));
-  const phones = Object.values(hosts.Peer || {}).filter((p) => p.OS === 'android' && /^vivo[ _-]X21A$/i.test(p.HostName) && p.Online);
-  if (phones.length !== 1) throw new Error('Tailscale 需要一台在线的 vivo X21A');
-  validUntil=Date.now()+30000;return cachedAddress=phones[0].TailscaleIPs[0];
+  const peers = Object.values(hosts.Peer || {}).filter((p) => p.OS === 'android' && pattern.test(p.HostName) && p.Online);
+  if (peers.length !== 1) throw new Error('Tailscale 需要一台在线的 ' + key);
+  const address = peers[0].TailscaleIPs[0];
+  addressCache.set(key, { address, validUntil: Date.now() + 30000 });
+  return address;
+}
+
+/** 节点定向传输身份：原备用手机沿用既有配对；平板等第二备用需在主机的 peers/<node>.json 单独配对（含各自 pin/证书与部署绑定）。 */
+export function nodeTransport(c = haConfig(), node = 'x21a') {
+  if (node === c.peer || node === 'x21a') {
+    return { host: phoneAddress(node), pin: c.pin, cert: c.cert, ca: c.ca, dir: c.dir, nodeKeyPath: join(c.dir, 'node.key') };
+  }
+  const file = join(c.dir, 'peers', node + '.json');
+  let o;
+  try { o = JSON.parse(readFileSync(file, 'utf8')); } catch { throw new Error('备用节点 ' + node + ' 未与主机配对：缺少 ' + file); }
+  if (String(o.node || '') !== node) throw new Error('备用节点配对文件身份不符：' + file);
+  if (o.deployment !== undefined && c.deployment !== undefined && o.deployment !== c.deployment) throw new Error('备用节点部署不一致：' + node);
+  if (String(o.primary || c.primary) !== String(c.primary)) throw new Error('备用节点主服务器绑定不一致：' + node);
+  if (typeof o.pin !== 'string' || !o.pin) throw new Error('备用节点缺少证书指纹：' + node);
+  let cert = o.cert, ca = o.ca;
+  try { cert = readFileSync(join(c.dir, 'peers', node + '.cert')); ca = o.ca ? readFileSync(join(c.dir, 'peers', node + '.ca')) : c.ca; } catch { /* 允许内联 PEM */ }
+  return { host: phoneAddress(node), pin: o.pin, cert: cert || c.cert, ca: ca || c.ca, dir: c.dir, nodeKeyPath: o.keyPath || join(c.dir, 'node.key') };
+}
+
+/** 按节点发起到备用端的 HTTPS 控制/同步请求（节点定向，不会回退到默认手机地址）。 */
+export function nodeCall(cmd, frame, { cfg = haConfig(), node = 'x21a', timeoutMs = 12000 } = {}) {
+  const t = nodeTransport(cfg, node);
+  return phoneCall(cmd, frame, { ...cfg, pin: t.pin, cert: t.cert, ca: t.ca, nodeKeyPath: t.nodeKeyPath }, t.host, timeoutMs);
 }
 
 export function phoneCall(cmd, frame, c = haConfig(), host = phoneAddress(), timeoutMs = 12000, jpeg = false) {
@@ -267,9 +298,9 @@ export function phoneCall(cmd, frame, c = haConfig(), host = phoneAddress(), tim
     const body = frame === undefined ? undefined : JSON.stringify(frame);
     const req = httpsRequest({
       host, port: 18446, path: '/' + cmd, method: 'POST', agent, headers:jpeg?{accept:'image/jpeg'}:{},
-      key: readFileSync(join(c.dir, 'node.key')), cert: c.cert, ca: c.ca,
+      key: readFileSync(c.nodeKeyPath || join(c.dir, 'node.key')), cert: c.cert, ca: c.ca,
       rejectUnauthorized: true,
-      checkServerIdentity: (_, cert) => cert.fingerprint256 === c.pin ? undefined : Error('手机证书不匹配'),
+      checkServerIdentity: (_, cert) => cert.fingerprint256 === c.pin ? undefined : Error('备用端证书不匹配'),
       signal: AbortSignal.timeout(timeoutMs),
     }, (res) => {
       if(jpeg && res.statusCode===200 && res.headers['content-type']==='image/jpeg'){
@@ -290,7 +321,7 @@ export function phoneCall(cmd, frame, c = haConfig(), host = phoneAddress(), tim
         } catch (e) { fail(e); }
       });
     });
-    req.on('error',err=>{validUntil=0;fail(err)});
+    req.on('error',err=>{addressCache.clear();fail(err)});
     req.end(body);
   });
 }
@@ -966,9 +997,9 @@ export async function haStatus({ cfg = haConfig(), remote = true } = {}) {
 }
 
 /** 双向增量数据同步：消息历史归档 → 正式业务库合并 → 回执对账 → 业务表双向增量 → 配对日志。 */
-export async function syncBusiness({ cfg = haConfig(), full = false, duplex = true } = {}) {
-  const result = { ok: true, historyAdded: 0, mergedChat: 0, phoneToPc: {}, pcToPhone: {}, receipts: null, duplex: null, pair: null };
-  if (duplex) {
+export async function syncBusiness({ cfg = haConfig(), full = false, duplex = true, node = 'x21a' } = {}) {
+  const result = { ok: true, node, historyAdded: 0, mergedChat: 0, phoneToPc: {}, pcToPhone: {}, receipts: null, duplex: null, pair: null };
+  if (duplex && node === 'x21a') {
     try {
       const state = loadHaState(PC_DATA_ROOT);
       result.duplex = await duplexRound(cfg, state, [{ kind: 'heartbeat', body: JSON.stringify({ at: Date.now(), owner: state.owner, epoch: state.epoch }) }]);
@@ -977,12 +1008,15 @@ export async function syncBusiness({ cfg = haConfig(), full = false, duplex = tr
   const appId = businessAppId(cfg);
   if(!appId||appId==='mock')throw Error('missing business account');
   const accountHash = createHash('sha256').update(appId).digest('hex');
+  // 节点定向：所有请求都发往指定备用端（手机或平板），不会回退到默认手机地址；游标按来源节点隔离。
+  const cursorSide = node === 'x21a' ? 'phone' : node;
+  const call = (cmd, frame, timeoutMs = 12000) => nodeCall(cmd, frame, { cfg, node, timeoutMs });
   try {
-    const status=await phoneCall('status',undefined,cfg);
+    const status = await call('status');
     // 恢复核对证据：副机网关是否已停/失权、旧 epoch 是否低于主机新 grant、在途/未决写是否清零。
     result.phone = { phase: status?.phase, standbyOnly: status?.standbyOnly, qq: status?.qq || null, wx: status?.wx || null, work: status?.work || null };
-    if(status.inboxVersion===1)result.inboxAdded=await pullInbox(RECOVERY_DB,accountHash,cursor=>phoneCall('inbox',cursor,cfg));
-    const archive = await pullHistory(RECOVERY_DB, accountHash, (cursor) => phoneCall('history', cursor, cfg, phoneAddress(), 20000));
+    if(status.inboxVersion===1)result.inboxAdded=await pullInbox(RECOVERY_DB,accountHash,cursor=>call('inbox',cursor));
+    const archive = await pullHistory(RECOVERY_DB, accountHash, (cursor) => call('history', cursor, 20000));
     result.historyAdded = archive.added;
     {
       const merged=mergeRecoveryArchive({dataRoot:PC_DATA_ROOT,recoveryPath:RECOVERY_DB,account:accountHash});
@@ -992,35 +1026,37 @@ export async function syncBusiness({ cfg = haConfig(), full = false, duplex = tr
     }
   } catch (e) { result.historyError = e.message; }
   try {
-    result.receipts = await compareReceipts(PC_DATA_ROOT, appId, RECOVERY_DB, (cursor) => phoneCall('receipts', cursor, cfg));
+    result.receipts = await compareReceipts(PC_DATA_ROOT, appId, RECOVERY_DB, (cursor) => call('receipts', cursor));
   } catch (e) { result.receiptError = e.message; }
-  // 双向业务增量（记录级只增不覆盖；每轮有界，后续轮次按游标继续）
+  // 双向业务增量（记录级只增不覆盖；每轮有界，后续轮次按来源节点游标继续）
   try {
-    const remoteDelta = await phoneCall('business-delta', { cursor: readSyncCursor('phone'), limit: 256 }, cfg);
+    const remoteDelta = await call('business-delta', { cursor: readSyncCursor(cursorSide), limit: 256 });
     if (!remoteDelta?.tables || typeof remoteDelta.done!=='boolean')throw Error('invalid business response');
     if (remoteDelta && remoteDelta.tables) {
       const delta = { ...remoteDelta, id: createHash('sha256').update(JSON.stringify(remoteDelta)).digest('hex').slice(0, 32) };
-      result.phoneToPc = applyBusinessDelta({ dataRoot: PC_DATA_ROOT, delta, origin: cfg.peer });
+      result.phoneToPc = applyBusinessDelta({ dataRoot: PC_DATA_ROOT, delta, origin: node });
       if(!result.phoneToPc.ok)throw Error('local merge failed');
       result.morePhone=!remoteDelta.done;
-      writeSyncCursor('phone', remoteDelta.cursor);
+      writeSyncCursor(cursorSide, remoteDelta.cursor);
     }
   } catch (e) { result.phoneToPcError = e.message; }
   try {
     const localDelta = exportBusinessDelta({ dataRoot: PC_DATA_ROOT, cursor: readSyncCursor('pc'), limit: 256 });
     if (!localDelta.done) {
       const delta = { ...localDelta, id: createHash('sha256').update(JSON.stringify(localDelta.tables)).digest('hex').slice(0, 32) };
-      result.pcToPhone = await phoneCall('business-apply', { delta, origin: cfg.node }, cfg, phoneAddress(), 20000);
+      result.pcToPhone = await call('business-apply', { delta, origin: cfg.node }, 20000);
       if(!result.pcToPhone.ok)throw Error('remote merge failed');
       result.morePc=true;
       writeSyncCursor('pc', localDelta.cursor);
     }
   } catch (e) { result.pcToPhoneError = e.message; }
-  try {
-    const pair = openPair(cfg);
-    try { result.pair = await syncPair(pair, (frame) => phoneCall('sync', frame, cfg)); }
-    finally { pair.close(); }
-  } catch (e) { result.pairError = e.message; }
+  if (node === 'x21a') {
+    try {
+      const pair = openPair(cfg);
+      try { result.pair = await syncPair(pair, (frame) => phoneCall('sync', frame, cfg)); }
+      finally { pair.close(); }
+    } catch (e) { result.pairError = e.message; }
+  }
   if (result.pairError || result.historyError || result.receiptError || result.phoneToPcError || result.pcToPhoneError ||
       result.duplex?.ok === false || result.pair?.ok === false) result.ok = false;
   return result;

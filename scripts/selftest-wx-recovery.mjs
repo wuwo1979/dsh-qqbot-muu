@@ -110,19 +110,48 @@ console.log('PASS private/group routing through batch and queue, mention and dup
  d.close()
 }
 console.log('PASS cross-source duplicate ingress filtered before persistence')
-// 副机独立授权：有效私有文件允许发送；缺失/过期/账号不符/全局暂停全部拒绝。
+// 副机独立授权：主机签名的私有凭证文件允许发送；无签名旧格式/缺失/过期/账号或部署不符/身份缺失/全局暂停全部拒绝。
+const {generateKeyPairSync,randomBytes}=await import('node:crypto')
+const {channelGrantBody,signChannelGrant}=await import('../dist/features/ha-channel-grant.js')
+const pcKey=generateKeyPairSync('ed25519',{privateKeyEncoding:{type:'pkcs8',format:'pem'},publicKeyEncoding:{type:'spki',format:'pem'}})
+const trustFile=join(root,'trusted-issuers.json')
+writeFileSync(trustFile,JSON.stringify({pc:pcKey.publicKey}))
 process.env.DSH_WX_GRANT_FILE=join(root,'wx-owner.json')
 process.env.DSH_WX_ACCOUNT='acct-1'
 process.env.DSH_WX_CONTROL_FILE=join(root,'ha-control.json')
+process.env.DSH_WX_TRUST_FILE=trustFile
+process.env.DSH_WX_NODE='x21a'
+process.env.DSH_HA_DEPLOYMENT='muu'
+const signedRecord=(over={})=>{
+ const body={...channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account:'acct-1',deployment:'muu',issuer:'pc',target:'x21a',epoch:3,leaseExpiresAt:Date.now()+60000,issuedAt:Date.now()})}
+ const grant=signChannelGrant(body,pcKey.privateKey)
+ return {schema:1,channel:'wechat',node:'x21a',enabled:true,epoch:3,leaseExpiresAt:grant.leaseExpiresAt,account:'acct-1',issuer:'pc',grantId:grant.grantId,deployment:'muu',signed:true,grant,...over}
+}
 assert.equal(c.canSendNow(),false,'授权文件缺失必须拒绝')
+// 旧式无签名平铺授权文件不再接受（可被任意本地文件伪造）
 writeFileSync(join(root,'wx-owner.json'),JSON.stringify({schema:1,channel:'wechat',node:'x21a',enabled:true,epoch:3,leaseExpiresAt:Date.now()+60000,account:'acct-1'}))
-assert.equal(c.canSendNow(),true,'有效副机微信授权应放行')
-writeFileSync(join(root,'wx-owner.json'),JSON.stringify({schema:1,channel:'wechat',node:'x21a',enabled:true,epoch:3,leaseExpiresAt:Date.now()-1,account:'acct-1'}))
+assert.equal(c.canSendNow(),false,'无签名旧式授权必须拒绝')
+writeFileSync(join(root,'wx-owner.json'),JSON.stringify(signedRecord()))
+assert.equal(c.canSendNow(),true,'有效主机签名副机微信授权应放行')
+// 过期：签名有效但租约已过
+writeFileSync(join(root,'wx-owner.json'),JSON.stringify(signedRecord({leaseExpiresAt:Date.now()-1})))
 assert.equal(c.canSendNow(),false,'过期授权必须拒绝')
-writeFileSync(join(root,'wx-owner.json'),JSON.stringify({schema:1,channel:'wechat',node:'x21a',enabled:true,epoch:3,leaseExpiresAt:Date.now()+60000,account:'other'}))
+// 账号不符
+writeFileSync(join(root,'wx-owner.json'),JSON.stringify(signedRecord({account:'other'})))
 assert.equal(c.canSendNow(),false,'账号不符必须拒绝')
-writeFileSync(join(root,'wx-owner.json'),JSON.stringify({schema:1,channel:'wechat',node:'x21a',enabled:true,epoch:3,leaseExpiresAt:Date.now()+60000,account:'acct-1'}))
+// 部署不符
+writeFileSync(join(root,'wx-owner.json'),JSON.stringify(signedRecord({deployment:'stars'})))
+assert.equal(c.canSendNow(),false,'部署不符必须拒绝')
+// 缺少本机节点身份：不得默认借用手机身份
+delete process.env.DSH_WX_NODE
+writeFileSync(join(root,'wx-owner.json'),JSON.stringify(signedRecord()))
+assert.equal(c.canSendNow(),false,'缺少节点身份必须拒绝')
+process.env.DSH_WX_NODE='x21a'
+// 凭证被篡改（租约改长）：验签失败
+{ const ok=signedRecord(); writeFileSync(join(root,'wx-owner.json'),JSON.stringify({...ok,leaseExpiresAt:ok.leaseExpiresAt+3600000})); assert.equal(c.canSendNow(),false,'篡改租约必须拒绝') }
+// 全局暂停
+writeFileSync(join(root,'wx-owner.json'),JSON.stringify(signedRecord()))
 writeFileSync(join(root,'ha-control.json'),JSON.stringify({schema:1,pause:'pause-all'}))
 assert.equal(c.canSendNow(),false,'全局暂停时微信也不得外发')
-delete process.env.DSH_WX_GRANT_FILE;delete process.env.DSH_WX_ACCOUNT;delete process.env.DSH_WX_CONTROL_FILE
-console.log('PASS phone channel grant validation')
+delete process.env.DSH_WX_GRANT_FILE;delete process.env.DSH_WX_ACCOUNT;delete process.env.DSH_WX_CONTROL_FILE;delete process.env.DSH_WX_TRUST_FILE;delete process.env.DSH_WX_NODE;delete process.env.DSH_HA_DEPLOYMENT
+console.log('PASS phone channel grant validation (signed only, expiry, account/deployment/node bindings, tamper, global pause)')

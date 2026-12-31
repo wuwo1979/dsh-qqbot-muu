@@ -27,8 +27,8 @@ function newRoot() { return mkdtempSync(join(tmpdir(), 'ha-wechat-tablet-')) }
 function baseState(extra = {}) {
   return { ...defaultHaState({ node: 'pc' }), appId: 'fixture', account: ACCOUNT, nodeKeys, ...extra }
 }
-function issue(from, to, epoch, { leaseExpiresAt = LEASE, account = ACCOUNT, issuedAt = T0, channel = 'wechat', deployment = 'muu' } = {}) {
-  const body = channelGrantBody({ grantId: randomBytes(16).toString('hex'), channel, account, deployment, issuer: from, target: to, epoch, leaseExpiresAt, issuedAt })
+function issue(from, to, epoch, { leaseExpiresAt = LEASE, account = ACCOUNT, issuedAt = T0, channel = 'wechat', deployment = 'muu', renewal = false } = {}) {
+  const body = channelGrantBody({ grantId: randomBytes(16).toString('hex'), channel, account, deployment, issuer: from, target: to, epoch, leaseExpiresAt, issuedAt, renewal })
   return signChannelGrant(body, keys[from].privateKey)
 }
 function assertDenied(fn, re) { assert.throws(fn, (e) => e instanceof HAError && re.test(e.message)) }
@@ -207,4 +207,40 @@ function assertDenied(fn, re) { assert.throws(fn, (e) => e instanceof HAError &&
   } finally { rmSync(root, { recursive: true, force: true }) }
 }
 
-console.log('PASS wechat standby list (phone first, tablet optional), signed grant binding, no self-grant, replay/stale denial, lease expiry, pc→phone→tablet→phone→pc chain, QQ isolation, arbiter-signed tablet takeover')
+// 9) 部署绑定必填：凭证体/校验都不得省略部署；缺少即拒绝
+{
+  const root = newRoot()
+  try {
+    assert.throws(() => channelGrantBody({ grantId: randomBytes(16).toString('hex'), channel: 'wechat', account: ACCOUNT, deployment: '', issuer: 'pc', target: 'x21a', epoch: 1, leaseExpiresAt: LEASE, issuedAt: T0 }), /deployment/)
+    const g = issue('pc', 'x21a', 1)
+    assert.equal(verifyChannelGrant({ ...g, deployment: '' }, { target: 'x21a', account: ACCOUNT, deployment: 'muu', channel: 'wechat', now: T0, publicKeyPem: keys.pc.publicKey }).reason, 'DEPLOYMENT_MISSING')
+    assert.equal(consumeChannelGrant(root, { ...g, deployment: '' }, { target: 'x21a', account: ACCOUNT, deployment: 'muu', channel: 'wechat', now: T0, publicKeyPem: keys.pc.publicKey }).reason, 'DEPLOYMENT_MISSING')
+    // 主机的持久化闸门同样校验部署
+    const s = baseState({ wechatStandbys: ['x21a', 'tb132fu'] })
+    const ok = consumeChannelGrant(root, g, { target: 'x21a', account: ACCOUNT, deployment: 'muu', channel: 'wechat', now: T0, publicKeyPem: keys.pc.publicKey })
+    assert.equal(ok.ok, true)
+    saveHaState(root, { ...s, channels: { wechat: { owner: 'x21a', state: 'ACTIVE', epoch: 1, leaseExpiresAt: LEASE, grantId: g.grantId, issuer: 'pc', account: ACCOUNT, grant: g } } })
+    assertDenied(() => assertChannelCanSend({ dataRoot: root, node: 'x21a', channel: 'wechat', deployment: 'stars', now: T0 + 1 }), /DEPLOYMENT_MISMATCH|CHANNEL_/)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+// 10) 续租：同代次 renewal 新编号可延长；重放、未标记续租、换签发者/目标、未延长均拒绝
+{
+  const root = newRoot()
+  try {
+    const opts = (now) => ({ target: 'x21a', account: ACCOUNT, deployment: 'muu', channel: 'wechat', now, publicKeyPem: keys.pc.publicKey, maxLeaseMs: 30 * 60_000 })
+    const g1 = issue('pc', 'x21a', 1, { leaseExpiresAt: T0 + 10 * 60_000 })
+    assert.equal(consumeChannelGrant(root, g1, opts(T0)).ok, true)
+    assert.equal(consumeChannelGrant(root, issue('pc', 'x21a', 1, { leaseExpiresAt: T0 + 25 * 60_000, renewal: true }), opts(T0 + 60_000)).ok, true)
+    const r2 = issue('pc', 'x21a', 1, { leaseExpiresAt: T0 + 50 * 60_000, renewal: true })
+    const v2 = consumeChannelGrant(root, r2, { ...opts(T0 + 60_000), maxLeaseMs: 60 * 60_000 })
+    assert.equal(v2.ok, true); assert.equal(v2.ledger.channels.wechat.active.leaseExpiresAt, T0 + 50 * 60_000)
+    assert.equal(consumeChannelGrant(root, r2, { ...opts(T0 + 60_000), maxLeaseMs: 60 * 60_000 }).reason, 'GRANT_REPLAY')
+    assert.equal(consumeChannelGrant(root, issue('pc', 'x21a', 1, { leaseExpiresAt: T0 + 55 * 60_000 }), { ...opts(T0 + 60_000), maxLeaseMs: 60 * 60_000 }).reason, 'STALE_GRANT')
+    assert.equal(consumeChannelGrant(root, issue('pc', 'x21a', 1, { leaseExpiresAt: T0 + 40 * 60_000, renewal: true }), { ...opts(T0 + 60_000), maxLeaseMs: 60 * 60_000 }).reason, 'RENEWAL_NOT_EXTENDED')
+    // 换签发者续租（平板为手机续一段主机签发的授权）：拒绝
+    assert.equal(consumeChannelGrant(root, issue('tb132fu', 'x21a', 1, { leaseExpiresAt: T0 + 55 * 60_000, renewal: true }), { ...opts(T0 + 60_000), publicKeyPem: keys.tb132fu.publicKey, maxLeaseMs: 60 * 60_000 }).reason, 'RENEWAL_ISSUER_MISMATCH')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+console.log('PASS wechat standby list (phone first, tablet optional), signed grant binding, deployment required, no self-grant, replay/stale denial, renewal extend/replay/issuer rules, lease expiry, pc→phone→tablet→phone→pc chain, QQ isolation, arbiter-signed tablet takeover')

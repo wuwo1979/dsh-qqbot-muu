@@ -13,7 +13,7 @@ process.chdir(resolve(scripts,'..'))
 // Wireless operations have no USB, registry or Explorer side effects.
 const c=configOf('secrets/muu-pc/pair.json')
 const action=process.argv[2] || 'open'
-if(!['status','open','web','check','start','stop','camera','sync','standby','resume','model-test','takeover','return','diagnosis','wx-status','wx-takeover','wx-return','wx-standbys'].includes(action)) throw Error('status | open | web | check | start | stop | camera | sync | standby | resume | model-test | takeover | return | diagnosis | wx-status | wx-takeover | wx-return | wx-standbys')
+if(!['status','open','web','check','start','stop','camera','sync','standby','resume','model-test','takeover','return','diagnosis','wx-status','wx-takeover','wx-return','wx-standbys','wx-handoff','wx-renew'].includes(action)) throw Error('status | open | web | check | start | stop | camera | sync | standby | resume | model-test | takeover | return | diagnosis | wx-status | wx-takeover | wx-return | wx-standbys')
 function address(node='x21a'){
   const hosts=JSON.parse(execFileSync('tailscale',['status','--json'],{windowsHide:true,encoding:'utf8',timeout:7000}))
   const match=node==='x21a'?/^vivo[ _-]X21A$/i:node==='tb132fu'?/^pad-pro-2022/i:null
@@ -22,17 +22,20 @@ function address(node='x21a'){
   if(phones.length!==1)throw Error('Tailscale 需要一台在线的 '+node)
   return phones[0].TailscaleIPs[0]
 }
-function call(host,cmd,frame){
-  return new Promise((ok,fail)=>{
+function call(host,cmd,frame,node='x21a'){
+  return new Promise(async(ok,fail)=>{
+    let t
+    try{const {nodeTransport}=await import('./dsh-ha.mjs');t=nodeTransport(c,node)}catch(e){return fail(e)}
+    if(t.host!==host)fail(Error('目标地址与节点配对不一致：'+node))
     const req=request({host,port:18446,path:'/'+cmd,method:'POST',agent:false,
-      key:readFileSync(join(c.dir,'node.key')),cert:c.cert,ca:c.ca,rejectUnauthorized:true,
-      checkServerIdentity:(_,cert)=>cert.fingerprint256===c.pin ? undefined : Error('手机证书不匹配'),
+      key:readFileSync(t.nodeKeyPath),cert:t.cert,ca:t.ca,rejectUnauthorized:true,
+      checkServerIdentity:(_,cert)=>cert.fingerprint256===t.pin ? undefined : Error('备用端证书不匹配'),
       signal:AbortSignal.timeout(cmd==='model-test'?100000:cmd==='standby'?60000:cmd==='camera'?30000:cmd==='open'?20000:10000)
     },res=>{
       let body=''
       res.on('data',d=>{body+=d})
       res.on('end',()=>{try{
-        if(res.statusCode!==200)throw Error('手机返回 HTTP '+res.statusCode)
+        if(res.statusCode!==200)throw Error('备用端('+node+')返回 HTTP '+res.statusCode)
         ok(JSON.parse(body))
       }catch(e){fail(e)}})
     })
@@ -73,6 +76,67 @@ async function main(){
     console.log(JSON.stringify({ok:true,wechatStandbys:ordered}))
     return
   }
+  if(action==='wx-handoff'||action==='wx-renew'){
+    const home=join(process.env.APPDATA,'dsh-desktop/harness')
+    const cfg=JSON.parse(readFileSync(join(home,'qqbot-settings/desktop/im-qqbot.json')))
+    const root=resolve(cfg.dataRoot||join(cfg.cwd,'dshqqbot'))
+    const account=fingerprint(cfg.appId)
+    const {loadHaState,saveHaState,channelStateOf}=await import('../dist/features/ha-authority.js')
+    const {signChannelGrant,channelGrantBody,consumeChannelGrant}=await import('../dist/features/ha-channel-grant.js')
+    const ha=loadHaState(root),ch=channelStateOf(ha,'wechat'),owner=ch.owner
+    const dep=ha.deployment
+    if(owner===ha.primary||!ch.grant)throw Error('微信渠道当前由主机持有或缺少凭证，无需该操作')
+    if(!dep)throw Error('主机业务权状态缺少部署标识')
+    function pcKey(){
+      const kp=join(c.dir,'wechat-handoff-ed25519.key')
+      if(existsSync(kp)){const privateKey=readFileSync(kp,'utf8');return {privateKey,publicKey:createPublicKey(privateKey).export({type:'spki',format:'pem'})}}
+      const k=generateKeyPairSync('ed25519',{privateKeyEncoding:{type:'pkcs8',format:'pem'},publicKeyEncoding:{type:'spki',format:'pem'}})
+      writeFileSync(kp,k.privateKey,{mode:0o600});return {privateKey:k.privateKey,publicKey:k.publicKey}
+    }
+    const {syncBusiness,reconciled}=await import('./dsh-ha.mjs')
+    const {nodeTransport}=await import('./dsh-ha.mjs')
+    if(action==='wx-handoff'){
+      const args=process.argv.slice(3),ti=args.indexOf('--to'),target=ti>=0?args[ti+1]:''
+      if(!target||target===owner)throw Error('wx-handoff 需要 --to 指定另一台备用设备（手机或平板）')
+      // 交接前先向当前持权端追平数据（节点定向，不经过默认手机地址）。
+      for(let page=0;page<32;page++){const r=await syncBusiness({full:true,duplex:false,node:owner});if(!r.ok||reconciled(r))break;if(!r.morePhone&&!r.morePc)break}
+      const leaseExpiresAt=Date.now()+30*60*1000
+      const host=address(owner)
+      const res=await call(host,'wx-handoff',{target,leaseExpiresAt},owner)
+      if(!res.ok||!res.released||!res.grant||typeof res.issuerPublicKey!=='string'||!res.issuerPublicKey)throw Error(owner+' 未确认签发交接凭证')
+      const cur=loadHaState(root),cc=channelStateOf(cur,'wechat')
+      if(cc.owner!==owner||cc.grantId!==ch.grantId)throw Error('交接期间渠道状态已变化')
+      if(String(res.grant.issuer)!==owner||String(res.grant.target)!==target||res.grant.deployment!==dep||res.grant.account!==account)throw Error('来源端签发的凭证绑定不符，拒绝转发（旧端已停发）')
+      const consumed=consumeChannelGrant(root,res.grant,{target,account,deployment:dep,channel:'wechat',publicKeyPem:res.issuerPublicKey})
+      if(!consumed.ok)throw Error('来源端签发的凭证未通过主机校验：'+consumed.reason+'（旧端已停发，保持主机渠道锁）')
+      saveHaState(root,{...cur,nodeKeys:{...(cur.nodeKeys||{}),[owner]:res.issuerPublicKey},channels:{...(cur.channels||{}),wechat:{owner:target,state:'ACTIVE',epoch:res.grant.epoch,leaseExpiresAt:res.grant.leaseExpiresAt,grantId:res.grant.grantId,issuer:owner,account,grant:res.grant,updatedAt:new Date().toISOString()}}})
+      const thost=address(target)
+      const tres=await call(thost,'wx-takeover',res.grant,target)
+      if(!tres.ok||tres.wx?.epoch!==res.grant.epoch)throw Error(target+' 未确认接收交接')
+      for(let n=0;n<30;n++){
+        await sleep(1000)
+        const s=await call(thost,'status',undefined,target)
+        if(s.wx?.authorized&&s.wx.epoch===res.grant.epoch&&s.wx.workFresh)break
+        if(n===29)throw Error(target+' 微信授权已写入但消费者未就绪；可执行 wx-return 收回')
+      }
+      console.log(JSON.stringify({ok:true,channel:'wechat',owner:target,issuer:owner,epoch:res.grant.epoch,leaseExpiresAt:res.grant.leaseExpiresAt,grantId:res.grant.grantId},null,2))
+      return
+    }
+    if(ch.issuer!=='pc')throw Error('当前租约由 '+ch.issuer+' 签发，主机不能代续；请由签发方续租')
+    const key=pcKey()
+    const prevLease=Number(ch.leaseExpiresAt)||0
+    const leaseExpiresAt=Math.max(prevLease+1,Date.now()+30*60*1000)
+    const grant=signChannelGrant(channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account,deployment:dep,issuer:'pc',target:owner,epoch:ch.epoch,leaseExpiresAt,issuedAt:Date.now(),renewal:true}),key.privateKey)
+    const consumed=consumeChannelGrant(root,grant,{target:owner,account,deployment:dep,channel:'wechat',publicKeyPem:key.publicKey})
+    if(!consumed.ok)throw Error('续租凭证落账失败：'+consumed.reason)
+    const host=address(owner)
+    const res=await call(host,'wx-renew',grant,owner)
+    if(!res.ok||res.leaseExpiresAt!==leaseExpiresAt)throw Error(owner+' 未确认续租')
+    const after=loadHaState(root)
+    saveHaState(root,{...after,nodeKeys:{...(after.nodeKeys||{}),pc:key.publicKey},channels:{...(after.channels||{}),wechat:{...channelStateOf(after,'wechat'),grantId:grant.grantId,leaseExpiresAt,grant,updatedAt:new Date().toISOString()}}})
+    console.log(JSON.stringify({ok:true,channel:'wechat',owner,issuer:'pc',epoch:ch.epoch,leaseExpiresAt,grantId:grant.grantId,renewal:true},null,2))
+    return
+  }
   if(action==='wx-takeover'||action==='wx-return'){
     const home=join(process.env.APPDATA,'dsh-desktop/harness')
     const cfg=JSON.parse(readFileSync(join(home,'qqbot-settings/desktop/im-qqbot.json')))
@@ -81,14 +145,14 @@ async function main(){
     const {syncBusiness,reconciled}=await import('./dsh-ha.mjs')
     const {loadHaState,saveHaState,channelStateOf}=await import('../dist/features/ha-authority.js')
     const {channelStandbyList,signChannelGrant,channelGrantBody,consumeChannelGrant}=await import('../dist/features/ha-channel-grant.js')
-    async function wxCatchUp(){
+    async function wxCatchUp(node='x21a'){
       for(let page=0;page<32;page++){
-        const result=await syncBusiness({full:true,duplex:false})
+        const result=await syncBusiness({full:true,duplex:false,node})
         if(!result.ok)break
         if(reconciled(result))return result
         if(!result.morePhone&&!result.morePc)break
       }
-      throw Error('微信业务数据同步尚未核对完成，保留现有渠道权限与状态')
+      throw Error('微信业务数据同步（'+node+'）尚未核对完成，保留现有渠道权限与状态')
     }
     // 主机的渠道交接签发密钥（Ed25519，只存本机 secrets，不进库不出网）。首次使用自动生成。
     function pcHandoffKey(){
@@ -112,25 +176,27 @@ async function main(){
       const cur=channelStateOf(ha,'wechat')
       if(cur.owner!==ha.primary)throw Error('微信渠道当前由 '+cur.owner+' 持有，先执行 wx-return 再交接')
       const host=address(target)
-      const state=await call(host,'status')
+      const state=await call(host,'status',undefined,target)
       if(!state.wx||!state.wx.bridgeRunning||!state.wx.bridgeReachable)throw Error(target+' 微信桥未就绪或不可达，先在 '+target+' 部署并启动独立微信桥')
       if(state.wx.account!==account)throw Error(target+' 微信通道账号绑定不一致')
       if(state.wx.enabled&&state.wx.authorized)throw Error(target+' 已持有微信授权，如需重新接管请先 wx-return')
-      await wxCatchUp()
+      await wxCatchUp(target)
       const after=loadHaState(root)
       const epoch=Math.max(Number(after.epoch)||0,Number(cur.epoch)||0,Number(state.wx.epoch)||0)+1
       const leaseExpiresAt=Date.now()+30*60*1000
       const key=pcHandoffKey()
-      const grant=signChannelGrant(channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account,deployment:after.deployment||'muu',issuer:'pc',target,epoch,leaseExpiresAt,issuedAt:Date.now()}),key.privateKey)
-      const consumed=consumeChannelGrant(root,grant,{target,account,deployment:after.deployment||'muu',channel:'wechat',publicKeyPem:key.publicKey})
+      const dep=after.deployment
+      if(!dep)throw Error('主机业务权状态缺少部署标识，拒绝签发渠道凭证')
+      const grant=signChannelGrant(channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account,deployment:dep,issuer:'pc',target,epoch,leaseExpiresAt,issuedAt:Date.now()}),key.privateKey)
+      const consumed=consumeChannelGrant(root,grant,{target,account,deployment:dep,channel:'wechat',publicKeyPem:key.publicKey})
       if(!consumed.ok)throw Error('渠道交接凭证落账失败：'+consumed.reason)
       const channels={...(after.channels||{}),wechat:{owner:target,state:'ACTIVE',epoch,leaseExpiresAt,grantId:grant.grantId,issuer:'pc',account,grant,updatedAt:new Date().toISOString()}}
       saveHaState(root,{...after,nodeKeys:{...(after.nodeKeys||{}),pc:key.publicKey},channels})
       try{
-        const res=await call(host,'wx-takeover',grant)
+        const res=await call(host,'wx-takeover',grant,target)
         if(!res.ok||res.wx?.epoch!==epoch)throw Error(target+' 未确认微信接管')
       }catch(e){
-        const s=await call(host,'status').catch(()=>null)
+        const s=await call(host,'status',undefined,target).catch(()=>null)
         if(!s?.wx?.enabled||s.wx.epoch!==epoch){
           const h=loadHaState(root)
           saveHaState(root,{...h,channels:{...(h.channels||{}),wechat:{owner:h.primary||'pc',state:'ACTIVE',epoch:epoch+1,leaseExpiresAt:0,grantId:'',issuer:'',account,updatedAt:new Date().toISOString()}}})
@@ -139,7 +205,7 @@ async function main(){
       }
       for(let n=0;n<30;n++){
         await sleep(1000)
-        const s=await call(host,'status')
+        const s=await call(host,'status',undefined,target)
         if(s.wx?.authorized&&s.wx.epoch===epoch&&s.wx.workFresh)break
         if(n===29)throw Error(target+' 微信授权已写入但消费者未就绪，等待排查；可执行 wx-return 收回')
       }
@@ -156,24 +222,24 @@ async function main(){
     const grant=ch.grant
     let released=false
     for(let attempt=0;attempt<45;attempt++){
-      await wxCatchUp()
-      const s=await call(host,'status')
+      await wxCatchUp(owner)
+      const s=await call(host,'status',undefined,owner)
       if(s.wx?.workFresh&&((Number(s.wx.inFlight)||0)>0||(Number(s.wx.queued)||0)>0)){await sleep(2000);continue}
       const cur=loadHaState(root),cc=channelStateOf(cur,'wechat')
       if(cc.owner!==owner||cc.grantId!==grant.grantId||cc.epoch!==grant.epoch)throw Error('交还前微信渠道状态已变化')
       try{
-        const res=await call(host,'wx-return',grant)
+        const res=await call(host,'wx-return',grant,owner)
         if(!res.ok||res.released!==true||res.wx?.enabled||res.wx?.epoch!==grant.epoch)throw Error(owner+' 未确认释放微信业务权')
         released=true;break
       }catch(e){
         if(/wx-in-flight|HTTP 409/.test(String(e?.message||''))){await sleep(3000);continue}
-        const s2=await call(host,'status').catch(()=>null)
+        const s2=await call(host,'status',undefined,owner).catch(()=>null)
         if(s2?.wx?.enabled===false&&s2.wx.epoch===grant.epoch){released=true;break}
         throw Error('微信交还失败：'+e.message)
       }
     }
     if(!released)throw Error('微信在途任务未在期限内完成，'+owner+' 保留授权；稍后重试 wx-return')
-    await wxCatchUp()
+    await wxCatchUp(owner)
     // 电脑桥在备用端接管期间可能积压了事件；把游标对齐到当前桥事件号，未回消息统一走 _catchup 结合已同步历史补答，避免重复答。
     try{
       const port=Number(readFileSync('wechat-bridge/.port','utf8').trim())||4768
@@ -192,7 +258,7 @@ async function main(){
     const after=loadHaState(root)
     const epoch=Math.max(Number(after.epoch)||0,Number(ch.epoch)||0)+1
     saveHaState(root,{...after,channels:{...(after.channels||{}),wechat:{owner:after.primary||'pc',state:'ACTIVE',epoch,leaseExpiresAt:0,grantId:'',issuer:'',account,updatedAt:new Date().toISOString()}}})
-    const finalState=await call(host,'status')
+    const finalState=await call(host,'status',undefined,owner)
     if(finalState.wx?.enabled||finalState.wx?.authorized)throw Error(owner+' 微信授权释放回读未确认，电脑保持渠道锁')
     console.log(JSON.stringify({ok:true,channel:'wechat',owner:'pc',epoch},null,2))
     return

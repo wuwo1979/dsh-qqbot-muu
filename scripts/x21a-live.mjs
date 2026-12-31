@@ -1,9 +1,9 @@
 import {readFileSync,writeFileSync,renameSync,existsSync,mkdirSync,realpathSync,symlinkSync,unlinkSync} from 'node:fs'
 import {resolve,dirname,join} from 'node:path'
-import {createHash} from 'node:crypto'
+import {createHash,createPublicKey,generateKeyPairSync,randomBytes} from 'node:crypto'
 
 import {defaultHaState,loadHaState,saveHaState,isSendAllowed} from '../dist/features/ha-authority.js'
-import {verifyChannelGrant} from '../dist/features/ha-channel-grant.js'
+import {verifyChannelGrant,signChannelGrant,channelGrantBody} from '../dist/features/ha-channel-grant.js'
 import {issueCommand,validateCommand,buildAck,verifyAck} from '../dist/features/ha-command.js'
 import {verifyHandbackRequest,buildHandbackReceipt,handbackRequestFingerprint} from '../dist/features/ha-handback.js'
 import {setTimeout as sleep} from 'node:timers/promises'
@@ -20,12 +20,31 @@ export const account=()=>read('standby/settings.json')
 export const fingerprint=id=>createHash('sha256').update(String(id)).digest('hex')
 export const owner=()=>existsSync(file)?read(file):null
 export const wxOwner=()=>existsSync(wxFile)?read(wxFile):null
-/** 本机节点身份：手机 X21A 或可选第二微信备用平板 TB132FU（由部署时 DSH_HA_NODE / pair.json 决定，缺省 x21a）。 */
+/** 本机节点身份：手机 X21A 或可选第二微信备用平板 TB132FU（DSH_HA_NODE 优先，其次 phone/pair.json）。
+ *  身份缺失返回 ''，绝不默认借用手机 x21a 身份。 */
 export function nodeId(){
   const env=String(process.env.DSH_HA_NODE||'').trim()
   if(env)return env
   try{const p=read('phone/pair.json');if(typeof p?.node==='string'&&p.node)return p.node}catch{}
-  return 'x21a'
+  return ''
+}
+/** 本机部署 ID：微信业务权与交接凭证必须绑定同一部署。 */
+export function deploymentId(){
+  const env=String(process.env.DSH_HA_DEPLOYMENT||'').trim()
+  if(env)return env
+  try{const p=read('phone/pair.json');return typeof p?.deployment==='string'?p.deployment:''}catch{return ''}
+}
+const nodeKeyFile=()=>resolve('standby/node-ed25519.key')
+function nodeSigningKey(){
+  const p=nodeKeyFile()
+  if(existsSync(p))return readFileSync(p,'utf8')
+  const k=generateKeyPairSync('ed25519',{privateKeyEncoding:{type:'pkcs8',format:'pem'},publicKeyEncoding:{type:'spki',format:'pem'}})
+  mkdirSync(dirname(p),{recursive:true,mode:0o700})
+  writeFileSync(p,k.privateKey,{mode:0o600})
+  return k.privateKey
+}
+export function nodePublicKeyPem(){
+  try{return createPublicKey(readFileSync(nodeKeyFile(),'utf8')).export({type:'spki',format:'pem'})}catch{return ''}
 }
 /** 已登记签发者公钥（PC / 各备用节点 / 独立仲裁），用于设备端验签；缺失即拒绝，不做无签名放行。 */
 function trustedIssuerKey(issuer){
@@ -40,18 +59,21 @@ function trustedIssuerKey(issuer){
 }
 const grantIdOf=g=>g?.grantId||g?.id
 export const leaseValid=(grant,now=Date.now())=>!!grant?.enabled&&Number.isSafeInteger(grant.leaseExpiresAt)&&grant.leaseExpiresAt>now
-export const wxLeaseValid=(grant,now=Date.now())=>grant?.channel==='wechat'&&(grant?.node===nodeId()||grant?.target===nodeId())&&!!grant?.enabled&&Number.isSafeInteger(grant.epoch)&&grant.epoch>=1&&Number.isSafeInteger(grant.leaseExpiresAt)&&grant.leaseExpiresAt>now
-/** 微信渠道独立接管授权：只接受绑定本机账号、单调 epoch、有限租约、带签发者签名与唯一编号的授权；与 QQ 凭证互不覆盖。 */
+export const wxLeaseValid=(grant,now=Date.now())=>{const node=nodeId();return !!node&&grant?.channel==='wechat'&&(grant?.node===node||grant?.target===node)&&!!grant?.enabled&&Number.isSafeInteger(grant.epoch)&&grant.epoch>=1&&Number.isSafeInteger(grant.leaseExpiresAt)&&grant.leaseExpiresAt>now}
+/** 微信渠道独立接管授权：只接受绑定本机账号、本部署、单调 epoch、有限租约、带签发者签名与唯一编号的授权；与 QQ 凭证互不覆盖。 */
 export function enableWx(grant){
-  const cfg=account(),prev=wxOwner(),node=nodeId()
-  if(!grant||grant.channel!=='wechat'||grant.target!==node||grant.issuer===node||!grant.account||grant.account!==fingerprint(cfg.appId)||typeof grantIdOf(grant)!=='string'||grantIdOf(grant).length<16)throw Error('invalid wechat grant')
+  const cfg=account(),prev=wxOwner(),node=nodeId(),dep=deploymentId()
+  if(!node)throw Error('node identity missing')
+  if(!dep)throw Error('deployment identity missing')
+  if(!grant||grant.channel!=='wechat'||grant.target!==node||!grant.issuer||grant.issuer===node||!grant.account||grant.account!==fingerprint(cfg.appId)||typeof grantIdOf(grant)!=='string'||grantIdOf(grant).length<16)throw Error('invalid wechat grant')
+  if(grant.deployment!==dep)throw Error('wechat grant deployment mismatch')
   if(!Number.isSafeInteger(grant.epoch)||grant.epoch<1)throw Error('invalid wechat epoch')
   if(prev&&Number.isSafeInteger(prev.epoch)&&grant.epoch<=prev.epoch)throw Error('stale wechat grant')
   if(!Number.isSafeInteger(grant.leaseExpiresAt)||grant.leaseExpiresAt<=Date.now()||grant.leaseExpiresAt>Date.now()+1800000)throw Error('invalid wechat lease')
-  const v=verifyChannelGrant(grant,{target:node,channel:'wechat',account:grant.account,epoch:grant.epoch,publicKeyPem:grant.issuer!=='arbiter'?trustedIssuerKey(grant.issuer):undefined,arbiterPublicKeyPem:grant.issuer==='arbiter'?trustedIssuerKey('arbiter'):undefined})
+  const v=verifyChannelGrant(grant,{target:node,channel:'wechat',account:grant.account,deployment:dep,epoch:grant.epoch,publicKeyPem:grant.issuer!=='arbiter'?trustedIssuerKey(grant.issuer):undefined,arbiterPublicKeyPem:grant.issuer==='arbiter'?trustedIssuerKey('arbiter'):undefined})
   if(!v.ok)throw Error('wechat grant not verified: '+v.reason)
   if(readControl().pause==='pause-all')throw Error('paused')
-  save(wxFile,{schema:1,channel:'wechat',enabled:true,id:grantIdOf(grant),grantId:grantIdOf(grant),issuer:grant.issuer,target:node,node,epoch:grant.epoch,leaseExpiresAt:grant.leaseExpiresAt,account:grant.account,grant,signed:true,grantedAt:new Date().toISOString()})
+  save(wxFile,{schema:1,channel:'wechat',enabled:true,id:grantIdOf(grant),grantId:grantIdOf(grant),issuer:grant.issuer,target:node,node,deployment:dep,epoch:grant.epoch,leaseExpiresAt:grant.leaseExpiresAt,account:grant.account,grant,signed:true,seenGrantIds:[grantIdOf(grant)],grantedAt:new Date().toISOString()})
   return wxOwner()
 }
 export function disableWx(grant){
@@ -60,9 +82,37 @@ export function disableWx(grant){
   save(wxFile,{...cur,enabled:false,releasedAt:new Date().toISOString()})
   return wxOwner()
 }
+/** 当前持权端主动交接：签发给指定目标（新代次），并原子停发本机；返回凭证与签发者公钥供接收端/主机登记。 */
+export function releaseWxForHandoff({target,leaseExpiresAt,now=Date.now()}={}){
+  const node=nodeId(),dep=deploymentId(),cur=wxOwner()
+  if(!node)throw Error('node identity missing')
+  if(!dep)throw Error('deployment identity missing')
+  if(!wxLeaseValid(cur,now))throw Error('本机未持有有效微信业务权，无法交接')
+  if(typeof target!=='string'||!target||target===node)throw Error('交接目标无效（禁止自授）')
+  if(!Number.isSafeInteger(leaseExpiresAt)||leaseExpiresAt<=now||leaseExpiresAt>now+1800000)throw Error('invalid wechat lease')
+  const body=channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account:cur.account,deployment:dep,issuer:node,target,epoch:cur.epoch+1,leaseExpiresAt,issuedAt:now})
+  const grant=signChannelGrant(body,nodeSigningKey())
+  save(wxFile,{...cur,enabled:false,releasedAt:new Date(now).toISOString(),handoff:{grantId:grant.grantId,target,epoch:grant.epoch}})
+  return {grant,issuerPublicKey:nodePublicKeyPem()}
+}
+/** 合法续租/重新授权：同一签发者、同一代次、标记 renewal=true 的新凭证延长租约；旧 grantId 不可重放。 */
+export function renewWx(grant,{now=Date.now()}={}){
+  const node=nodeId(),dep=deploymentId(),cur=wxOwner()
+  if(!node)throw Error('node identity missing')
+  if(!dep)throw Error('deployment identity missing')
+  if(!cur||!cur.enabled||!wxLeaseValid(cur,now))throw Error('本机当前没有可续租的微信业务权')
+  if(!grant||grant.renewal!==true||grant.channel!=='wechat'||grant.target!==node||grant.issuer!==cur.issuer||grant.epoch!==cur.epoch||grant.deployment!==dep)throw Error('invalid wechat renewal')
+  const seen=Array.isArray(cur.seenGrantIds)?cur.seenGrantIds:[cur.grantId].filter(Boolean)
+  if(seen.includes(grantIdOf(grant)))throw Error('wechat renewal replay')
+  if(!Number.isSafeInteger(grant.leaseExpiresAt)||grant.leaseExpiresAt<=(cur.leaseExpiresAt||0)||grant.leaseExpiresAt>now+1800000)throw Error('invalid wechat renewal lease')
+  const v=verifyChannelGrant(grant,{target:node,channel:'wechat',account:grant.account,deployment:dep,epoch:grant.epoch,now,publicKeyPem:grant.issuer!=='arbiter'?trustedIssuerKey(grant.issuer):undefined,arbiterPublicKeyPem:grant.issuer==='arbiter'?trustedIssuerKey('arbiter'):undefined})
+  if(!v.ok)throw Error('wechat renewal not verified: '+v.reason)
+  save(wxFile,{...cur,id:grantIdOf(grant),grantId:grantIdOf(grant),leaseExpiresAt:grant.leaseExpiresAt,grant,seenGrantIds:[...seen,grantIdOf(grant)],renewedAt:new Date(now).toISOString()})
+  return wxOwner()
+}
 function arbiterWxGrant(grant,prev,now){
   const cfg=account(),acct=fingerprint(cfg.appId),node=nodeId()
-  if(!grant||grant.node!==node||grant.account!==acct)throw Error('arbiter wechat binding mismatch')
+  if(!node||!grant||grant.node!==node||grant.account!==acct)throw Error('arbiter wechat binding mismatch')
   if(!Number.isSafeInteger(grant.epoch)||grant.epoch<1)throw Error('invalid arbiter wechat epoch')
   if(!Number.isSafeInteger(grant.leaseExpiresAt)||grant.leaseExpiresAt<=now)throw Error('arbiter wechat lease expired')
   const same=prev?.source==='arbiter'&&prev.enabled===true&&prev.channel==='wechat'&&prev.node===node&&

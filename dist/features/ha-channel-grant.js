@@ -59,13 +59,14 @@ function writeGrantLedger(dataRoot, ledger) {
   renameSync(tmp, p);
 }
 
-/** 生成待签名的凭证体（不含 sig）。 */
-export function channelGrantBody({ grantId, channel = 'wechat', account, deployment, issuer, target, epoch, leaseExpiresAt, issuedAt = Date.now() }) {
+/** 生成待签名的凭证体（不含 sig）。部署、账号、渠道、来源、目标与唯一编号都必填。 */
+export function channelGrantBody({ grantId, channel = 'wechat', account, deployment, issuer, target, epoch, leaseExpiresAt, issuedAt = Date.now(), renewal = false }) {
   const body = {
     v: CHANNEL_GRANT_VERSION, alg: CHANNEL_GRANT_ALG,
     grantId, channel, account, deployment, issuer, target, epoch, leaseExpiresAt, issuedAt,
   };
-  for (const k of ['grantId', 'channel', 'issuer', 'target']) {
+  if (renewal === true) body.renewal = true;
+  for (const k of ['grantId', 'channel', 'issuer', 'target', 'deployment', 'account']) {
     if (typeof body[k] !== 'string' || !body[k]) throw new Error(`渠道交接凭证据字段无效：${k}`);
   }
   if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error('渠道交接凭证 epoch 无效');
@@ -106,7 +107,10 @@ export function verifyChannelGrant(grant, opts = {}) {
   if (grant.issuer === grant.target) return fail('SELF_GRANT');
   if (opts.target !== undefined && grant.target !== opts.target) return fail('TARGET_MISMATCH');
   if (opts.channel !== undefined && grant.channel !== opts.channel) return fail('CHANNEL_MISMATCH');
-  if (opts.deployment !== undefined && grant.deployment !== undefined && grant.deployment !== opts.deployment) return fail('DEPLOYMENT_MISMATCH');
+  if (opts.deployment !== undefined) {
+    if (typeof grant.deployment !== 'string' || !grant.deployment) return fail('DEPLOYMENT_MISSING');
+    if (grant.deployment !== opts.deployment) return fail('DEPLOYMENT_MISMATCH');
+  }
   if (opts.account !== undefined && grant.account !== opts.account) return fail('ACCOUNT_MISMATCH');
   if (opts.epoch !== undefined && grant.epoch !== opts.epoch) return fail('EPOCH_MISMATCH');
   if (grant.issuedAt > now + 5 * 60 * 1000) return fail('ISSUED_IN_FUTURE');
@@ -139,7 +143,13 @@ export function consumeChannelGrant(dataRoot, grant, opts = {}) {
   const rec = ledger.channels[channel] || { lastEpoch: 0, active: null, consumed: {} };
   const consumed = rec.consumed && typeof rec.consumed === 'object' ? rec.consumed : {};
   if (consumed[grant.grantId]) return fail('GRANT_REPLAY');
-  if (Number.isSafeInteger(rec.lastEpoch) && grant.epoch <= rec.lastEpoch) return fail('STALE_GRANT');
+  const lastEpoch = Number.isSafeInteger(rec.lastEpoch) ? rec.lastEpoch : 0;
+  // 续租：同一代次、明确 renewal=true 的新编号凭证允许延长租约；其余同代次或更低代次一律视为回退。
+  if (grant.epoch < lastEpoch || (grant.epoch === lastEpoch && grant.renewal !== true)) return fail('STALE_GRANT');
+  if (grant.epoch === lastEpoch && grant.renewal === true && rec.active && grant.issuer !== rec.active.issuer) return fail('RENEWAL_ISSUER_MISMATCH');
+  if (grant.epoch === lastEpoch && grant.renewal === true && rec.active && grant.target !== rec.active.target) return fail('RENEWAL_TARGET_MISMATCH');
+  if (grant.epoch === lastEpoch && grant.renewal === true && rec.active && !(grant.leaseExpiresAt > rec.active.leaseExpiresAt)) return fail('RENEWAL_NOT_EXTENDED');
+  if (Number.isFinite(opts.maxLeaseMs) && grant.leaseExpiresAt > now + opts.maxLeaseMs + 5000) return fail('LEASE_TOO_LONG');
   const next = {
     schema: 1,
     channels: {
@@ -177,7 +187,7 @@ export function verifyActiveChannelGrant(dataRoot, { node, channel = 'wechat', s
     if (!issuerKey) return fail('NO_ISSUER_KEY');
   }
   const v = verifyChannelGrant(grant, {
-    target: node, channel, account: account ?? cs.account, deployment, epoch: cs.epoch, now,
+    target: node, channel, account: account ?? cs.account, deployment: deployment ?? state?.deployment, epoch: cs.epoch, now,
     publicKeyPem: issuerKey, arbiterPublicKeyPem: arbiterKey,
   });
   if (!v.ok) return v;

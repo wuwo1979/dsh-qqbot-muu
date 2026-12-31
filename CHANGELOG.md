@@ -2,6 +2,18 @@
 
 ## 未发布（0.1.41 候选工作区，未发布）
 
+### 2026-12-31 · 第二阶段：候选环境隔离、节点定向同步、跨设备交接/续租与设备身份硬化
+
+- 候选依赖隔离：移除指向正式仓库的 `node_modules` Junction，独立 `npm install --ignore-scripts`（42 个包）；`selftest-channel-isolation` 在独立依赖下通过。正式仓库与已发布 v0.1.40 未改动。
+- 规则快照换行：新增 `.gitattributes` 将 `*.mjs`/`*.js` 与两份 `relationship-review.mjs` 固定为 LF，`scripts/sync-wechat-review.mjs` 改为写 LF；候选快照 9746/9746 字节一致，`selftest-wechat-catchup` 恢复通过（此前失败根因是 `core.autocrlf` 检出的 CRLF 与同步件字节不等）。
+- `dist/features/ha-channel-grant.js`：凭证体部署字段必填；校验区分 `DEPLOYMENT_MISSING`；消费账本允许同代次 `renewal:true` 新编号续租，拒绝旧编号重放、`RENEWAL_ISSUER_MISMATCH`、`RENEWAL_TARGET_MISMATCH`、`RENEWAL_NOT_EXTENDED` 与超长租约。
+- `scripts/x21a-live.mjs` / `scripts/x21a-service.mjs`：节点身份不再缺省 `x21a`；新增部署 ID、本机 Ed25519 设备签名密钥、`releaseWxForHandoff`（持权端签发下一代次并原子停发）与 `renewWx`（同代次防重放续租）；服务新增 `/wx-handoff`、`/wx-renew`，`/status` 暴露设备公钥。
+- `scripts/x21a.mjs`：`call()` 按节点定向；新增 `wx-handoff --to <手机|平板>`（主机向当前持权端追平→消费其签发凭证→下发目标端）与 `wx-renew`（仅续主机签发的当前租约）；`wx-takeover`/`wx-return` 保持节点定向。
+- `scripts/dsh-ha.mjs`：新增 `nodeTransport`/`nodeCall`，`syncBusiness({node})` 与同步游标按节点区分；平板等第二备用必须有 `peers/<node>.json` 配对并校验节点/部署/主服务器/指纹，未配对直接拒绝、不回退手机地址。
+- `dshqqbot/.qqbot-extensions/lib/ha-outbound.mjs`：设备端出站闸门按节点身份与部署校验，拒绝无签名旧式平铺授权、记录与凭证不一致及篡改租约。
+- 回归：新增 `scripts/selftest-node-target.mjs`；扩写 `selftest-ha-wechat-tablet.mjs`（部署必填、续租/重放/签发者规则）与 `selftest-wx-device-grant.mjs`（身份/部署缺失、伪造签名、跨节点、续租、交接停发）；改写 `selftest-wx-recovery.mjs` 授权段为签名凭证并保留过期/账号/部署/篡改/全局暂停断言。隔离回归 `ha-module/ha-p0b/ha-arbiter-handback/ha-home-actions/ha-offline-history/ha-recovery/ha-recovery-proc/ha-assist-mtls/dsh-ha/dsh-pair/x21a-live/x21a-return/wechat-catchup/channel-isolation/outbound-scope/host-assembly/v40-version-files/pack-contents` 通过。
+- 尚未验证（不得视为通过）：DSH NEXT 2.0.31 / 独立 DSH 0.4.0-rc.1 / 0.3.0-rc.3 宿主逐项实测；X21A 手机 Termux 直连本机微信独立收发与独立模型；TB132FU（尚未安装 Termux/Node/桥）独立备用；手机→平板→手机→电脑连续两轮真实交接；锁屏/熄屏/后台回收/重启/断网恢复/24 小时续租；无独立仲裁时的三端双离线接管。以上需在授权真机窗口执行。
+
 ### 2026-12-31 · 微信第二备用（平板可选）与渠道交接凭证
 
 - 新增 `dist/features/ha-channel-grant.js`：微信渠道交接凭证 Ed25519 签发/验签/一次性消费；绑定签发者、目标、部署、账号、渠道、代次、有效期与 grantId；账本 `.qqbot/ha-grant-ledger.json` 防重放与代次回退；签发者=目标（自授权）在签发与校验两端都拒绝；仲裁签发必须使用 `ha-arbiter.json`（required=true）登记公钥。
