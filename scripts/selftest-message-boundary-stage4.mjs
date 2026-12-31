@@ -147,20 +147,27 @@ const runPipeline = (dataRoot, message) => {
   const rec = mb.recordQuarantine({ dataRoot: d, account: ACC, message: m, classification: cls })
   const event = { eventId: rec.eventId, msgId: m.messageId, senderId: m.senderId, groupOpenid: m.groupOpenid, content: m.content, receivedAt: Date.now(), media: [] }
   const sent = []
-  const n1 = br.notifyOnce({ dataRoot: d, account: ACC, event, verdict: 'suggest-view', notify: (r) => sent.push(r) })
+  const n1 = await br.notifyOnce({ dataRoot: d, account: ACC, event, verdict: 'suggest-view', notify: (r) => sent.push(r) })
   assert.equal(n1.notified, true); assert.equal(sent.length, 1)
   const txt = sent[0].title + sent[0].body
   assert.equal(txt.includes('张三'), false); assert.equal(txt.includes('电梯'), false); assert.equal(txt.includes(GROUP_A), false)
-  const n2 = br.notifyOnce({ dataRoot: d, account: ACC, event, verdict: 'suggest-view', notify: (r) => sent.push(r) })
+  const n2 = await br.notifyOnce({ dataRoot: d, account: ACC, event, verdict: 'suggest-view', notify: (r) => sent.push(r) })
   assert.equal(n2.notified, false); assert.equal(n2.duplicate, true); assert.equal(sent.length, 1, '重复投递不重复提醒')
-  const n3 = br.notifyOnce({ dataRoot: d, account: ACC, event, verdict: 'priority-view', notify: (r) => sent.push(r) })
+  const n3 = await br.notifyOnce({ dataRoot: d, account: ACC, event, verdict: 'priority-view', notify: (r) => sent.push(r) })
   assert.equal(n3.notified, true); assert.equal(sent.length, 2, '风险升级重新提醒')
   // 通知失败要可见
   const m2 = msg({ messageId: 'notify-2', senderId: 'stranger', content: '楼下有人倒地了，一直叫不醒' })
   const rec2 = mb.recordQuarantine({ dataRoot: d, account: ACC, message: m2, classification: { version: 1, reason: 'GROUP_NOT_ALLOWED' } })
   const e2 = { eventId: rec2.eventId, msgId: m2.messageId, senderId: m2.senderId, groupOpenid: m2.groupOpenid, content: m2.content, receivedAt: Date.now(), media: [] }
-  const nFail = br.notifyOnce({ dataRoot: d, account: ACC, event: e2, verdict: 'priority-view', notify: () => { throw Error('no-permission') }, })
+  const nFail = await br.notifyOnce({ dataRoot: d, account: ACC, event: e2, verdict: 'priority-view', notify: () => { throw Error('no-permission') }, })
   assert.equal(nFail.notified, false); assert.match(String(nFail.error), /no-permission/)
+  // 异步私密渠道失败（如维护者发送全部失败）不得误记已送达；恢复后可重试成功
+  const nAsyncFail = await br.notifyOnce({ dataRoot: d, account: ACC, event: e2, verdict: 'priority-view', notify: async () => { throw Error('send-failed') } })
+  assert.equal(nAsyncFail.notified, false); assert.equal(nAsyncFail.duplicate, false); assert.match(String(nAsyncFail.error), /send-failed/)
+  const nAsyncRetry = await br.notifyOnce({ dataRoot: d, account: ACC, event: e2, verdict: 'priority-view', notify: async () => true })
+  assert.equal(nAsyncRetry.notified, true)
+  const nAsyncDup = await br.notifyOnce({ dataRoot: d, account: ACC, event: e2, verdict: 'priority-view', notify: async () => true })
+  assert.equal(nAsyncDup.notified, false); assert.equal(nAsyncDup.duplicate, true)
   // 审查输入不带屏蔽理由/记忆/人物印象字段
   const input = br.buildReviewInput({ event: e2, recentEvents: [{ eventId: 'old', senderId: 'stranger', groupOpenid: GROUP_A, receivedAt: Date.now(), content: '前一句' }, { eventId: 'x', senderId: 'mom', groupOpenid: GROUP_A, receivedAt: Date.now(), content: '不应包含' }] })
   assert.equal(JSON.stringify(input).includes('屏蔽理由'), false)

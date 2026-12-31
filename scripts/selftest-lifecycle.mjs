@@ -52,9 +52,9 @@ console.log('[2] bootstrap 补回巡检 timer 纳入 dispose');
 await ok('catchup 的 setTimeout/setInterval 被保存并在 dispose 清理', () => {
   const src = readFileSync(new URL('../dist/gateway/bootstrap.js', import.meta.url), 'utf8');
   assert.match(src, /catchupKick = setTimeout\(/, '补回首跑 timer 必须保存');
-  assert.match(src, /catchupTimer = setInterval\(/, '补回巡检 interval 必须保存');
+  assert.match(src, /catchupTimer = hostInterval\(ctx,/, '补回巡检 interval 必须保存');
   assert.match(src, /clearTimeout\(catchupKick\)/, 'dispose 必须清首跑 timer');
-  assert.match(src, /clearInterval\(catchupTimer\)/, 'dispose 必须清巡检 interval');
+  assert.match(src, /stopHostInterval\(catchupTimer\)/, 'dispose 必须清巡检 interval（宿主 timer 或回退 interval）');
   assert.match(src, /outboundHandler\.dispose\?\.\(\)/, 'dispose 必须释放 outbound 看门狗');
 });
 

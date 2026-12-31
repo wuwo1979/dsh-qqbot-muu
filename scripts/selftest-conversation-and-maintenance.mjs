@@ -41,7 +41,7 @@ try {
   assert.ok(entries.some(e => e.type === 'resolved'))
   assert.ok(entries.some(e => e.type === 'topic'))
   assert.ok(entries.some(e => e.type === 'contact'))
-  let wr = uc.applyUserCorrections({ dataRoot: root, account: 'acct', senderId: 'u1', text: '以后别叫我老板，叫我阿明。我已经换工作了。', now })
+  let wr = await uc.applyUserCorrections({ dataRoot: root, account: 'acct', senderId: 'u1', text: '以后别叫我老板，叫我阿明。我已经换工作了。', now })
   assert.equal(wr.changed, true)
   let st = uc.loadUserCorrectionState({ dataRoot: root, account: 'acct', senderId: 'u1' })
   assert.equal(st.nickname.prefer, '阿明'); assert.ok(st.nickname.avoid.includes('老板')); assert.ok(st.facts.job)
@@ -51,11 +51,53 @@ try {
   assert.equal(other.nickname.prefer, '')
   const otherAcct = uc.loadUserCorrectionState({ dataRoot: root, account: 'acct2', senderId: 'u1' })
   assert.equal(otherAcct.nickname.prefer, '')
-  wr = uc.applyUserCorrections({ dataRoot: root, account: 'acct', senderId: 'u1', text: '别叫我阿明', now: now + 1 })
+  wr = await uc.applyUserCorrections({ dataRoot: root, account: 'acct', senderId: 'u1', text: '别叫我阿明', now: now + 1 })
   st = uc.loadUserCorrectionState({ dataRoot: root, account: 'acct', senderId: 'u1' })
   assert.equal(st.nickname.prefer, ''); assert.ok(st.nickname.avoid.includes('阿明'))
 
-  // 3) 投喂承接：真实回执后才保存；两轮或 5 分钟先到先失效；规则保存立即失效
+  // 3) 引述/假设/否定/代写不得写入当前用户长期事实；恢复称呼可解除旧禁用
+  for (const quotedText of ['他说以后别叫我老板。', '如果我换工作了怎么办？', '我不是说以后别联系我。', '帮我写一句“别再叫我老板”。']) {
+    assert.deepEqual(cc.detectCorrections(quotedText), [], `不应把非本人陈述当纠正: ${quotedText}`)
+  }
+  const restored = cc.detectCorrections('以前不喜欢，现在可以这么叫了')
+  assert.ok(restored.some(e => e.type === 'nickname' && e.action === 'allow'))
+
+  // 4) 隔离/渠道/账号/发送者 + 写入失败不得伪装长期保存
+  const stQq = uc.loadUserCorrectionState({ dataRoot: root, channel: 'qq', account: 'acct', senderId: 'u1' })
+  assert.ok(stQq.nickname.avoid.includes('老板'))
+  const stWx = uc.loadUserCorrectionState({ dataRoot: root, channel: 'wechat', account: 'acct', senderId: 'u1' })
+  assert.equal(stWx.nickname.avoid.includes('老板'), false, '渠道隔离')
+  const rNoId = await uc.applyUserCorrections({ dataRoot: root, account: '', senderId: '', text: '以后别叫我老板' })
+  assert.equal(rNoId.persisted, false); assert.equal(rNoId.changed, false)
+  const badRoot = join(root, 'bad-correction-root'); mkdirSync(badRoot, { recursive: true }); writeFileSync(join(badRoot, '.qqbot'), 'not-a-dir')
+  const rFail = await uc.applyUserCorrections({ dataRoot: badRoot, account: 'acct', senderId: 'u1', text: '以后别叫我老板' })
+  assert.equal(rFail.persisted, false); assert.equal(rFail.changed, false); assert.ok(rFail.persistenceError)
+  assert.equal(uc.loadUserCorrectionState({ dataRoot: badRoot, account: 'acct', senderId: 'u1' }).nickname.avoid.includes('老板'), false)
+  // 昵称最终稿复核 + 主动联系偏好进入真实出站边界
+  assert.equal(uc.applyNicknameGuard('老板，吃饭了吗', { nickname: { avoid: ['老板'], prefer: '阿明' } }).text, '阿明，吃饭了吗')
+  assert.equal(uc.applyNicknameGuard('老板，吃饭了吗', { nickname: { avoid: ['老板'], prefer: '' } }).text, '你，吃饭了吗')
+  await uc.applyUserCorrections({ dataRoot: root, account: 'acct', senderId: 'u1', text: '最近别主动找我', now: now + 2 })
+  const blockedProactive = mb.checkOutboundBoundary({ dataRoot: root, account: 'acct', target: { kind: 'c2c', senderId: 'u1', proactive: true } })
+  assert.equal(blockedProactive.allowed, false); assert.equal(blockedProactive.reason, 'USER_REDUCED_CONTACT')
+  const allowedReply = mb.checkOutboundBoundary({ dataRoot: root, account: 'acct', target: { kind: 'c2c', senderId: 'u1', proactive: false } })
+  assert.equal(allowedReply.allowed, true, '被动回复仍正常')
+  // 恢复主动联系可撤销该限制
+  await uc.applyUserCorrections({ dataRoot: root, account: 'acct', senderId: 'u1', text: '以后可以主动找我', now: now + 3 })
+  assert.equal(mb.checkOutboundBoundary({ dataRoot: root, account: 'acct', target: { kind: 'c2c', senderId: 'u1', proactive: true } }).allowed, true)
+
+  // 5) 长期记忆召回限制：受限发送者/禁用公开回复群不能通过召回重新进入上下文
+  mb.saveBoundaryRulesForAccount(root, 'acct', { version: 2, rules: [
+    { id: 'blk1', scope: 'c2c', senderId: 'bad-sender', kind: 'sender', mode: 'block', senderScope: 'c2c' },
+    { id: 'grp1', scope: 'group', groupOpenid: 'bad-group', kind: 'membership', policy: 'allow', allow: ['ok'], othersMode: 'block', noPublicAutoReply: true },
+  ] })
+  const restr = mb.loadMemoryRecallRestrictions({ dataRoot: root, account: 'acct' })
+  assert.equal(restr.ok, true); assert.ok(restr.restrictedSenders.includes('bad-sender')); assert.ok(restr.restrictedGroups.includes('bad-group'))
+  assert.equal(mb.isMemoryRecallable({ senderId: 'bad-sender', text: '旧记忆' }, restr), false)
+  assert.equal(mb.isMemoryRecallable({ groupOpenid: 'bad-group', text: '旧群摘要' }, restr), false)
+  assert.equal(mb.isMemoryRecallable({ senderId: 'good-sender', groupOpenid: 'g-ok', text: '正常记忆' }, restr), true)
+  mb.saveBoundaryRulesForAccount(root, 'acct', { version: 3, rules: [] })
+
+  // 6) 投喂承接：真实回执后才保存；两轮或 5 分钟先到先失效；规则保存立即失效
   fc.recordFeedContext({ dataRoot: root, account: 'acct', kind: 'c2c', peer: 'u1', senderId: 'u1', type: 'food', item: { name: '草莓' }, now })
   assert.equal(fc.consumeFeedContext({ dataRoot: root, account: 'acct', kind: 'c2c', peer: 'u1', senderId: 'u1', now: now + 1 }).type, 'food')
   assert.ok(fc.consumeFeedContext({ dataRoot: root, account: 'acct', kind: 'c2c', peer: 'u1', senderId: 'u1', now: now + 2 }))
@@ -89,19 +131,31 @@ try {
     assert.equal(fc.consumeFeedContext({ dataRoot: mroot, account: 'acct', kind: 'c2c', peer: 'u1', senderId: 'u1' }), null, '无回执不保存承接')
   } finally { rmSync(mroot, { recursive: true, force: true }) }
 
-  // 5) 本轮表达策略：简短/低落/正式/结束；出站 split-reply 遵循不主动拆条
+  // 7) 本轮表达策略：按部署/渠道/账号/会话/发送者短期隔离；不跨群成员、不跨账号、不合并上一轮
   assert.equal(ep.inferExpressionPolicy('说短一点，别啰嗦').brief, true)
   assert.equal(ep.inferExpressionPolicy('我今天好难过').suppressSticker, true)
   assert.equal(ep.inferExpressionPolicy('说正事，别卖萌').noBabyTalk, true)
   assert.equal(ep.inferExpressionPolicy('晚安').endConversation, true)
   assert.equal(ep.inferExpressionPolicy('今天吃什么').brief, undefined)
-  ep.saveExpressionPolicy({ dataRoot: root, account: 'acct', kind: 'c2c', peer: 'u1', policy: { brief: true }, now })
-  assert.equal(ep.loadExpressionPolicy({ dataRoot: root, account: '', kind: 'c2c', peer: 'u1', now: now + 10 }).brief, true)
+  ep.clearExpressionPolicies({ dataRoot: root })
+  ep.saveExpressionPolicy({ dataRoot: root, channel: 'qq', account: 'acct', kind: 'group', peer: 'g1', senderId: 'u1', policy: { brief: true, suppressSticker: true }, now })
+  assert.equal(ep.loadExpressionPolicy({ dataRoot: root, channel: 'qq', account: 'acct', kind: 'group', peer: 'g1', senderId: 'u1', now: now + 10 }).brief, true)
+  assert.equal(ep.loadExpressionPolicy({ dataRoot: root, channel: 'qq', account: 'acct', kind: 'group', peer: 'g1', senderId: 'u2', now: now + 10 }), null, '同群成员不共享策略')
+  assert.equal(ep.loadExpressionPolicy({ dataRoot: root, channel: 'qq', account: '', kind: 'group', peer: 'g1', senderId: 'u1', now: now + 10 }), null, '账号缺失不借用')
+  assert.equal(ep.loadExpressionPolicy({ dataRoot: root, channel: 'qq', account: 'acct2', kind: 'group', peer: 'g1', senderId: 'u1', now: now + 10 }), null, '账号隔离')
+  assert.equal(ep.loadExpressionPolicy({ dataRoot: root, channel: 'wechat', account: 'acct', kind: 'group', peer: 'g1', senderId: 'u1', now: now + 10 }), null, '渠道隔离')
+  // 新消息覆盖上一轮策略，不把“结束/简短”并集到下一轮
+  ep.saveExpressionPolicy({ dataRoot: root, channel: 'qq', account: 'acct', kind: 'group', peer: 'g1', senderId: 'u1', policy: { noNewTopic: true }, now: now + 20 })
+  const nextTurn = ep.loadExpressionPolicy({ dataRoot: root, channel: 'qq', account: 'acct', kind: 'group', peer: 'g1', senderId: 'u1', now: now + 30 })
+  assert.equal(nextTurn.noNewTopic, true); assert.equal(nextTurn.brief, undefined)
+  assert.equal(existsSync(ep.expressionPolicyPath(root)), false, '短期策略不写磁盘 JSON')
   process.env.QQBOT_MEMORY_DATA_ROOT = root
   const split = await imp('dshqqbot/.qqbot-extensions/outbound/split-reply.mjs')
   let nextCalled = 0; let rewritten = 0
-  await split.onOutbound({ phase: 'send', kind: 'text', text: '第一句话在这里。第二句话也在这里。', target: { scope: 'c2c', peerId: 'u1' }, rewrite() { rewritten++ }, logger: { debug() {} } }, async () => { nextCalled++ })
+  await split.onOutbound({ phase: 'send', kind: 'text', text: '第一句话在这里。第二句话也在这里。', target: { scope: 'group', peerId: 'g1', appId: 'acct', requester: 'u1' }, rewrite() { rewritten++ }, logger: { debug() {} } }, async () => { nextCalled++ })
   assert.equal(nextCalled, 1); assert.equal(rewritten, 0, '简短要求下不拆气泡')
+  // 同群另一成员不继承 u1 的简短策略；用确定性 prob=0 配置跳过随机拆条，仅验证策略读取为空
+  assert.equal(ep.loadExpressionPolicy({ dataRoot: root, channel: 'qq', account: 'acct', kind: 'group', peer: 'g1', senderId: 'u2', now: now + 30 }), null)
   delete process.env.QQBOT_MEMORY_DATA_ROOT
 
   // 6) 早挂点扩展：纠正/表达/投喂承接真正写入入站上下文，且不改普通消息原文以外的状态
@@ -145,6 +199,12 @@ try {
   assert.equal(existsSync(oldTmp), false); assert.equal(existsSync(newTmp), true); assert.equal(existsSync(keep), true)
   const db = new DatabaseSync(':memory:')
   assert.equal(mc.sqliteHealth(db).ok, true); db.close()
+  // 生产维护入口：只读 quick_check 真实 memory.db，不写库不改正文
+  const memDb = join(root, '.qqbot', 'memory.db'); mkdirSync(join(root, '.qqbot'), { recursive: true })
+  const dbFile = new DatabaseSync(memDb); dbFile.exec('CREATE TABLE t(x TEXT); INSERT INTO t VALUES (\'keep\')'); dbFile.close()
+  const pm = mc.runPeriodicMaintenance(root)
+  assert.equal(pm.dbHealth.ok, true); assert.equal(pm.dbHealth.skipped, false)
+  const verifyDb = new DatabaseSync(memDb, { readOnly: true }); assert.equal(verifyDb.prepare('SELECT x FROM t').get().x, 'keep'); verifyDb.close()
 
   console.log('PASS v0.1.42 conversation-control/corrections/feed-context/expression-policy/recall/maintenance')
 } finally {
