@@ -1,5 +1,15 @@
 # 更新日志
 
+## 未发布（0.1.41 候选工作区，未发布）
+
+### 2026-12-31 · 微信第二备用（平板可选）与渠道交接凭证
+
+- 新增 `dist/features/ha-channel-grant.js`：微信渠道交接凭证 Ed25519 签发/验签/一次性消费；绑定签发者、目标、部署、账号、渠道、代次、有效期与 grantId；账本 `.qqbot/ha-grant-ledger.json` 防重放与代次回退；签发者=目标（自授权）在签发与校验两端都拒绝；仲裁签发必须使用 `ha-arbiter.json`（required=true）登记公钥。
+- `dist/features/ha-authority.js`：`isChannelSendAllowed` 不再把非主节点硬编码为唯一 `standby`，改为按渠道有序备用列表（`wechatStandbys`/渠道 `standbys`，缺省仍只含原备用手机）；非主节点还必须带 `issuer`/`grantId` 并通过 `verifyActiveChannelGrant` 验签与账本核对。QQ 发信闸门 `assertCanSend` 不变，平板不获得 QQ 权限。
+- `scripts/x21a.mjs`：新增 `wx-standbys` 命令登记有序微信备用列表；`wx-takeover` 支持 `--to x21a|tb132fu`（目标需在备用列表）、用本机 Ed25519 密钥签名并本地先落账再下发；`wx-return` 面向当前渠道持有者（手机或平板）。
+- `scripts/x21a-live.mjs` / `scripts/x21a-service.mjs`：设备端节点身份不再硬编码 x21a（取 `DSH_HA_NODE`/pair.json，缺省 x21a），`enableWx` 只接受带签发者签名且目标为本机的凭证，改用 `standby/trusted-issuers.json` 验签；`dshqqbot/.qqbot-extensions/lib/ha-outbound.mjs` 设备端出站闸门同样按节点校验签发来源与签名。
+- 回归：新增 `scripts/selftest-ha-wechat-tablet.mjs`、`scripts/selftest-wx-device-grant.mjs`（隔离模拟全部通过）；原有 `selftest-ha-module/offline-history/channel-isolation/arbiter-handback/p0b/recovery` 通过。真实设备（X21A/TB132FU 的 Termux、微信、模型）与三个宿主入口的逐项实测尚未执行，见验收文档。
+
 ## 0.1.40 — 2026-12-31
 
 - 微信入站去重：推送原始消息与轮询历史用不同消息号描述同一条消息时，按会话、发送者、类型和正文在 30 秒窗口跨来源去重，先拦截再落库，避免同一句消息重复入库和二次回复；配套回归加入 scripts/selftest-wx-recovery.mjs。

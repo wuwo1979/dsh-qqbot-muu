@@ -9,7 +9,7 @@ import {promisify} from 'node:util'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {configOf} from '../dist/features/dsh-pair.js'
 
-import {applyControl,configure,account,owner,enable,disable,gateway,leaseValid,renew,handlePhoneControl,handleHandbackRequest,observePeerHeartbeat,cachedAck,controlPaused,readControl,applyArbiterGrant,applyArbiterRenewal,fenceArbiterGrant,fingerprint,phoneWorkState,archiveReleasedHandback,freezeAdmission,clearAdmissionFreeze,wxOwner,wxLeaseValid,enableWx,disableWx,releaseArbiterWechat} from './x21a-live.mjs'
+import {applyControl,configure,account,owner,enable,disable,gateway,leaseValid,renew,handlePhoneControl,handleHandbackRequest,observePeerHeartbeat,cachedAck,controlPaused,readControl,applyArbiterGrant,applyArbiterRenewal,fenceArbiterGrant,fingerprint,phoneWorkState,archiveReleasedHandback,freezeAdmission,clearAdmissionFreeze,wxOwner,wxLeaseValid,enableWx,disableWx,releaseArbiterWechat,nodeId} from './x21a-live.mjs'
 import {createArbiterClient} from './ha-arbiter-client.mjs'
 import {phoneBuildId} from './ha-module.mjs'
 const root=process.cwd()
@@ -29,7 +29,7 @@ function note(buf){
   }
 }
 const c=configOf('phone/pair.json')
-if(process.platform!=='android' || c.node!=='x21a' || c.appId!=='mock') throw Error('unexpected installation')
+if(process.platform!=='android' || !['x21a','tb132fu'].includes(c.node) || c.appId!=='mock') throw Error('unexpected installation')
 const system=promisify(execFile)
 const sysEnv={PATH:'/system/bin:/system/xbin',ANDROID_ROOT:'/system',ANDROID_DATA:'/data'}
 const native=(bin,...args)=>system('/system/bin/'+bin,args,{env:sysEnv,timeout:12000})
@@ -96,7 +96,7 @@ function startWxBridge(){
   wxTokenCache=wxToken()
   try{mkdirSync(wxBridgeDir,{recursive:true})}catch{}
   wxStarted=Date.now()
-  const env={...process.env,WCX_TOKEN:wxTokenCache,WECHAT_PHONE_MODE:'1',WECHAT_CONFIG:wxConfig,QQBOT_REPO_ROOT:resolve('probe/qq'),QQBOT_MEMORY_DATA_ROOT:resolve('standby/dshqqbot'),DSH_WX_NODE:'x21a',DSH_WX_ACCOUNT:fingerprint(account().appId),DSH_WX_GRANT_FILE:resolve('standby/wx-owner.json'),DSH_WX_CONTROL_FILE:resolve('standby/ha-control.json')}
+  const env={...process.env,WCX_TOKEN:wxTokenCache,WECHAT_PHONE_MODE:'1',WECHAT_CONFIG:wxConfig,QQBOT_REPO_ROOT:resolve('probe/qq'),QQBOT_MEMORY_DATA_ROOT:resolve('standby/dshqqbot'),DSH_WX_NODE:nodeId(),DSH_HA_NODE:nodeId(),DSH_WX_TRUST_FILE:resolve('standby/trusted-issuers.json'),DSH_WX_ACCOUNT:fingerprint(account().appId),DSH_WX_GRANT_FILE:resolve('standby/wx-owner.json'),DSH_WX_CONTROL_FILE:resolve('standby/ha-control.json')}
   const proc=wxChild=spawn(process.execPath,['--max-old-space-size=96',wxServer],{cwd:wxBridgeDir,env,stdio:['ignore','pipe','pipe']})
   try{writeFileSync(wxPidFile,String(proc.pid),{mode:0o600})}catch{}
   let tail=''

@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { verifyArbiterGrant } from './ha-arbiter-grant.js';
+import { channelStandbyList, verifyActiveChannelGrant } from './ha-channel-grant.js';
 
 export const STATES = Object.freeze([
   'ACTIVE', 'STANDBY', 'SUSPECT', 'TAKING_OVER', 'RECOVERING',
@@ -215,11 +216,16 @@ export function channelStateOf(state, channel = 'wechat') {
     epoch: Number.isSafeInteger(cs.epoch) ? cs.epoch : (Number.isSafeInteger(state?.epoch) ? state.epoch : 0),
     leaseExpiresAt: Number.isSafeInteger(cs.leaseExpiresAt) ? cs.leaseExpiresAt : 0,
     grantId: typeof cs.grantId === 'string' ? cs.grantId : '',
+    issuer: typeof cs.issuer === 'string' ? cs.issuer : '',
+    account: typeof cs.account === 'string' ? cs.account : '',
+    standbys: channelStandbyList(state, channel),
     updatedAt: typeof cs.updatedAt === 'string' ? cs.updatedAt : '',
   };
 }
 
-/** 渠道级发送闸门：只看本渠道 owner/lease 与全局 pause-all，QQ 接管标记/全局 owner 不误伤微信。 */
+/** 渠道级发送闸门：只看本渠道 owner/lease 与全局 pause-all，QQ 接管标记/全局 owner 不误伤微信。
+ *  非主节点必须是本渠道登记的有序备用节点之一（微信缺省仅原备用手机，平板需显式登记），
+ *  并且必须带可验签的来源（issuer）与凭证编号，单靠本地 owner/epoch/未来到期时间不足以放行。 */
 export function isChannelSendAllowed(state, node, channel = 'wechat', now = Date.now()) {
   if (state?.pause === 'pause-all') return { ok: false, reason: 'PAUSED:pause-all' };
   const cs = channelStateOf(state, channel);
@@ -229,9 +235,11 @@ export function isChannelSendAllowed(state, node, channel = 'wechat', now = Date
   if (cs.state !== 'ACTIVE') return { ok: false, reason: `CHANNEL_${cs.state}` };
   if (cs.owner !== node) return { ok: false, reason: `CHANNEL_NOT_OWNER:${cs.owner}` };
   if (node !== state.primary) {
-    if (node !== state.standby || !Number.isSafeInteger(cs.epoch) || cs.epoch < 1 ||
+    if (!cs.standbys.includes(node) || !Number.isSafeInteger(cs.epoch) || cs.epoch < 1 ||
         !Number.isSafeInteger(cs.leaseExpiresAt) || cs.leaseExpiresAt <= 0)
       return { ok: false, reason: 'CHANNEL_INVALID_GRANT' };
+    if (!cs.grantId || !cs.issuer || cs.issuer === node)
+      return { ok: false, reason: 'CHANNEL_GRANT_PROOF_MISSING' };
   }
   if (cs.leaseExpiresAt > 0 && now >= cs.leaseExpiresAt) return { ok: false, reason: 'LEASE_EXPIRED' };
   return { ok: true, reason: 'AUTHORIZED', channel, owner: cs.owner, epoch: cs.epoch };
@@ -247,6 +255,13 @@ export function assertChannelCanSend({ dataRoot, node = 'pc', deployment, appId,
   if (!verdict.ok) {
     throw new HAError('HA_SEND_DENIED',
       `渠道发信被业务权拒绝：channel=${channel} node=${node} owner=${channelStateOf(state, channel).owner} reason=${verdict.reason}`);
+  }
+  if (node !== state.primary && initialized) {
+    const proof = verifyActiveChannelGrant(dataRoot, { node, channel, state, now, account: appId ?? channelStateOf(state, channel).account, deployment });
+    if (!proof.ok) {
+      throw new HAError('HA_SEND_DENIED',
+        `渠道发信缺少合法授权凭证：channel=${channel} node=${node} reason=${proof.reason}`);
+    }
   }
   return verdict;
 }

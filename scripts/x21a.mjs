@@ -1,4 +1,4 @@
-import {randomBytes} from 'node:crypto'
+import {randomBytes,generateKeyPairSync,createPublicKey} from 'node:crypto'
 import {existsSync,unlinkSync} from 'node:fs'
 import {fingerprint,validateTransfer} from './x21a-live.mjs'
 import {request} from 'node:https'
@@ -13,11 +13,13 @@ process.chdir(resolve(scripts,'..'))
 // Wireless operations have no USB, registry or Explorer side effects.
 const c=configOf('secrets/muu-pc/pair.json')
 const action=process.argv[2] || 'open'
-if(!['status','open','web','check','start','stop','camera','sync','standby','resume','model-test','takeover','return','diagnosis','wx-status','wx-takeover','wx-return'].includes(action)) throw Error('status | open | web | check | start | stop | camera | sync | standby | resume | model-test | takeover | return | diagnosis | wx-status | wx-takeover | wx-return')
-function address(){
+if(!['status','open','web','check','start','stop','camera','sync','standby','resume','model-test','takeover','return','diagnosis','wx-status','wx-takeover','wx-return','wx-standbys'].includes(action)) throw Error('status | open | web | check | start | stop | camera | sync | standby | resume | model-test | takeover | return | diagnosis | wx-status | wx-takeover | wx-return | wx-standbys')
+function address(node='x21a'){
   const hosts=JSON.parse(execFileSync('tailscale',['status','--json'],{windowsHide:true,encoding:'utf8',timeout:7000}))
-  const phones=Object.values(hosts.Peer).filter(p=>p.OS==='android' && /^vivo[ _-]X21A$/i.test(p.HostName) && p.Online)
-  if(phones.length!==1)throw Error('Tailscale 需要一台在线的 vivo X21A')
+  const match=node==='x21a'?/^vivo[ _-]X21A$/i:node==='tb132fu'?/^pad-pro-2022/i:null
+  if(!match)throw Error('未知备用节点 '+node)
+  const phones=Object.values(hosts.Peer).filter(p=>p.OS==='android' && match.test(p.HostName) && p.Online)
+  if(phones.length!==1)throw Error('Tailscale 需要一台在线的 '+node)
   return phones[0].TailscaleIPs[0]
 }
 function call(host,cmd,frame){
@@ -44,10 +46,31 @@ async function main(){
     console.log(await captureDevicePhoto())
     return
   }
-  const host=address()
+  // 平板接管/交还、微信备用列表配置都不应以手机在线为前提：只有确实要操作手机的动作用默认 host。
+  const phoneActions=['open','web','check','start','stop','camera','sync','standby','resume','model-test','takeover','return','diagnosis']
+  const host=phoneActions.includes(action)?address():undefined
   if(action==='wx-status'){
-    const s=await call(host,'status')
+    const s=await call(address(process.argv[3]||'x21a'),'status')
     console.log(JSON.stringify(s.wx||{},null,2))
+    return
+  }
+  if(action==='wx-standbys'){
+    // 配置本部署的微信备用节点有序列表（手机优先，平板可选第二备用）。只改本地 ha-state，不触碰任何设备。
+    const home=join(process.env.APPDATA,'dsh-desktop/harness')
+    const cfg=JSON.parse(readFileSync(join(home,'qqbot-settings/desktop/im-qqbot.json')))
+    const root=resolve(cfg.dataRoot||join(cfg.cwd,'dshqqbot'))
+    const {loadHaState,saveHaState,channelStateOf}=await import('../dist/features/ha-authority.js')
+    const {channelStandbyList}=await import('../dist/features/ha-channel-grant.js')
+    const ha=loadHaState(root)
+    const list=String(process.argv[3]||'').split(',').map(s=>s.trim()).filter(Boolean)
+    if(!list.length){console.log(JSON.stringify({wechatStandbys:channelStandbyList(ha,'wechat')}));return}
+    const active=channelStateOf(ha,'wechat')
+    if(active.owner!==ha.primary&&active.owner)throw Error('微信渠道当前由 '+active.owner+' 持有，先交还再修改备用列表')
+    const allowed=new Set([ha.standby,ha.auxiliary].filter(Boolean))
+    for(const n of list)if(n!==ha.primary&&!allowed.has(n))throw Error('未登记的节点：'+n)
+    const ordered=[...new Set(list)].filter(n=>n!==ha.primary)
+    saveHaState(root,{...ha,wechatStandbys:ordered})
+    console.log(JSON.stringify({ok:true,wechatStandbys:ordered}))
     return
   }
   if(action==='wx-takeover'||action==='wx-return'){
@@ -57,6 +80,7 @@ async function main(){
     const account=fingerprint(cfg.appId)
     const {syncBusiness,reconciled}=await import('./dsh-ha.mjs')
     const {loadHaState,saveHaState,channelStateOf}=await import('../dist/features/ha-authority.js')
+    const {channelStandbyList,signChannelGrant,channelGrantBody,consumeChannelGrant}=await import('../dist/features/ha-channel-grant.js')
     async function wxCatchUp(){
       for(let page=0;page<32;page++){
         const result=await syncBusiness({full:true,duplex:false})
@@ -66,56 +90,80 @@ async function main(){
       }
       throw Error('微信业务数据同步尚未核对完成，保留现有渠道权限与状态')
     }
+    // 主机的渠道交接签发密钥（Ed25519，只存本机 secrets，不进库不出网）。首次使用自动生成。
+    function pcHandoffKey(){
+      const kp=join(c.dir,'wechat-handoff-ed25519.key')
+      if(existsSync(kp)){
+        const privateKey=readFileSync(kp,'utf8')
+        return {privateKey,publicKey:createPublicKey(privateKey).export({type:'spki',format:'pem'})}
+      }
+      const k=generateKeyPairSync('ed25519',{privateKeyEncoding:{type:'pkcs8',format:'pem'},publicKeyEncoding:{type:'spki',format:'pem'}})
+      writeFileSync(kp,k.privateKey,{mode:0o600})
+      return {privateKey:k.privateKey,publicKey:k.publicKey}
+    }
     if(action==='wx-takeover'){
-      if(process.argv[3]!=='--confirmed-primary-down')throw Error('受控微信接管需要 --confirmed-primary-down 明确释放凭证')
-      const state=await call(host,'status')
-      if(!state.wx||!state.wx.bridgeRunning||!state.wx.bridgeReachable)throw Error('手机微信桥未就绪或不可达，先在 X21A 部署并启动独立微信桥')
-      if(state.wx.account!==account)throw Error('手机微信通道账号绑定不一致')
-      if(state.wx.enabled&&state.wx.authorized)throw Error('手机已持有微信授权，如需重新接管请先 wx-return')
-      await wxCatchUp()
+      const args=process.argv.slice(3)
+      const toIdx=args.indexOf('--to')
+      const target=toIdx>=0?args[toIdx+1]:'x21a'
+      if(args.indexOf('--confirmed-primary-down')<0)throw Error('受控微信接管需要 --confirmed-primary-down 明确释放凭证')
       const ha=loadHaState(root)
-      const prev=channelStateOf(ha,'wechat')
-      const epoch=Math.max(Number(ha.epoch)||0,Number(prev.epoch)||0,Number(state.wx.epoch)||0)+1
-      const id=randomBytes(32).toString('hex')
+      const standbys=channelStandbyList(ha,'wechat')
+      if(!standbys.includes(target))throw Error('目标节点 '+target+' 不在微信备用列表 '+JSON.stringify(standbys)+'；如需启用平板备用，先执行 wx-standbys '+[...new Set([...standbys,target])].join(','))
+      const cur=channelStateOf(ha,'wechat')
+      if(cur.owner!==ha.primary)throw Error('微信渠道当前由 '+cur.owner+' 持有，先执行 wx-return 再交接')
+      const host=address(target)
+      const state=await call(host,'status')
+      if(!state.wx||!state.wx.bridgeRunning||!state.wx.bridgeReachable)throw Error(target+' 微信桥未就绪或不可达，先在 '+target+' 部署并启动独立微信桥')
+      if(state.wx.account!==account)throw Error(target+' 微信通道账号绑定不一致')
+      if(state.wx.enabled&&state.wx.authorized)throw Error(target+' 已持有微信授权，如需重新接管请先 wx-return')
+      await wxCatchUp()
+      const after=loadHaState(root)
+      const epoch=Math.max(Number(after.epoch)||0,Number(cur.epoch)||0,Number(state.wx.epoch)||0)+1
       const leaseExpiresAt=Date.now()+30*60*1000
-      const grant={schema:1,channel:'wechat',node:'x21a',account,id,epoch,leaseExpiresAt}
-      const channels={...(ha.channels||{}),wechat:{owner:'x21a',state:'ACTIVE',epoch,leaseExpiresAt,grantId:id,account,updatedAt:new Date().toISOString()}}
-      saveHaState(root,{...ha,channels})
+      const key=pcHandoffKey()
+      const grant=signChannelGrant(channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account,deployment:after.deployment||'muu',issuer:'pc',target,epoch,leaseExpiresAt,issuedAt:Date.now()}),key.privateKey)
+      const consumed=consumeChannelGrant(root,grant,{target,account,deployment:after.deployment||'muu',channel:'wechat',publicKeyPem:key.publicKey})
+      if(!consumed.ok)throw Error('渠道交接凭证落账失败：'+consumed.reason)
+      const channels={...(after.channels||{}),wechat:{owner:target,state:'ACTIVE',epoch,leaseExpiresAt,grantId:grant.grantId,issuer:'pc',account,grant,updatedAt:new Date().toISOString()}}
+      saveHaState(root,{...after,nodeKeys:{...(after.nodeKeys||{}),pc:key.publicKey},channels})
       try{
         const res=await call(host,'wx-takeover',grant)
-        if(!res.ok||res.wx?.epoch!==epoch)throw Error('手机未确认微信接管')
+        if(!res.ok||res.wx?.epoch!==epoch)throw Error(target+' 未确认微信接管')
       }catch(e){
         const s=await call(host,'status').catch(()=>null)
         if(!s?.wx?.enabled||s.wx.epoch!==epoch){
           const h=loadHaState(root)
-          saveHaState(root,{...h,channels:{...(h.channels||{}),wechat:{owner:h.primary||'pc',state:'ACTIVE',epoch:epoch+1,leaseExpiresAt:0,grantId:'',account,updatedAt:new Date().toISOString()}}})
+          saveHaState(root,{...h,channels:{...(h.channels||{}),wechat:{owner:h.primary||'pc',state:'ACTIVE',epoch:epoch+1,leaseExpiresAt:0,grantId:'',issuer:'',account,updatedAt:new Date().toISOString()}}})
         }
-        throw Error('微信接管未确认，电脑已保留渠道锁定。检查手机状态后执行 wx-return。'+e.message)
+        throw Error('微信接管未确认，电脑已保留渠道锁定。检查 '+target+' 状态后执行 wx-return。'+e.message)
       }
       for(let n=0;n<30;n++){
         await sleep(1000)
         const s=await call(host,'status')
         if(s.wx?.authorized&&s.wx.epoch===epoch&&s.wx.workFresh)break
-        if(n===29)throw Error('手机微信授权已写入但消费者未就绪，等待排查；可执行 wx-return 收回')
+        if(n===29)throw Error(target+' 微信授权已写入但消费者未就绪，等待排查；可执行 wx-return 收回')
       }
-      console.log(JSON.stringify({ok:true,channel:'wechat',owner:'x21a',epoch,leaseExpiresAt},null,2))
+      console.log(JSON.stringify({ok:true,channel:'wechat',owner:target,issuer:'pc',epoch,leaseExpiresAt,grantId:grant.grantId},null,2))
       return
     }
-    // wx-return: 先核对电脑渠道状态，再同步手机业务数据，等待在途完成，最后撤销手机授权并恢复电脑渠道权。
+    // wx-return: 先核对电脑渠道状态，再同步持权端业务数据，等待在途完成，最后撤销其授权并恢复电脑渠道权。
     const ha=loadHaState(root)
     const ch=channelStateOf(ha,'wechat')
-    if(ch.owner!=='x21a'||ch.state!=='ACTIVE'||!ch.grantId)throw Error('电脑微信渠道当前未授权给手机，无需交还')
-    const grant={schema:1,channel:'wechat',node:'x21a',account,id:ch.grantId,epoch:ch.epoch,leaseExpiresAt:ch.leaseExpiresAt}
+    const owner=ch.owner
+    if(![ha.standby,ha.auxiliary,'tb132fu'].includes(owner)||ch.state!=='ACTIVE'||!ch.grantId)throw Error('电脑微信渠道当前未授权给备用设备，无需交还')
+    if(!ch.grant)throw Error('本地缺少已签名的渠道交接凭证，无法证明交还来源')
+    const host=address(owner)
+    const grant=ch.grant
     let released=false
     for(let attempt=0;attempt<45;attempt++){
       await wxCatchUp()
       const s=await call(host,'status')
       if(s.wx?.workFresh&&((Number(s.wx.inFlight)||0)>0||(Number(s.wx.queued)||0)>0)){await sleep(2000);continue}
       const cur=loadHaState(root),cc=channelStateOf(cur,'wechat')
-      if(cc.owner!=='x21a'||cc.grantId!==grant.id||cc.epoch!==grant.epoch)throw Error('交还前微信渠道状态已变化')
+      if(cc.owner!==owner||cc.grantId!==grant.grantId||cc.epoch!==grant.epoch)throw Error('交还前微信渠道状态已变化')
       try{
         const res=await call(host,'wx-return',grant)
-        if(!res.ok||res.released!==true||res.wx?.enabled||res.wx?.epoch!==grant.epoch)throw Error('手机未确认释放微信业务权')
+        if(!res.ok||res.released!==true||res.wx?.enabled||res.wx?.epoch!==grant.epoch)throw Error(owner+' 未确认释放微信业务权')
         released=true;break
       }catch(e){
         if(/wx-in-flight|HTTP 409/.test(String(e?.message||''))){await sleep(3000);continue}
@@ -124,9 +172,9 @@ async function main(){
         throw Error('微信交还失败：'+e.message)
       }
     }
-    if(!released)throw Error('微信在途任务未在期限内完成，手机保留授权；稍后重试 wx-return')
+    if(!released)throw Error('微信在途任务未在期限内完成，'+owner+' 保留授权；稍后重试 wx-return')
     await wxCatchUp()
-    // 电脑桥在手机接管期间可能积压了事件；把游标对齐到当前桥事件号，未回消息统一走 _catchup 结合手机已同步历史补答，避免重复答。
+    // 电脑桥在备用端接管期间可能积压了事件；把游标对齐到当前桥事件号，未回消息统一走 _catchup 结合已同步历史补答，避免重复答。
     try{
       const port=Number(readFileSync('wechat-bridge/.port','utf8').trim())||4768
       const r=await fetch(`http://127.0.0.1:${port}/wx/health`,{signal:AbortSignal.timeout(5000)})
@@ -143,9 +191,9 @@ async function main(){
     }catch{/* 电脑宿主运行时由插件自己追平；写游标失败不阻断已确认的交还 */}
     const after=loadHaState(root)
     const epoch=Math.max(Number(after.epoch)||0,Number(ch.epoch)||0)+1
-    saveHaState(root,{...after,channels:{...(after.channels||{}),wechat:{owner:after.primary||'pc',state:'ACTIVE',epoch,leaseExpiresAt:0,grantId:'',account,updatedAt:new Date().toISOString()}}})
+    saveHaState(root,{...after,channels:{...(after.channels||{}),wechat:{owner:after.primary||'pc',state:'ACTIVE',epoch,leaseExpiresAt:0,grantId:'',issuer:'',account,updatedAt:new Date().toISOString()}}})
     const finalState=await call(host,'status')
-    if(finalState.wx?.enabled||finalState.wx?.authorized)throw Error('手机微信授权释放回读未确认，电脑保持渠道锁')
+    if(finalState.wx?.enabled||finalState.wx?.authorized)throw Error(owner+' 微信授权释放回读未确认，电脑保持渠道锁')
     console.log(JSON.stringify({ok:true,channel:'wechat',owner:'pc',epoch},null,2))
     return
   }

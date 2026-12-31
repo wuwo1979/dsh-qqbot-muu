@@ -1,0 +1,191 @@
+/**
+ * 渠道（微信）业务权交接凭证：签发、验签、一次性消费与防重放。
+ *
+ * 设计要点（docs/DSH更新与手机微信-优化与验收.md 第 3 节）：
+ *  - 交接凭证绑定来源(issuer)、目标(target)、部署、微信账号、渠道、代次、有效期与唯一编号(grantId)；
+ *  - Ed25519 签名，验签方固定签发者公钥（ha-state.nodeKeys）或独立仲裁公钥（ha-arbiter.json）；
+ *  - 凭证一经目标节点消费即记入持久账本（.qqbot/ha-grant-ledger.json），同一 grantId 再次使用一律拒绝；
+ *  - 平板等第二备用节点不得自签：issuer 必须不等于 target；独立仲裁代签用 issuer='arbiter' 并需有效仲裁授权。
+ *
+ * 纯 Node，无第三方依赖；复用 ha-arbiter-grant.js 的规范化序列化与签名工具。
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { canonicalJson, signPayloadB64, verifyPayloadB64 } from './ha-arbiter-grant.js';
+
+export const CHANNEL_GRANT_VERSION = 1;
+export const CHANNEL_GRANT_ALG = 'ed25519';
+
+/** 渠道备用节点有序列表：缺省仅含原备用手机，平板只有显式登记才成为微信备用。 */
+export function channelStandbyList(state, channel = 'wechat') {
+  const cs = state?.channels && typeof state.channels === 'object' ? state.channels[channel] : null;
+  const raw = (cs && Array.isArray(cs.standbys) && cs.standbys.length ? cs.standbys
+    : (channel === 'wechat' && Array.isArray(state?.wechatStandbys) ? state.wechatStandbys : null));
+  const list = raw || [state?.standby];
+  const primary = state?.primary;
+  const out = [];
+  for (const n of list) {
+    if (typeof n !== 'string' || !n || n === primary || out.includes(n)) continue;
+    out.push(n);
+  }
+  return out;
+}
+
+export function isChannelStandby(state, node, channel = 'wechat') {
+  return channelStandbyList(state, channel).includes(node);
+}
+
+export function grantLedgerPath(dataRoot) {
+  return join(String(dataRoot || ''), '.qqbot', 'ha-grant-ledger.json');
+}
+
+export function readGrantLedger(dataRoot) {
+  const p = grantLedgerPath(dataRoot);
+  if (!existsSync(p)) return { schema: 1, channels: {} };
+  try {
+    const l = JSON.parse(readFileSync(p, 'utf8'));
+    if (!l || typeof l !== 'object' || typeof l.channels !== 'object' || !l.channels) {
+      return { schema: 1, channels: {} };
+    }
+    return l;
+  } catch { return { schema: 1, channels: {} }; }
+}
+
+function writeGrantLedger(dataRoot, ledger) {
+  const p = grantLedgerPath(dataRoot);
+  try { mkdirSync(dirname(p), { recursive: true }); } catch { /* ignore */ }
+  const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(ledger, null, 2) + '\n', { mode: 0o600 });
+  renameSync(tmp, p);
+}
+
+/** 生成待签名的凭证体（不含 sig）。 */
+export function channelGrantBody({ grantId, channel = 'wechat', account, deployment, issuer, target, epoch, leaseExpiresAt, issuedAt = Date.now() }) {
+  const body = {
+    v: CHANNEL_GRANT_VERSION, alg: CHANNEL_GRANT_ALG,
+    grantId, channel, account, deployment, issuer, target, epoch, leaseExpiresAt, issuedAt,
+  };
+  for (const k of ['grantId', 'channel', 'issuer', 'target']) {
+    if (typeof body[k] !== 'string' || !body[k]) throw new Error(`渠道交接凭证据字段无效：${k}`);
+  }
+  if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error('渠道交接凭证 epoch 无效');
+  if (!Number.isFinite(leaseExpiresAt) || !Number.isFinite(issuedAt)) throw new Error('渠道交接凭证有效期无效');
+  if (issuer === target) throw new Error('交接凭证签发者与目标不得相同（禁止自授权）');
+  return body;
+}
+
+/** 由持权节点或独立仲裁用私钥签发。 */
+export function signChannelGrant(body, issuerPrivateKeyPem) {
+  return { ...body, sig: signPayloadB64(body, issuerPrivateKeyPem) };
+}
+
+/** 去掉签名后的可序列化体，便于写进 ha-state 再验签。 */
+export function grantBodyOf(grant) {
+  if (!grant || typeof grant !== 'object') return null;
+  const body = { ...grant };
+  delete body.sig;
+  return body;
+}
+
+/**
+ * 校验渠道交接凭证。
+ * opts: { target, channel, account, deployment, epoch?, now?, publicKeyPem?, arbiterPublicKeyPem?, ignoreExpiry? }
+ * issuer 为 'arbiter' 时改用仲裁公钥验签；其余必须给出签发节点公钥（缺失即失败，禁止跳过验签）。
+ */
+export function verifyChannelGrant(grant, opts = {}) {
+  const fail = (reason) => ({ ok: false, reason });
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  if (!grant || typeof grant !== 'object') return fail('NO_GRANT');
+  if (grant.v !== CHANNEL_GRANT_VERSION || grant.alg !== CHANNEL_GRANT_ALG) return fail('BAD_GRANT_VERSION');
+  if (typeof grant.sig !== 'string' || !grant.sig) return fail('NO_SIGNATURE');
+  if (typeof grant.grantId !== 'string' || !/^[a-f0-9]{16,128}$/.test(grant.grantId)) return fail('BAD_GRANT_ID');
+  if (!Number.isSafeInteger(grant.epoch) || grant.epoch < 1) return fail('BAD_GRANT_EPOCH');
+  if (!Number.isFinite(grant.leaseExpiresAt) || !Number.isFinite(grant.issuedAt)) return fail('BAD_LEASE');
+  if (typeof grant.issuer !== 'string' || !grant.issuer) return fail('NO_ISSUER');
+  if (typeof grant.target !== 'string' || !grant.target) return fail('NO_TARGET');
+  if (grant.issuer === grant.target) return fail('SELF_GRANT');
+  if (opts.target !== undefined && grant.target !== opts.target) return fail('TARGET_MISMATCH');
+  if (opts.channel !== undefined && grant.channel !== opts.channel) return fail('CHANNEL_MISMATCH');
+  if (opts.deployment !== undefined && grant.deployment !== undefined && grant.deployment !== opts.deployment) return fail('DEPLOYMENT_MISMATCH');
+  if (opts.account !== undefined && grant.account !== opts.account) return fail('ACCOUNT_MISMATCH');
+  if (opts.epoch !== undefined && grant.epoch !== opts.epoch) return fail('EPOCH_MISMATCH');
+  if (grant.issuedAt > now + 5 * 60 * 1000) return fail('ISSUED_IN_FUTURE');
+  let key;
+  if (grant.issuer === 'arbiter') {
+    key = opts.arbiterPublicKeyPem;
+    if (!key) return fail('ARBITER_KEY_REQUIRED');
+  } else {
+    key = opts.publicKeyPem;
+    if (!key) return fail('NO_ISSUER_KEY');
+  }
+  const body = grantBodyOf(grant);
+  if (!verifyPayloadB64(body, grant.sig, key)) return fail('BAD_SIGNATURE');
+  if (opts.ignoreExpiry !== true && now >= grant.leaseExpiresAt) return fail('LEASE_EXPIRED');
+  if (Number.isFinite(opts.maxLeaseMs) && grant.leaseExpiresAt > now + opts.maxLeaseMs + 5000) return fail('LEASE_TOO_LONG');
+  return { ok: true, reason: 'OK', grant: body };
+}
+
+/**
+ * 一次性消费：先验签，再检查账本（同 grantId 重放、代次回退）后落账。
+ * opts 同 verifyChannelGrant，外加 dataRoot / node。
+ */
+export function consumeChannelGrant(dataRoot, grant, opts = {}) {
+  const fail = (reason) => ({ ok: false, reason });
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  const channel = opts.channel || grant?.channel || 'wechat';
+  const v = verifyChannelGrant(grant, { ...opts, channel, now });
+  if (!v.ok) return v;
+  const ledger = readGrantLedger(dataRoot);
+  const rec = ledger.channels[channel] || { lastEpoch: 0, active: null, consumed: {} };
+  const consumed = rec.consumed && typeof rec.consumed === 'object' ? rec.consumed : {};
+  if (consumed[grant.grantId]) return fail('GRANT_REPLAY');
+  if (Number.isSafeInteger(rec.lastEpoch) && grant.epoch <= rec.lastEpoch) return fail('STALE_GRANT');
+  const next = {
+    schema: 1,
+    channels: {
+      ...ledger.channels,
+      [channel]: {
+        lastEpoch: grant.epoch,
+        active: { grantId: grant.grantId, target: grant.target, issuer: grant.issuer, epoch: grant.epoch, leaseExpiresAt: grant.leaseExpiresAt, account: grant.account || '', at: new Date(now).toISOString() },
+        consumed: { ...consumed, [grant.grantId]: { target: grant.target, epoch: grant.epoch, at: new Date(now).toISOString() } },
+      },
+    },
+  };
+  writeGrantLedger(dataRoot, next);
+  return { ok: true, reason: 'OK', grant: v.grant, ledger: next };
+}
+
+/** 校验账本中的当前生效凭证与本机渠道状态一致（assertChannelCanSend 的持久化防重放环节）。 */
+export function verifyActiveChannelGrant(dataRoot, { node, channel = 'wechat', state, now = Date.now(), account, deployment }) {
+  const fail = (reason) => ({ ok: false, reason });
+  const cs = state?.channels?.[channel];
+  if (!cs || typeof cs !== 'object') return fail('NO_CHANNEL_STATE');
+  const grant = cs.grant;
+  if (!grant || typeof grant !== 'object') return fail('NO_GRANT');
+  if (grant.grantId !== cs.grantId || grant.epoch !== cs.epoch || grant.target !== node || grant.issuer !== cs.issuer)
+    return fail('GRANT_STATE_MISMATCH');
+  let issuerKey;
+  let arbiterKey;
+  if (grant.issuer === 'arbiter') {
+    try {
+      const policy = JSON.parse(readFileSync(join(String(dataRoot || ''), '.qqbot', 'ha-arbiter.json'), 'utf8'));
+      if (policy?.required !== true) return fail('ARBITER_POLICY_REQUIRED');
+      arbiterKey = policy.arbiterPublicKeyPem;
+    } catch { return fail('ARBITER_POLICY_UNAVAILABLE'); }
+  } else {
+    issuerKey = state?.nodeKeys?.[grant.issuer];
+    if (!issuerKey) return fail('NO_ISSUER_KEY');
+  }
+  const v = verifyChannelGrant(grant, {
+    target: node, channel, account: account ?? cs.account, deployment, epoch: cs.epoch, now,
+    publicKeyPem: issuerKey, arbiterPublicKeyPem: arbiterKey,
+  });
+  if (!v.ok) return v;
+  if (Number.isFinite(cs.leaseExpiresAt) && cs.leaseExpiresAt > 0 && grant.leaseExpiresAt !== cs.leaseExpiresAt)
+    return fail('LEASE_MISMATCH');
+  const ledger = readGrantLedger(dataRoot);
+  const rec = ledger.channels?.[channel];
+  if (!rec || !rec.active || rec.active.grantId !== grant.grantId || rec.active.target !== node || rec.active.epoch !== cs.epoch)
+    return fail('GRANT_NOT_CONSUMED');
+  return { ok: true, reason: 'OK', grant: v.grant };
+}
