@@ -195,7 +195,7 @@ export async function analyzeAnimatedMedia({ buffer, deployment, account, scope 
   return withSingleFlight(key, async () => {
     if (cacheDir) {
       const cj = join(cacheDir, key + '.json')
-      if (existsSync(cj)) { try { return { ...JSON.parse(readFileSync(cj, 'utf8')), cached: true } } catch {} }
+      if (existsSync(cj)) { try { const hit = JSON.parse(readFileSync(cj, 'utf8')); if (hit && hit.visionPending !== true) return { ...hit, cached: true } } catch {} }
     }
     const decoded = decodeGif(buffer, limits)
     if (!decoded.ok) return { ok: false, previewOnly: true, reason: decoded.reason, fileHash }
@@ -224,7 +224,8 @@ export async function analyzeAnimatedMedia({ buffer, deployment, account, scope 
       evidence: Array.isArray(description?.evidence) ? description.evidence : ['frames'],
       visionPending: !description, error: error || undefined,
     }
-    if (cacheDir) { mkdirSync(cacheDir, { recursive: true }); const t = join(cacheDir, key + '.json.tmp'); writeFileSync(t, JSON.stringify(out)); renameSync(t, join(cacheDir, key + '.json')) }
+    // 未完成视觉理解的结果不落缓存：模型不可用/超时/未注入时下次可重试，不能被 pending 缓存遮蔽
+    if (cacheDir && !out.visionPending) { mkdirSync(cacheDir, { recursive: true }); const t = join(cacheDir, key + '.json.tmp'); writeFileSync(t, JSON.stringify(out)); renameSync(t, join(cacheDir, key + '.json')) }
     return out
   })
 }

@@ -6,7 +6,7 @@
 // - 规则文件存在但损坏/不可读时对相关范围 fail-closed（quarantine）并保留可见错误，不记录原文日志；
 // - 严格屏蔽只写不可逆去重哈希+策略版本+计数；隔离正文只进专用受限存储（独立目录、0600），默认 7 天过期。
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, chmodSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, chmodSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -60,16 +60,62 @@ export function loadBoundaryRules(dataRoot) {
   }
 }
 
-/** 由受信本机管理入口保存规则（聊天/model 不得调用）。 */
+function validateBoundaryDoc(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('invalid root')
+  if (raw.schema !== BOUNDARY_SCHEMA) throw Error('unsupported schema ' + String(raw.schema))
+  if (!Number.isSafeInteger(raw.version) || raw.version < 1) throw Error('invalid version')
+  if (!Array.isArray(raw.rules)) throw Error('rules must be array')
+  for (const r of raw.rules) {
+    if (!r || typeof r !== 'object') throw Error('invalid rule')
+    if (typeof r.id !== 'string' || !r.id) throw Error('rule id missing')
+    if (!['group', 'c2c', 'account', 'global'].includes(r.scope)) throw Error('invalid scope')
+    if (!isId(r.account)) throw Error('rule account missing')
+    if (r.mode !== undefined && !RULE_MODES.includes(r.mode)) throw Error('invalid mode')
+    if (r.mode === 'normal' && r.scope !== 'group') throw Error('normal only valid for group policy')
+    if (r.scope === 'group' && r.kind === 'membership') {
+      if (!isId(r.groupOpenid)) throw Error('group policy needs groupOpenid')
+      if (!Array.isArray(r.allow)) throw Error('group allow must be array')
+      if (r.allow.some((x) => !isId(x))) throw Error('group allow entries must be stable ids')
+      if (!['quarantine', 'block'].includes(r.othersMode)) throw Error('group othersMode invalid')
+    }
+    if (r.kind === 'sender' && !isId(r.senderId)) throw Error('sender rule needs senderId')
+    if (r.scope === 'c2c' && !isId(r.senderId)) throw Error('c2c rule needs senderId')
+    if (r.scope === 'account' && !isId(r.senderId)) throw Error('account rule needs senderId')
+  }
+  if (raw.retentionDays !== undefined && (!Number.isSafeInteger(raw.retentionDays) || raw.retentionDays < 1 || raw.retentionDays > 365)) throw Error('invalid retentionDays')
+  return true
+}
+
+/** 由受信本机管理入口保存规则（聊天/model 不得调用）。先完整校验再原子替换；失败不覆盖旧配置。 */
 export function saveBoundaryRules(dataRoot, doc) {
   const p = rulesPath(dataRoot)
-  const tmp = p + '.tmp'
+  const next = { schema: BOUNDARY_SCHEMA, ...doc }
+  validateBoundaryDoc(next)
+  // 用与 load 相同的校验，但针对新文档（避免只校验写盘后的结果才发现旧配置已被覆盖）
+  const checkNext = loadBoundaryRulesFromObject(next)
+  if (!checkNext.ok) throw Error('规则校验失败：' + checkNext.error)
+  const tmp = p + '.' + randomUUID() + '.tmp'
   mkdirSync(join(String(dataRoot), '.qqbot'), { recursive: true })
-  writeFileSync(tmp, JSON.stringify({ schema: BOUNDARY_SCHEMA, ...doc }, null, 2) + '\n', { mode: 0o600 })
-  renameSync(tmp, p)
+  writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+  try {
+    const written = loadBoundaryRulesFromFile(tmp)
+    if (!written.ok) throw Error('保存前校验失败：' + written.error)
+    renameSync(tmp, p)
+  } catch (e) {
+    try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
+    throw e
+  }
   const check = loadBoundaryRules(dataRoot)
-  if (!check.ok) throw Error('保存后规则仍不可读：' + check.error)
+  if (!check.ok) throw Error('保存后规则不可读：' + check.error)
   return check
+}
+function loadBoundaryRulesFromObject(raw) {
+  try { validateBoundaryDoc(raw); return { ok: true, version: raw.version, rules: raw.rules, retentionDays: raw.retentionDays } }
+  catch (e) { return { ok: false, error: String(e?.message || 'invalid') } }
+}
+function loadBoundaryRulesFromFile(file) {
+  try { const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); return loadBoundaryRulesFromObject(raw) }
+  catch (e) { return { ok: false, error: String(e?.message || 'invalid') } }
 }
 
 /**
@@ -156,8 +202,9 @@ export function recordQuarantine({ dataRoot, account, message, classification, n
       review_status TEXT DEFAULT 'pending', risk TEXT DEFAULT '', notified_at INTEGER DEFAULT 0, handled_at INTEGER DEFAULT 0, meta_json TEXT DEFAULT ''
     )`)
     const eventId = hashKey(String(account), String(message.messageId || ''), String(message.senderId || ''), String(message.content || '').slice(0, 200), String(now)).slice(0, 48)
+    const groupKey = String(message.groupOpenid || message.groupId || '')
     if (message.messageId) {
-      const prev = db.prepare('SELECT event_id, expires_at FROM quarantine_events WHERE msg_id=? AND sender_id=? AND group_openid=?').get(String(message.messageId), String(message.senderId || ''), String(message.groupOpenid || ''))
+      const prev = db.prepare('SELECT event_id, expires_at FROM quarantine_events WHERE msg_id=? AND sender_id=? AND group_openid=?').get(String(message.messageId), String(message.senderId || ''), groupKey)
       if (prev) return { ok: true, duplicate: true, eventId: prev.event_id }
     }
     const expiresAt = now + retentionDays * 86400_000

@@ -122,13 +122,16 @@ export function notifyOnce({ dataRoot, account, event, verdict, notify, now = Da
   const prev = log.reminders[event.eventId]
   const rank = { 'no-help': 0, unknown: 1, 'suggest-view': 2, 'priority-view': 3 }
   const wantNotify = verdict === 'priority-view' || verdict === 'suggest-view' || (verdict === 'unknown' && !prev)
-  const upgraded = prev && rank[verdict] > rank[prev.verdict || 'no-help']
-  if (prev && (!wantNotify || (!upgraded && prev.verdict !== 'unknown'))) return { notified: false, duplicate: true, reason: 'ALREADY_NOTIFIED', previous: prev.verdict }
+  const deliveredBefore = prev?.delivered === true
+  const upgraded = deliveredBefore && rank[verdict] > rank[prev.verdict || 'no-help']
+  if (deliveredBefore && (!wantNotify || (!upgraded && prev.verdict !== 'unknown'))) return { notified: false, duplicate: true, reason: 'ALREADY_NOTIFIED', previous: prev.verdict }
   if (!wantNotify) return { notified: false, duplicate: false, reason: 'NO_NOTIFY_FOR_VERDICT' }
   const reminder = buildReminder({ event, verdict, at, now })
   let delivered = false, error = ''
-  if (typeof notify === 'function') { try { notify(reminder); delivered = true } catch (e) { error = String(e?.message || e) } }
-  else error = 'no-notifier'
+  if (typeof notify === 'function') {
+    try { const r = notify(reminder); if (r === false) { error = 'notify-returned-false' } else { delivered = true } }
+    catch (e) { error = String(e?.message || e) }
+  } else error = 'no-notifier'
   log.reminders[event.eventId] = { verdict, notifiedAt: now, delivered, error: error || undefined, attempts: (prev?.attempts || 0) + 1 }
   // 控制日志体积
   const keys = Object.keys(log.reminders); if (keys.length > 500) for (const k of keys.slice(0, keys.length - 500)) delete log.reminders[k]
