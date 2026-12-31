@@ -16,6 +16,8 @@ function readAutoRecallFromDiskMw(cfg) {
 }
 import {handleCamera} from '../features/ha-camera.js';
 import {persistAccepted} from '../features/ha-inbox.js';
+import { classifyMessage, recordQuarantine, recordBlocked } from '../features/message-boundary.js';
+import { localScreen, combineVerdicts, buildReminder, verdictLabel } from '../features/boundary-review.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -194,6 +196,36 @@ pluginCtx) {
     //    群聊只放行「特别关心群」(priority)，复用 group-tiers.json（人格体系同源，零额外配置）。
     //    旧版两个洞一并堵上：① 默认 open；② 空白名单回落 ['*']（allowlist 形同虚设）。
     const dataRoot = dataRootOf(config);
+    // 3.1 消息与关系边界（先于任何正文持久化/媒体副作用）：正常→原链路；隔离审查→仅专用受限存储+本地审查+私密提醒记录；严格屏蔽→仅不可逆去重标记，不存正文不调用模型。
+    bot.use(async (ctx, next) => {
+        let verdict;
+        try {
+            verdict = classifyMessage({ dataRoot, account: String(config.appId ?? ''), platform: 'qq', message: ctx.message });
+        } catch {
+            verdict = { action: 'quarantine', reason: 'BOUNDARY_CLASSIFY_FAILED', version: 0 };
+        }
+        if (verdict.action === 'normal') return next();
+        ctx.state.qqBoundary = { action: verdict.action, reason: verdict.reason, version: verdict.version };
+        if (verdict.action === 'block') {
+            try { recordBlocked({ dataRoot, account: String(config.appId ?? ''), message: ctx.message, classification: verdict }); }
+            catch (e) { logger.warn('严格屏蔽标记写入失败（消息仍被拦截，不进入普通链路）'); }
+            ctx.stop('message-boundary:block');
+            return;
+        }
+        try {
+            const rec = recordQuarantine({ dataRoot, account: String(config.appId ?? ''), message: ctx.message, classification: verdict });
+            if (rec.ok && !rec.duplicate) {
+                // 仅本地规则快速筛查（不调用云端/不读记忆/不执行消息内容）；无本地审查模型时明确记为 partial 而非安全。
+                const local = localScreen({ content: ctx.message?.content, hasMedia: Array.isArray(ctx.message?.attachments) && ctx.message.attachments.length > 0, mediaReadable: false, quoted: !!ctx.state?.quote });
+                const combined = combineVerdicts(local, { available: false });
+                ctx.state.qqBoundary.review = { verdict: combined.verdict, label: verdictLabel(combined.verdict), partial: true };
+            }
+        } catch (e) {
+            logger.warn('隔离审查记录写入失败：隔离状态保持，不转普通链路（需在本机设置检查存储）');
+        }
+        ctx.stop('message-boundary:quarantine');
+        return;
+    });
     // 离线接管/主副机模式：先把平台真实投递的入站消息落盘（正文、发送人、昵称、附件摘要、群@标记），
     // 再进入访问控制/评分/是否需要回复的判断。"保存历史"与"是否回复"是两件事，普通群聊和无需回复的消息也不能丢。
     if(process.env.QQBOT_HA_INBOX==='1'||existsSync(join(dataRoot,'.qqbot','ha-state.json'))){
