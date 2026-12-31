@@ -2,6 +2,17 @@
 
 ## 未发布（0.1.41 候选工作区，未发布）
 
+### 2026-12-31 · 第六阶段收尾修复：页面脚本、保存路径、并发占位与回执、独立断联保留
+
+- 修复 `settings-host.js` 消息边界页面模板正则转义（生成 HTML 中为 `split(/\n/)`，不再出现换行破坏正则）；新增生成后页面脚本编译回归。
+- 统一投喂保存路径：前端改为 `/api/qqbot-settings/chat-feed/save`，`post()` 支持绝对路径；与后端注册一致。
+- `chat-feed-runtime.js` 重写发送意图：发送前 SQLite `chat_feed-deliveries` 原子占位（唯一键含账号/会话/发送者/messageId），并发同消息仅第一条进入发送；持久状态跨重启/手机接管共享目录；明确失败允许重试，`unknown` 不自动重发。
+- 回执严格区分：仅 `true` 或非空对象视为平台确认已发送；`false`/抛错记明确失败；`undefined`/`null` 等记 `unknown`，不写 `sent`、不盲重发，并 `stop('chat-feed:receipt-unknown')`。
+- 投喂缺省关闭（既有部署升级保持原行为），设置开启后生效；冷却按部署/账号/会话/发送者区分，同群不同成员互不阻塞。
+- `saveBoundaryRulesForAccount` 切换群策略仅替换该群 membership，保留同群独立 sender 断联/屏蔽规则并优先；回归验证独立规则在群策略切换后仍为 block。
+- 回归：`scripts/selftest-chat-feed-runtime-stage6.mjs` 通过（新增缺省关闭、并发同消息一次、无回执 unknown 不重发不盲重发、同群不同发送者冷却独立、独立断联保留、生成页面脚本可编译且保存路径统一）。
+- 尚未验证：仍为模拟 ctx/受控 sendText 与模板编译，未在真实浏览器点击、未真实重启设置服务、未在真实 DSH 宿主/QQ 适配器跑通；其余第五阶段业务接入和宿主/真机验证未完成。
+
 ### 2026-12-31 · 第六阶段（进行中）：聊天投喂接入网关、设置开关与边界修复
 
 - 迁入 `dist/features/chat-feed.js`（用户提供的纯解析/文案，原样）与 `scripts/selftest-chat-feed.mjs`（导入路径改为候选 dist）；新增 `dist/features/chat-feed-runtime.js`：每账号 `.qqbot/chat-feed.json` 开关与冷却（默认开启、10 秒），命中后本地 `ctx.bot.sendText` 回复一次并 `ctx.stop('chat-feed')`，不进入 debounce/模型；重复 messageId、冷却、发送失败不降级模型、未知食物/普通聊天不误触发；群聊必须有平台 `wasMentioned/mentioned`，并重新检查 `checkOutboundBoundary`（断联、隔离、群禁止公开自动回复）与 `assertCanSend`（暂停/失租/无授权拒绝）。

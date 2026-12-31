@@ -135,8 +135,8 @@ export function saveBoundaryRulesForAccount(dataRoot, account, doc, { groupOpeni
   let sameAcct = incoming
   if (groupOpenid) {
     const gid = String(groupOpenid)
-    const touchesGroup = (r) => (r.scope === 'group' && r.kind === 'membership' && r.groupOpenid === gid) ||
-      (r.scope === 'group' && r.kind === 'sender' && r.groupOpenid === gid && (r.senderScope || 'group') === 'group')
+    // 只替换该群的 membership 群策略；同群独立 sender 断联/屏蔽规则始终保留并优先，除非用户显式删除该规则
+    const touchesGroup = (r) => r.scope === 'group' && r.kind === 'membership' && r.groupOpenid === gid
     sameAcct = [...prevMine.filter((r) => !touchesGroup(r)), ...incoming]
   }
   return saveBoundaryRules(dataRoot, { ...doc, version: Math.max(Number(doc?.version) || 0, (existing.version || 0) + 1), rules: [...others, ...sameAcct] })

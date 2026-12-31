@@ -1,7 +1,8 @@
-// 聊天投喂运行时：设置、冷却、去重、权限与发送回执；解析/回复文案在 chat-feed.js（纯函数）。
+// 聊天投喂运行时：设置、冷却、发送前原子占位/持久发送意图、回执核对、权限与发送。
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { feedReply } from './chat-feed.js'
 import { checkOutboundBoundary } from './message-boundary.js'
 import { assertCanSend } from './ha-authority.js'
@@ -9,18 +10,19 @@ import { assertCanSend } from './ha-authority.js'
 export const CHAT_FEED_SCHEMA = 1
 export const DEFAULT_FEED_COOLDOWN_MS = 10_000
 export function chatFeedSettingsPath(dataRoot) { return join(String(dataRoot || ''), '.qqbot', 'chat-feed.json') }
+export function chatFeedDeliveriesPath(dataRoot) { return join(String(dataRoot || ''), '.qqbot', 'chat-feed-deliveries.sqlite') }
 
-/** 每账号独立开关；缺省开启、冷却 10 秒。文件损坏时保守关闭并返回错误。 */
+/** 每账号独立开关；缺省关闭（既有部署升级不改变原行为），冷却默认 10 秒。文件损坏时保守关闭。 */
 export function loadChatFeedSettings(dataRoot, account) {
   const p = chatFeedSettingsPath(dataRoot)
-  if (!existsSync(p)) return { exists: false, ok: true, enabled: true, cooldownMs: DEFAULT_FEED_COOLDOWN_MS, error: '', version: 0 }
+  if (!existsSync(p)) return { exists: false, ok: true, enabled: false, cooldownMs: DEFAULT_FEED_COOLDOWN_MS, error: '', version: 0 }
   try {
     const raw = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''))
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.schema !== CHAT_FEED_SCHEMA) throw Error('invalid chat-feed settings')
     const a = raw.accounts && typeof raw.accounts === 'object' ? raw.accounts[String(account || '')] : null
-    const enabled = a && typeof a.enabled === 'boolean' ? a.enabled : true
+    const enabled = a && typeof a.enabled === 'boolean' ? a.enabled : false
     const c = Number(a?.cooldownMs)
-    const cooldownMs = Number.isFinite(c) && c >= 0 && c <= 120_000 ? Math.floor(c) : DEFAULT_FEED_COOLDOWN_MS
+    const cooldownMs = a && Number.isFinite(c) && c >= 0 && c <= 120_000 ? Math.floor(c) : DEFAULT_FEED_COOLDOWN_MS
     return { exists: true, ok: true, enabled, cooldownMs, error: '', version: Number(raw.version) || 0 }
   } catch (e) {
     return { exists: true, ok: false, enabled: false, cooldownMs: DEFAULT_FEED_COOLDOWN_MS, error: String(e?.message || 'chat-feed-settings-invalid'), version: 0 }
@@ -54,12 +56,54 @@ function convKey(ctx) {
   const m = ctx?.message || {}
   return m.kind === 'group' ? 'g:' + String(m.groupOpenid || '') : 'c:' + String(m.senderId || '')
 }
+function openDeliveries(dataRoot) {
+  const p = chatFeedDeliveriesPath(dataRoot)
+  mkdirSync(join(p, '..'), { recursive: true })
+  const db = new DatabaseSync(p)
+  db.exec(`CREATE TABLE IF NOT EXISTS chat_feed_deliveries(
+    key TEXT PRIMARY KEY, account TEXT, conversation TEXT, sender_id TEXT, message_id TEXT,
+    status TEXT NOT NULL, receipt TEXT DEFAULT '', error TEXT DEFAULT '', created_at INTEGER, updated_at INTEGER)`)
+  return db
+}
+/** 发送前原子占位：返回 {claim:true} 或 {claim:false,status}。跨并发请求/重启/接管共享同一 SQLite。 */
+export function claimFeedDelivery({ dataRoot, account, kind, peer, senderId, messageId, now = Date.now() }) {
+  const key = createHash('sha256').update([account, kind, peer, senderId, String(messageId)].join('|')).digest('hex')
+  const db = openDeliveries(dataRoot)
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    const row = db.prepare('SELECT status, updated_at FROM chat_feed_deliveries WHERE key=?').get(key)
+    const t = Number(now)
+    if (row) {
+      const stale = t - Number(row.updated_at || 0) > 10 * 60_000
+      // 明确失败可重发；unknown 绝不盲目重发（可能平台已送达）；sending 未超时视为并发/进行中；sent 视为已送达
+      if (row.status === 'failed' || (row.status === 'sending' && stale)) {
+        db.prepare("UPDATE chat_feed_deliveries SET status='sending', error='', updated_at=?, created_at=? WHERE key=?").run(t, t, key)
+        db.exec('COMMIT')
+        return { claim: true, key, retried: true }
+      }
+      db.exec('COMMIT')
+      return { claim: false, key, status: row.status }
+    }
+    db.prepare("INSERT INTO chat_feed_deliveries(key,account,conversation,sender_id,message_id,status,created_at,updated_at) VALUES(?,?,?,?,?,'sending',?,?)")
+      .run(key, String(account), String(kind) + ':' + String(peer), String(senderId || ''), String(messageId), t, t)
+    db.exec('COMMIT')
+    return { claim: true, key }
+  } catch (e) {
+    try { db.exec('ROLLBACK') } catch {}
+    return { claim: false, key, status: 'error', error: String(e?.message || e) }
+  } finally { db.close() }
+}
+export function finishFeedDelivery({ dataRoot, key, status, receipt = '', error = '', now = Date.now() }) {
+  const db = openDeliveries(dataRoot)
+  try { db.prepare('UPDATE chat_feed_deliveries SET status=?, receipt=?, error=?, updated_at=? WHERE key=?').run(status, String(receipt).slice(0, 120), String(error).slice(0, 160), Number(now), key) }
+  finally { db.close() }
+}
 
 /**
  * 挂在消息边界、访问控制、mentionGate、内容清洗与自动撤回之后，debounce/模型派发之前。
- * 命中严格食品短语才本地回复一次并 stop；不命中 next()。发送失败不降级给模型，避免二次回复。
+ * 命中严格食品短语才本地回复一次并 stop；并发/重启/接管由发送前 SQLite 占位保证不重复。
  */
-export function createChatFeedMiddleware({ dataRoot, account, config = {}, logger, now = () => Date.now(), cooldown = new Map(), seen = new Map() }) {
+export function createChatFeedMiddleware({ dataRoot, account, config = {}, logger, now = () => Date.now(), cooldown = new Map() }) {
   const acct = String(account || config.appId || '')
   return async function chatFeedMiddleware(ctx, next) {
     try {
@@ -68,13 +112,11 @@ export function createChatFeedMiddleware({ dataRoot, account, config = {}, logge
       if (['silent', 'nothink'].includes(config.outboundMode)) return next()
       const m = ctx?.message || {}
       if (!m.messageId || typeof m.content !== 'string' || m.content.length > 48) return next()
-      if (m.senderIsBot !== false && m.senderIsBot !== undefined) return next()
-      if (m.senderIsBot === undefined) return next()
+      if (m.senderIsBot !== false) return next()
       if (ctx.state?.quote) return next()
       if (Array.isArray(m.attachments) && m.attachments.length > 0) return next()
       if (/\[引\]|\[转发|\[合并|\[MEDIA:|<forward/i.test(m.content)) return next()
       const mentionedBot = m.kind === 'group' && (ctx.state?.mention?.wasMentioned === true || ctx.platform?.mentioned === true)
-      // 群聊必须由平台 @ 判定；私聊无需 @。发送前重新检查最新边界规则（含 noPublicAutoReply/断联/排除名单）。
       const target = m.kind === 'group'
         ? { kind: 'group', groupOpenid: String(m.groupOpenid || ''), senderId: String(m.senderId || ''), proactive: false }
         : { kind: 'c2c', senderId: String(m.senderId || ''), proactive: false }
@@ -82,33 +124,44 @@ export function createChatFeedMiddleware({ dataRoot, account, config = {}, logge
       if (!outbound.allowed) { if (looksLikeFeed(m.content)) { ctx.stop('chat-feed:outbound-denied'); return } return next() }
       const r = feedReply({ enabled: true, allowed: true, live: true, original: true, senderIsBot: false, kind: m.kind, messageId: String(m.messageId), text: m.content, mentionedBot, publicReplyAllowed: outbound.allowed })
       if (!r) return next()
-      // 持权检查：无授权/暂停/失租时绝不能本地回复；此处 stop 避免主链路再回。
       try { assertCanSend({ dataRoot, node: process.env.DSH_HA_NODE || 'pc', deployment: process.env.DSH_HA_DEPLOYMENT, appId: acct, now: now() }) }
       catch { ctx.stop('chat-feed:no-authority'); return }
-      const key = convKey(ctx)
-      const mk = acct + '|' + key + '|' + String(m.messageId)
+      const peer = m.kind === 'group' ? String(m.groupOpenid || '') : String(m.senderId || '')
       const t = now()
-      const prevSeen = seen.get(mk)
-      if (prevSeen && prevSeen > t - 10 * 60_000) { ctx.stop('chat-feed:duplicate'); return }
-      const last = cooldown.get(acct + '|' + key) || 0
-      if (last > 0 && t - last < settings.cooldownMs) { ctx.stop('chat-feed:cooldown'); return }
-      let sent = false
-      try {
-        const receipt = await ctx.bot.sendText(ctx.replyTarget, r.text)
-        sent = receipt !== false
-      } catch (e) {
-        try { logger?.warn?.('chat-feed: 发送失败，未降级模型重复回复') } catch {}
-        ctx.stop('chat-feed:send-failed')
-        return
+      // 冷却按部署/账号/会话/发送者区分：同群不同成员互不阻塞
+      const ck = [acct, m.kind, peer, String(m.senderId || '')].join('|')
+      // 发送前原子占位（先于 await）：并发第二帧在 SQLite 唯一键处被挡下；持久记录跨重启/手机接管
+      const claim = claimFeedDelivery({ dataRoot, account: acct, kind: m.kind, peer, senderId: m.senderId, messageId: m.messageId, now: t })
+      if (!claim.claim) { ctx.stop(claim.status === 'failed' ? 'chat-feed:delivery-error' : claim.status === 'unknown' ? 'chat-feed:receipt-unknown' : 'chat-feed:duplicate'); return }
+      const last = cooldown.get(ck) || 0
+      if (last > 0 && t - last < settings.cooldownMs) {
+        finishFeedDelivery({ dataRoot, key: claim.key, status: 'failed', error: 'cooldown-suppressed', now: t })
+        ctx.stop('chat-feed:cooldown'); return
       }
-      if (!sent) { ctx.stop('chat-feed:send-failed'); return }
-      seen.set(mk, t)
-      if (seen.size > 2000) { const cutoff = t - 10 * 60_000; for (const [k, v] of seen) if (v < cutoff) seen.delete(k) }
-      cooldown.set(acct + '|' + key, t)
-      try { ctx.state.chatFeed = { type: r.type, item: r.item, sent: true, at: t } } catch {}
+      let receipt
+      try { receipt = await ctx.bot.sendText(ctx.replyTarget, r.text) }
+      catch (e) {
+        finishFeedDelivery({ dataRoot, key: claim.key, status: 'failed', error: String(e?.message || e).slice(0, 120), now: now() })
+        try { logger?.warn?.('chat-feed: 发送失败，未降级模型重复回复') } catch {}
+        ctx.stop('chat-feed:send-failed'); return
+      }
+      if (receipt === false) {
+        finishFeedDelivery({ dataRoot, key: claim.key, status: 'failed', error: 'platform-returned-false', now: now() })
+        ctx.stop('chat-feed:send-failed'); return
+      }
+      const confirmed = receipt === true || (receipt !== null && typeof receipt === 'object')
+      if (!confirmed) {
+        // undefined/null 等无法确认平台是否已送达：记为 unknown，不标成功、不自动重发
+        finishFeedDelivery({ dataRoot, key: claim.key, status: 'unknown', error: 'unconfirmed-receipt', now: now() })
+        cooldown.set(ck, t)
+        ctx.stop('chat-feed:receipt-unknown'); return
+      }
+      const receiptId = typeof receipt === 'object' ? String(receipt.id ?? receipt.messageId ?? receipt.message_id ?? 'object-ack') : 'true'
+      finishFeedDelivery({ dataRoot, key: claim.key, status: 'sent', receipt: receiptId, now: now() })
+      cooldown.set(ck, t)
+      try { ctx.state.chatFeed = { type: r.type, item: r.item, sent: true, receipt: receiptId, at: t } } catch {}
       ctx.stop('chat-feed')
     } catch (e) {
-      // 解析/规则/存储异常不得导致重复回复；异常交给既有链路前仅记录，不输出内容
       try { logger?.warn?.('chat-feed middleware error: ' + String(e?.message || e)) } catch {}
       return next()
     }
@@ -116,6 +169,4 @@ export function createChatFeedMiddleware({ dataRoot, account, config = {}, logge
 }
 
 function looksLikeFeed(text) { return /^(?:[\/／]?投喂(?:你)?|喂你|给你)[ ：:]*/u.test(String(text || '').trim()) }
-
-/** 测试/诊断用：规范化去重键，不包含正文。 */
 export function feedDedupeKey(account, kind, peer, messageId) { return createHash('sha256').update([account, kind, peer, messageId].join('|')).digest('hex').slice(0, 32) }
