@@ -1,0 +1,6 @@
+/.gitattributes text eol=lf
+# 换行策略：快照类规则文件固定 LF，避免 core.autocrlf 检出后与 sync-wechat-review 拷贝件字节不一致
+dshqqbot/.qqbot-extensions/lib/relationship-review.mjs text eol=lf
+dsh-wechat-muu/relationship-review.mjs text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf

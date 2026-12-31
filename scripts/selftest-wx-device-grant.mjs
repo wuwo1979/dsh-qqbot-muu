@@ -88,6 +88,10 @@ try {
   const r1 = renew({ leaseExpiresAt: lease(25 * 60_000) })
   const renewed = live.renewWx(r1)
   assert.equal(renewed.leaseExpiresAt, r1.leaseExpiresAt); assert.equal(renewed.epoch, 2); assert.equal(renewed.grantId, r1.grantId)
+  // 同一 grantId 同租约重试（确认丢失）幂等返回，不改变状态；之后被更新的续租超越，再重放 r1 必须拒绝
+  const r1again = live.renewWx(r1); assert.equal(r1again.grantId, r1.grantId); assert.equal(r1again.leaseExpiresAt, r1.leaseExpiresAt)
+  const r2 = renew({ leaseExpiresAt: lease(26 * 60_000) })
+  const renewed2 = live.renewWx(r2); assert.equal(renewed2.grantId, r2.grantId); assert.equal(renewed2.leaseExpiresAt, r2.leaseExpiresAt)
   assert.throws(() => live.renewWx(r1), /renewal replay/)
   requireOutbound(root, { channel: 'wechat' })
 

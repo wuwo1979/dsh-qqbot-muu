@@ -211,7 +211,8 @@ export function channelStateOf(state, channel = 'wechat') {
   return {
     channel,
     owner: typeof cs.owner === 'string' && cs.owner ? cs.owner : (state?.primary || 'pc'),
-    state: STATES.includes(cs.state) ? cs.state : 'ACTIVE',
+    // 缺省才视为 ACTIVE；任何未识别的渠道状态（如 HANDOFF_PENDING）原样保留，发信闸门据此拒绝，绝不默认放行。
+    state: cs.state === undefined ? 'ACTIVE' : (STATES.includes(cs.state) ? cs.state : (typeof cs.state === 'string' && cs.state ? cs.state : 'INVALID')),
     pause: typeof cs.pause === 'string' && cs.pause ? cs.pause : 'none',
     epoch: Number.isSafeInteger(cs.epoch) ? cs.epoch : (Number.isSafeInteger(state?.epoch) ? state.epoch : 0),
     leaseExpiresAt: Number.isSafeInteger(cs.leaseExpiresAt) ? cs.leaseExpiresAt : 0,

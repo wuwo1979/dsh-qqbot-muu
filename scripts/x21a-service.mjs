@@ -9,7 +9,7 @@ import {promisify} from 'node:util'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {configOf} from '../dist/features/dsh-pair.js'
 
-import {applyControl,configure,account,owner,enable,disable,gateway,leaseValid,renew,handlePhoneControl,handleHandbackRequest,observePeerHeartbeat,cachedAck,controlPaused,readControl,applyArbiterGrant,applyArbiterRenewal,fenceArbiterGrant,fingerprint,phoneWorkState,archiveReleasedHandback,freezeAdmission,clearAdmissionFreeze,wxOwner,wxLeaseValid,enableWx,disableWx,releaseArbiterWechat,nodeId,nodePublicKeyPem,releaseWxForHandoff,renewWx} from './x21a-live.mjs'
+import {applyControl,configure,account,owner,enable,disable,gateway,leaseValid,renew,handlePhoneControl,handleHandbackRequest,observePeerHeartbeat,cachedAck,controlPaused,readControl,applyArbiterGrant,applyArbiterRenewal,fenceArbiterGrant,fingerprint,phoneWorkState,archiveReleasedHandback,freezeAdmission,clearAdmissionFreeze,wxOwner,wxLeaseValid,enableWx,disableWx,releaseArbiterWechat,nodeId,nodePublicKeyPem,releaseWxForHandoff,renewWx,submitWxDelegation,signDelegatedRenewal} from './x21a-live.mjs'
 import {createArbiterClient} from './ha-arbiter-client.mjs'
 import {phoneBuildId} from './ha-module.mjs'
 const root=process.cwd()
@@ -75,6 +75,9 @@ function wxStateInfo(){
     authorized,
     epoch:Number.isSafeInteger(grant?.epoch)?grant.epoch:0,
     leaseExpiresAt:Number.isSafeInteger(grant?.leaseExpiresAt)?grant.leaseExpiresAt:0,
+    grantId:grant?.grantId||grant?.id||'',
+    grant:grant?.grant||null,
+    handoff:grant?.enabled===false&&grant?.handoff?grant.handoff:null,
     account:grant?.account||fingerprint(account().appId),
     bridgeRunning:!!wxChild,
     bridgePid:wxChild?.pid||0,
@@ -717,6 +720,28 @@ const server=createServer({cert:c.cert,ca:c.ca,key:readFileSync(c.dir+'/node.key
           const saved=renewWx(JSON.parse(data))
           return json(res,200,{ok:true,wx:wxStateInfo(),epoch:saved.epoch,leaseExpiresAt:saved.leaseExpiresAt})
         }catch(e){return json(res,409,{ok:false,error:'wx-renew-rejected',detail:String(e?.message||e)})}
+      }
+      case '/wx-delegation': {
+        // 原签发者预先签发的离线续租委托书：绑定本机、账号、部署、当前代次与截止时间。
+        if(!appMode||!flashKey())return res.writeHead(409).end()
+        let data=''
+        for await(const part of req){data+=part;if(data.length>16384)throw Error()}
+        try{
+          const out=submitWxDelegation(JSON.parse(data))
+          return json(res,200,{ok:true,...out,wx:wxStateInfo()})
+        }catch(e){return json(res,409,{ok:false,error:'wx-delegation-rejected',detail:String(e?.message||e)})}
+      }
+      case '/wx-renew-offline': {
+        // 原签发者离线时按委托书在本机续租：本机设备密钥签名，同代次、租约不超过委托截止时间。
+        if(!appMode||!flashKey())return res.writeHead(409).end()
+        let data=''
+        for await(const part of req){data+=part;if(data.length>4096)throw Error()}
+        try{
+          const body=JSON.parse(data||'{}')
+          const grant=signDelegatedRenewal({leaseExpiresAt:body.leaseExpiresAt})
+          const saved=renewWx(grant)
+          return json(res,200,{ok:true,wx:wxStateInfo(),epoch:saved.epoch,leaseExpiresAt:saved.leaseExpiresAt,grantId:saved.grantId})
+        }catch(e){return json(res,409,{ok:false,error:'wx-renew-offline-rejected',detail:String(e?.message||e)})}
       }
       case '/model-test': {
         if(!appMode || !flashKey())return res.writeHead(403).end()

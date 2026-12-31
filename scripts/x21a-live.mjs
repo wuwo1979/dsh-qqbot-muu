@@ -3,7 +3,7 @@ import {resolve,dirname,join} from 'node:path'
 import {createHash,createPublicKey,generateKeyPairSync,randomBytes} from 'node:crypto'
 
 import {defaultHaState,loadHaState,saveHaState,isSendAllowed} from '../dist/features/ha-authority.js'
-import {verifyChannelGrant,signChannelGrant,channelGrantBody} from '../dist/features/ha-channel-grant.js'
+import {verifyChannelGrant,signChannelGrant,channelGrantBody,verifyRenewalDelegation,verifyDelegatedRenewal} from '../dist/features/ha-channel-grant.js'
 import {issueCommand,validateCommand,buildAck,verifyAck} from '../dist/features/ha-command.js'
 import {verifyHandbackRequest,buildHandbackReceipt,handbackRequestFingerprint} from '../dist/features/ha-handback.js'
 import {setTimeout as sleep} from 'node:timers/promises'
@@ -68,6 +68,8 @@ export function enableWx(grant){
   if(!grant||grant.channel!=='wechat'||grant.target!==node||!grant.issuer||grant.issuer===node||!grant.account||grant.account!==fingerprint(cfg.appId)||typeof grantIdOf(grant)!=='string'||grantIdOf(grant).length<16)throw Error('invalid wechat grant')
   if(grant.deployment!==dep)throw Error('wechat grant deployment mismatch')
   if(!Number.isSafeInteger(grant.epoch)||grant.epoch<1)throw Error('invalid wechat epoch')
+  // 断点重试：同一 grantId 已在本机生效时幂等返回（不推进状态、不重复启动消费者）。
+  if(prev&&prev.enabled===true&&prev.grantId===grantIdOf(grant)&&prev.epoch===grant.epoch&&prev.target===node)return prev
   if(prev&&Number.isSafeInteger(prev.epoch)&&grant.epoch<=prev.epoch)throw Error('stale wechat grant')
   if(!Number.isSafeInteger(grant.leaseExpiresAt)||grant.leaseExpiresAt<=Date.now()||grant.leaseExpiresAt>Date.now()+1800000)throw Error('invalid wechat lease')
   const v=verifyChannelGrant(grant,{target:node,channel:'wechat',account:grant.account,deployment:dep,epoch:grant.epoch,publicKeyPem:grant.issuer!=='arbiter'?trustedIssuerKey(grant.issuer):undefined,arbiterPublicKeyPem:grant.issuer==='arbiter'?trustedIssuerKey('arbiter'):undefined})
@@ -92,20 +94,71 @@ export function releaseWxForHandoff({target,leaseExpiresAt,now=Date.now()}={}){
   if(!Number.isSafeInteger(leaseExpiresAt)||leaseExpiresAt<=now||leaseExpiresAt>now+1800000)throw Error('invalid wechat lease')
   const body=channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account:cur.account,deployment:dep,issuer:node,target,epoch:cur.epoch+1,leaseExpiresAt,issuedAt:now})
   const grant=signChannelGrant(body,nodeSigningKey())
-  save(wxFile,{...cur,enabled:false,releasedAt:new Date(now).toISOString(),handoff:{grantId:grant.grantId,target,epoch:grant.epoch}})
+  const id=randomBytes(8).toString('hex')
+  save(wxFile,{...cur,enabled:false,releasedAt:new Date(now).toISOString(),handoff:{id,from:node,target,epoch:grant.epoch,leaseExpiresAt:grant.leaseExpiresAt,grantId:grant.grantId,grant,at:new Date(now).toISOString()}})
   return {grant,issuerPublicKey:nodePublicKeyPem()}
 }
-/** 合法续租/重新授权：同一签发者、同一代次、标记 renewal=true 的新凭证延长租约；旧 grantId 不可重放。 */
+/** 当前持权端已签发、等待目标确认的交接凭证（供主机在响应丢失后回读，不重复签发）。 */
+export function pendingWxHandoff(){
+  const cur=wxOwner()
+  return cur?.enabled===false&&cur.handoff?cur.handoff:null
+}
+/** 接收原签发者的离线续租委托书：只认已登记签发者公钥、绑定本机/当前账号/部署/当前代次且尚未过期的委托。 */
+export function submitWxDelegation(delegation,{now=Date.now()}={}){
+  const node=nodeId(),dep=deploymentId(),cur=wxOwner()
+  if(!node)throw Error('node identity missing')
+  if(!dep)throw Error('deployment identity missing')
+  if(!cur||!cur.enabled||!wxLeaseValid(cur,now))throw Error('本机当前没有可委托续租的微信业务权')
+  const localAccount=fingerprint(account().appId)
+  if(cur.account&&cur.account!==localAccount)throw Error('本机当前授权账号与本机绑定账号不一致')
+  const v=verifyRenewalDelegation(delegation,{issuerPublicKeyPem:cur.issuer!=='arbiter'?trustedIssuerKey(cur.issuer):undefined,target:node,account:localAccount,deployment:dep,epoch:cur.epoch,now})
+  if(!v.ok)throw Error('wechat delegation not verified: '+v.reason)
+  if(delegation.issuer!==cur.issuer)throw Error('wechat delegation issuer mismatch')
+  save(wxFile,{...cur,delegation,signed:true})
+  return {ok:true,delegation:v.delegation}
+}
+/** 原签发者离线时的委托续租：本机用设备密钥按委托书签发同代次、更长租约（不超过委托截止时间）的续租凭证。 */
+export function signDelegatedRenewal({leaseExpiresAt,now=Date.now()}={}){
+  const node=nodeId(),dep=deploymentId(),cur=wxOwner()
+  if(!node)throw Error('node identity missing')
+  if(!dep)throw Error('deployment identity missing')
+  if(!cur||!cur.enabled||!wxLeaseValid(cur,now))throw Error('本机当前没有可委托续租的微信业务权')
+  const d=cur.delegation
+  const dv=verifyRenewalDelegation(d,{issuerPublicKeyPem:cur.issuer!=='arbiter'?trustedIssuerKey(cur.issuer):undefined,target:node,account:cur.account,deployment:dep,epoch:cur.epoch,now})
+  if(!dv.ok)throw Error('wechat delegation not valid: '+dv.reason)
+  if(!Number.isSafeInteger(leaseExpiresAt)||leaseExpiresAt<=(cur.leaseExpiresAt||0)||leaseExpiresAt>now+1800000)throw Error('invalid wechat renewal lease')
+  if(leaseExpiresAt>d.validUntil)throw Error('lease exceeds delegation')
+  const body=channelGrantBody({grantId:randomBytes(16).toString('hex'),channel:'wechat',account:cur.account,deployment:dep,issuer:cur.issuer,target:node,epoch:cur.epoch,leaseExpiresAt,issuedAt:now,renewal:true})
+  const grant=signChannelGrant({...body,delegation:d},nodeSigningKey())
+  return grant
+}
+/** 合法续租/重新授权：同一签发者、同一代次、标记 renewal=true 的新凭证延长租约；旧 grantId 不可重放。
+ *  账号以本机绑定账号（settings.appId 指纹）与现有授权的账号双重校验，不把待验凭证里的 account 当作预期值。 */
 export function renewWx(grant,{now=Date.now()}={}){
   const node=nodeId(),dep=deploymentId(),cur=wxOwner()
   if(!node)throw Error('node identity missing')
   if(!dep)throw Error('deployment identity missing')
   if(!cur||!cur.enabled||!wxLeaseValid(cur,now))throw Error('本机当前没有可续租的微信业务权')
+  const localAccount=fingerprint(account().appId)
+  if(cur.account&&cur.account!==localAccount)throw Error('本机当前授权账号与本机绑定账号不一致')
   if(!grant||grant.renewal!==true||grant.channel!=='wechat'||grant.target!==node||grant.issuer!==cur.issuer||grant.epoch!==cur.epoch||grant.deployment!==dep)throw Error('invalid wechat renewal')
+  const delegated=grant.delegation!==undefined
+  if(typeof grant.account!=='string'||grant.account!==localAccount||grant.account!==cur.account)throw Error('wechat renewal account mismatch')
+  // 确认丢失后的重试：同一 grantId、同一租约已生效则幂等返回，不记作重放。
+  if(grantIdOf(grant)===cur.grantId&&grant.leaseExpiresAt===cur.leaseExpiresAt&&grant.issuer===cur.issuer){return cur}
   const seen=Array.isArray(cur.seenGrantIds)?cur.seenGrantIds:[cur.grantId].filter(Boolean)
   if(seen.includes(grantIdOf(grant)))throw Error('wechat renewal replay')
   if(!Number.isSafeInteger(grant.leaseExpiresAt)||grant.leaseExpiresAt<=(cur.leaseExpiresAt||0)||grant.leaseExpiresAt>now+1800000)throw Error('invalid wechat renewal lease')
-  const v=verifyChannelGrant(grant,{target:node,channel:'wechat',account:grant.account,deployment:dep,epoch:grant.epoch,now,publicKeyPem:grant.issuer!=='arbiter'?trustedIssuerKey(grant.issuer):undefined,arbiterPublicKeyPem:grant.issuer==='arbiter'?trustedIssuerKey('arbiter'):undefined})
+  let v
+  if(delegated){
+    // 原签发者离线时的委托续租：委托书必须由原签发者签名且绑定本机/账号/部署/代次，租约不超过委托截止时间；续租凭证由本机设备密钥签名。
+    v=verifyDelegatedRenewal(grant,{target:node,channel:'wechat',account:localAccount,deployment:dep,epoch:grant.epoch,now,
+      issuerPublicKeyPem:cur.issuer!=='arbiter'?trustedIssuerKey(cur.issuer):undefined,
+      delegatePublicKeyPem:nodePublicKeyPem()})
+    if(v.ok&&Number(grant.leaseExpiresAt)>Number(v.grant.delegation.validUntil))v={ok:false,reason:'LEASE_EXCEEDS_DELEGATION'}
+  }else{
+    v=verifyChannelGrant(grant,{target:node,channel:'wechat',account:localAccount,deployment:dep,epoch:grant.epoch,now,publicKeyPem:grant.issuer!=='arbiter'?trustedIssuerKey(grant.issuer):undefined,arbiterPublicKeyPem:grant.issuer==='arbiter'?trustedIssuerKey('arbiter'):undefined})
+  }
   if(!v.ok)throw Error('wechat renewal not verified: '+v.reason)
   save(wxFile,{...cur,id:grantIdOf(grant),grantId:grantIdOf(grant),leaseExpiresAt:grant.leaseExpiresAt,grant,seenGrantIds:[...seen,grantIdOf(grant)],renewedAt:new Date(now).toISOString()})
   return wxOwner()

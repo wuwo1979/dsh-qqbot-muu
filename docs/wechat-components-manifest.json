@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "generatedFrom": "v0.1.41 candidate",
+  "note": "仅列白名单源码文件；不含配置、日志、消息与数据库",
+  "groups": {
+    "wechat-bridge": [
+      {
+        "path": "wechat-bridge/constants.mjs",
+        "bytes": 7325,
+        "sha256": "45642b9445f85a9089fd3d0ce628ba2b7693bc3e9e803e0342a181ad79b36d41"
+      },
+      {
+        "path": "wechat-bridge/event-classify.mjs",
+        "bytes": 6883,
+        "sha256": "ef880e856905dd04e3cafcc117cb990bfb85c8f75739160c240a282496f14de7"
+      },
+      {
+        "path": "wechat-bridge/gh-proxy.mjs",
+        "bytes": 3173,
+        "sha256": "997cf62357220868ea2bd5ba8043655424941e620c84efe10049ab840d200722"
+      },
+      {
+        "path": "wechat-bridge/log-redact.mjs",
+        "bytes": 1755,
+        "sha256": "2d496b6715c6cef3f6bbd59e755517dc17a63e45c36defacb206caa8a5683782"
+      },
+      {
+        "path": "wechat-bridge/mention.mjs",
+        "bytes": 1228,
+        "sha256": "294d6fbbb1545696e287e06a219dc23e1c9e3392e7b43a0b769203fe163e8333"
+      },
+      {
+        "path": "wechat-bridge/scripts/migrate-wechat-config.mjs",
+        "bytes": 6409,
+        "sha256": "6650dcceb3e4885615ed59aee4562f125be7fab2384fa3ac23d54046d5383f1d"
+      },
+      {
+        "path": "wechat-bridge/send-direct.mjs",
+        "bytes": 4254,
+        "sha256": "5118d07b8f9467cd04085c03c0d5e341dbdaf404433581f006a9af39d8c7c736"
+      },
+      {
+        "path": "wechat-bridge/server.mjs",
+        "bytes": 64198,
+        "sha256": "f7f8fb3cd4729541fc3e76970cea290aea6798ea4c6268295f4ea01fe3fdfe59"
+      },
+      {
+        "path": "wechat-bridge/taobao.mjs",
+        "bytes": 5279,
+        "sha256": "b5cd6583e72b9087176cb50e0b891c680671029165a4408d71f8445c2cdcfcbc"
+      },
+      {
+        "path": "wechat-bridge/test/event-classify.test.mjs",
+        "bytes": 4602,
+        "sha256": "077f312fe1664ef0ad1feb4d64a9e6db5027caf819a2b1b08c8c4258a8bef09f"
+      },
+      {
+        "path": "wechat-bridge/test/util.test.mjs",
+        "bytes": 5352,
+        "sha256": "9df682c79fcb672b05070a7cc5ef831cc54a72e9c6a0ca2f94fff4610fc51139"
+      },
+      {
+        "path": "wechat-bridge/util.mjs",
+        "bytes": 7111,
+        "sha256": "73a4e417389f9419204d284eddc84d4e08b15c04babf2be1677859528d8573ba"
+      },
+      {
+        "path": "wechat-bridge/validate.mjs",
+        "bytes": 2817,
+        "sha256": "16272da8eecb221e10e41c270ae273cc1c0d564466e6f3bac7d7a2f4c668f428"
+      },
+      {
+        "path": "wechat-bridge/wcx-push.js",
+        "bytes": 727,
+        "sha256": "930f28a862d596b1171c802a6fb4478d04800ba77352ef5bdf99c1d0d1489fbe"
+      },
+      {
+        "path": "wechat-bridge/wxclient.mjs",
+        "bytes": 4122,
+        "sha256": "8f7c27b2af57a505217d64a80f4e4b53632dfeff316535eec57965f0dcfdbc8e"
+      }
+    ],
+    "dsh-wechat-muu": [
+      {
+        "path": "dsh-wechat-muu/README.md",
+        "bytes": 3752,
+        "sha256": "ed1b18b167e2dd5633a4888f889604804461a66e74fa2da838d0f68bcb5117b0"
+      },
+      {
+        "path": "dsh-wechat-muu/client/wechat-muu.js",
+        "bytes": 13015,
+        "sha256": "462e01260380cc8cc8071e51325ea7473754dd41c20e2a60b9f7cabb63e57fe0"
+      },
+      {
+        "path": "dsh-wechat-muu/cordis.patch.yml",
+        "bytes": 351,
+        "sha256": "81133e640deedbf3902e4d4d00b68c16d0d82ddf69dbce5b7b287a3e308c18eb"
+      },
+      {
+        "path": "dsh-wechat-muu/final-copy.mjs",
+        "bytes": 2259,
+        "sha256": "84a3521a07695ccf38fc16d7db71dc8f4eb03993fa0c8a2e2d62b626505ac704"
+      },
+      {
+        "path": "dsh-wechat-muu/index.mjs",
+        "bytes": 164082,
+        "sha256": "a6b72f74fd24bd840e1c584497f7dea2f98b406c23aadc88b76878f777635cad"
+      },
+      {
+        "path": "dsh-wechat-muu/package.json",
+        "bytes": 1038,
+        "sha256": "48f2415a3fdc55b2bf30e21af99cb0e908fd8268aa6efcff31709176bac27a54"
+      },
+      {
+        "path": "dsh-wechat-muu/relationship-review.mjs",
+        "bytes": 9746,
+        "sha256": "63c28d8d2a07390d0c5d44baf29231049936cff9b1fc13ea39e0856569884eac"
+      }
+    ]
+  }
+}

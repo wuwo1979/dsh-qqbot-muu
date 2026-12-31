@@ -1,6 +1,7 @@
 # 白名单式 .gitignore：只放扩展源码 / 补丁 / 文档，运行时数据一律不进仓库
 *
 !/.gitignore
+!/.gitattributes
 !/.npmignore
 !/README.md
 !/LICENSE
@@ -10,6 +11,8 @@
 !/install.mjs
 !/管理短片.cmd
 !/docs/短片库.md
+# 微信桥/微信插件白名单源码清单（路径+字节数+sha256；不含任何配置/日志/消息数据）
+!/docs/wechat-components-manifest.json
 # 插件入口与 bundle patch：package.json 的 main 与 dsh.bundle.patch 都指向它们，
 # 缺了任何一个，`dsh plugin add dsh-qqbot-muu` 都会装不上（2026-10-26 市场审核打回的原因）
 !/index.js
