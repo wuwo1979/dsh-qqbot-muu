@@ -1,38 +1,26 @@
-// 本轮表达策略：从用户当前明确要求/情绪推断简短、少贴图、别卖萌、自然结束等要求，
-// 持久化 90 秒供入站模型提示与出站 split-reply / ad-sticker-auto 共同遵循；不增加模型调用。
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+// 本轮表达策略：短期、进程内、按「部署/渠道/账号/会话/发送者」绑定，不写磁盘、不合并旧策略。
+// 只影响当前发送者即将产生的回复；出站链按 target.requester/targetId 精确读取，缺失身份时不回退借用他人策略。
 import { isEndCue } from './conversation-control.js';
+import { join } from 'node:path';
 
 export const EXPRESSION_POLICY_SCHEMA = 1;
 export const EXPRESSION_POLICY_TTL_MS = 90 * 1000;
 const MAX_ENTRIES = 500;
 
+/** 兼容旧诊断调用：短期策略不再落盘，返回预期路径仅用于说明/迁移清理。 */
 export function expressionPolicyPath(dataRoot) { return join(String(dataRoot || ''), '.qqbot', 'expression-policy.json'); }
-function keyOf(account, kind, peer) { return createHash('sha256').update([account, kind, peer].join('|')).digest('hex').slice(0, 32); }
-function readDoc(dataRoot) {
-  const p = expressionPolicyPath(dataRoot);
-  if (!existsSync(p)) return { schema: EXPRESSION_POLICY_SCHEMA, version: 1, entries: {} };
-  try {
-    const raw = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-    if (!raw || raw.schema !== EXPRESSION_POLICY_SCHEMA || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) throw Error('invalid');
-    return raw;
-  } catch { return { schema: EXPRESSION_POLICY_SCHEMA, version: 1, entries: {}, corrupt: true }; }
+function keyOf({ channel = 'qq', account = '', kind = 'c2c', peer = '', senderId = '' }) {
+  return [channel, account, kind, peer, senderId].map((x) => String(x ?? '').trim()).join('|');
 }
-function writeDoc(dataRoot, doc, now = Date.now()) {
-  const p = expressionPolicyPath(dataRoot);
-  mkdirSync(join(String(dataRoot), '.qqbot'), { recursive: true });
-  let entries = Object.entries(doc.entries || {}).filter(([, v]) => v && Number(v.expiresAt) > now);
-  if (entries.length > MAX_ENTRIES) {
-    entries.sort((a, b) => Number(b[1].at || 0) - Number(a[1].at || 0));
-    entries = entries.slice(0, MAX_ENTRIES);
+const memory = new Map();
+
+function purge(now) {
+  for (const [k, v] of memory) if (!v || Number(v.expiresAt) <= now) memory.delete(k);
+  if (memory.size > MAX_ENTRIES) {
+    const rows = [...memory.entries()].sort((a, b) => Number(b[1]?.at || 0) - Number(a[1]?.at || 0)).slice(0, MAX_ENTRIES);
+    memory.clear();
+    for (const [k, v] of rows) memory.set(k, v);
   }
-  doc.entries = Object.fromEntries(entries);
-  doc.version = (Number(doc.version) || 0) + 1;
-  const tmp = p + '.' + randomUUID() + '.tmp';
-  writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
-  renameSync(tmp, p);
 }
 
 /** 从用户消息推断本轮表达要求；空对象表示无特别要求。 */
@@ -49,34 +37,47 @@ export function inferExpressionPolicy(text) {
   return p;
 }
 
-export function saveExpressionPolicy({ dataRoot, account = '', kind = 'c2c', peer = '', policy = {}, now = Date.now() }) {
+/**
+ * 保存本轮表达策略到进程内短期状态。必须同时提供 peer 与 senderId；
+ * 同一发送者的新消息覆盖旧策略（不把上一轮情绪/结束语并集到下一轮），其他发送者互不影响。
+ */
+export function saveExpressionPolicy({ dataRoot = '', channel = 'qq', account = '', kind = 'c2c', peer = '', senderId = '', turnId = '', policy = {}, now = Date.now() }) {
   try {
-    if (!dataRoot || !peer) return false;
+    if (!peer || !senderId) return false;
     const clean = {};
     for (const k of ['brief', 'suppressSticker', 'noBabyTalk', 'noNewTopic', 'endConversation']) if (policy[k] === true) clean[k] = true;
     if (!Object.keys(clean).length) return false;
-    const doc = readDoc(dataRoot);
-    const key = keyOf(String(account), String(kind), String(peer));
-    const prev = doc.entries[key];
-    // 新消息与上一条同会话策略取并集但以新消息的明确要求覆盖过期项；短 TTL 防止情绪要求长期生效。
-    doc.entries[key] = { account: String(account), kind: String(kind), peer: String(peer), ...(prev && Number(prev.expiresAt) > now ? prev : {}), ...clean, at: Number(now), expiresAt: Number(now) + EXPRESSION_POLICY_TTL_MS };
-    writeDoc(dataRoot, doc, now);
+    purge(now);
+    const key = keyOf({ channel, account, kind, peer, senderId });
+    memory.set(key, {
+      channel: String(channel || ''), account: String(account || ''), kind: String(kind || ''),
+      peer: String(peer || ''), senderId: String(senderId || ''), turnId: String(turnId || ''),
+      dataRoot: String(dataRoot || ''), ...clean, at: Number(now), expiresAt: Number(now) + EXPRESSION_POLICY_TTL_MS,
+    });
+    purge(now);
     return true;
   } catch { return false; }
 }
 
-export function loadExpressionPolicy({ dataRoot, account = '', kind = 'c2c', peer = '', now = Date.now() }) {
+/**
+ * 精确读取当前发送者未过期的本轮策略。account/peer/senderId 任一缺失都返回 null：
+ * 不再按“同会话唯一匹配”跨账号/跨发送者借用策略。
+ */
+export function loadExpressionPolicy({ dataRoot = '', channel = 'qq', account = '', kind = 'c2c', peer = '', senderId = '', now = Date.now() }) {
   try {
-    if (!dataRoot || !peer) return null;
-    const doc = readDoc(dataRoot);
-    const exact = doc.entries[keyOf(String(account), String(kind), String(peer))];
-    if (exact && Number(exact.expiresAt) > now) return exact;
-    if (!account) {
-      const matches = Object.entries(doc.entries).map(([k, v]) => ({ k, v })).filter(({ v }) => v && v.kind === kind && v.peer === peer && Number(v.expiresAt) > now);
-      if (matches.length === 1) return matches[0].v;
-    }
-    return null;
+    if (!account || !peer || !senderId) return null;
+    purge(now);
+    const k = keyOf({ channel, account, kind, peer, senderId });
+    const hit = memory.get(k);
+    if (!hit || Number(hit.expiresAt) <= now) return null;
+    return hit;
   } catch { return null; }
+}
+
+/** 供诊断/测试：清理某个部署或全部进程内策略。 */
+export function clearExpressionPolicies({ dataRoot = '' } = {}) {
+  if (!dataRoot) { memory.clear(); return; }
+  for (const [k, v] of memory) if (v?.dataRoot === String(dataRoot)) memory.delete(k);
 }
 
 export function formatExpressionPolicyBlock(policy) {

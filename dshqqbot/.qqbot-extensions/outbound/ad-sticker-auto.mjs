@@ -255,7 +255,14 @@ export async function onOutbound(ctx, next) {
       const t = ctx?.target || {};
       const kind = (t.scope === 'group' || t.kind === 'group') ? 'group' : 'c2c';
       const peer = String(t.peerId ?? t.targetId ?? t.groupOpenid ?? t.id ?? '');
-      const policy = peer ? loadExpressionPolicy({ dataRoot: root, account: String(t.appId ?? process.env.QQBOT_APP_ID ?? ''), kind, peer }) : null;
+      const senderId = kind === 'c2c'
+        ? String(t.requester ?? t.senderId ?? t.targetId ?? t.peerId ?? '')
+        : String(t.requester ?? t.senderId ?? '');
+      const account = String(t.appId ?? ctx?.account ?? ctx?.appId ?? process.env.QQBOT_APP_ID ?? '');
+      const channel = String(t.channel ?? ctx?.channel ?? 'qq');
+      const policy = (peer && senderId && account)
+        ? loadExpressionPolicy({ dataRoot: root, channel, account, kind, peer, senderId })
+        : null;
       if (policy && (policy.suppressSticker || policy.noBabyTalk)) {
         appendLog(root, { result: 'skip', why: 'expression-policy', scope: ctx?.target?.scope || '' });
         return next();
