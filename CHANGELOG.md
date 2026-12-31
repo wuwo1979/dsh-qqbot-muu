@@ -2,6 +2,17 @@
 
 ## 未发布（0.1.41 候选工作区，未发布）
 
+### 2026-12-31 · 第五阶段（进行中）：修复四项集成回归、消息边界设置页与受信管理接口
+
+- 修复 B1：`saveBoundaryRules` 写盘前完整校验版本/结构/保留期/稳定 ID，使用随机临时文件原子替换；校验失败原配置不被覆盖，严格屏蔽不会因保存错误配置退化为隔离。
+- 修复 B2：隔离记录去重同时统一使用 `groupOpenid || groupId` 查询与写入，只有 `groupId` 的消息重复投递正确去重。
+- 修复 B3：`notifyOnce` 仅在通知确认送达后才视为已提醒；首次失败（抛错或返回 false）不再写为成功去重，后续可重试；送达后重复调用仍只通知一次。
+- 修复 B4：`analyzeAnimatedMedia` 不把 `visionPending`（未注入/超时/模型不可用）结果写入正式缓存，读取旧缓存也忽略 pending 项；模型恢复后重新识别，成功后命中缓存。
+- 新增 `scripts/selftest-stage5-integration.mjs`（原样纳入用户提供的四项集成回归，不降低断言；需 Node 24+）。
+- `settings-host.js` 新增同源受信的管理接口：`GET /api/qqbot-settings/boundary`、`POST /api/qqbot-settings/boundary/save`、`POST /api/qqbot-settings/boundary/review` 与独立设置页 `GET /api/qqbot-settings/boundary/page?ns=im-qqbot`。设置页支持群白名单/暂停、其他成员隔离或严格屏蔽、禁用公开自动回复、指定用户断联范围与方式、保留期、规则状态、隔离记录查看与标记已处理；保存账号由服务端绑定当前机器人 appId，不接受跨账号写入，规则错误时不覆盖旧配置。手机端规则状态在未收到回执时如实显示未知。
+- 测试：Node 24.21.0 运行用户提供的 `F:/qqbot/docs/selftest-stage5-integration.mjs` 4/4 通过；脚本已复制到候选 `scripts/`。`settings-host.js` 与相关模块语法检查通过。
+- 尚未验证/未完成：设置页与三个接口未在运行中的 DSH 宿主内实际加载与点击验收（需重启/安装候选或隔离宿主）；未接入 `dist/transport/inbound.js` 引用/转发/媒体历史/离线补答、`checkOutboundBoundary`/`isMemoryRecallable`/`stripRestrictedQuote` 业务调用点、主动问候/定时任务/待发取消/发送前重验、主副机规则同步、真实本机私密通知渠道与多帧视觉模型适配；手机/平板真机、三宿主、双进程 mTLS 未执行。
+
 ### 2026-12-31 · 第四阶段（进行中）：CLI 直接交接追平、QQ 消息隔离与独立求助审查、动态表情时序取帧基础
 
 - `scripts/wx-direct-handoff.mjs`：`directHandoff` 必须传入 `syncNode`，缺失时在读取状态/发起任何请求前拒绝（不释放本机业务权）。CLI 入口补齐两向业务追平：本地 `exportBusinessDelta` 推到对端 `/business-apply`，再拉取对端 `/business-delta` 本地 `applyBusinessDelta`，游标跨轮保留，直到两向均 `reconciled` 才请求 `/wx-takeover`；同步失败/对端非 `ok` 一律不交接。CLI 直调本机 `releaseWxForHandoff` 前新增全局暂停、有效授权、`work.json` 在途空闲检查。`callTo` 路由改为 `/status`、`/wx-takeover`、`/business-delta`、`/business-apply`。仅测试环境 `QQBOT_WX_CLI_TEST_HTTP=1` 允许 127.0.0.1 明文回环，正式路径仍 mTLS 证书固定。
