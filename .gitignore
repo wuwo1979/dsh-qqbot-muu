@@ -13,6 +13,7 @@
 !/docs/短片库.md
 # 微信桥/微信插件白名单源码清单（路径+字节数+sha256；不含任何配置/日志/消息数据）
 !/docs/wechat-components-manifest.json
+!/docs/微信组件清单与构建步骤.md
 # 插件入口与 bundle patch：package.json 的 main 与 dsh.bundle.patch 都指向它们，
 # 缺了任何一个，`dsh plugin add dsh-qqbot-muu` 都会装不上（2026-10-26 市场审核打回的原因）
 !/index.js

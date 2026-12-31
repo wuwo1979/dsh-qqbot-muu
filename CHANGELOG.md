@@ -2,6 +2,20 @@
 
 ## 未发布（0.1.41 候选工作区，未发布）
 
+### 2026-12-31 · 第三阶段：交接状态机硬化、设备间直接交接、有界离线续租、组件清单与宿主/GPU 评估
+
+- `.gitattributes` 纳入版本控制（`.gitignore` 增加 `!/.gitattributes`，自身固定 LF，两份 `relationship-review.mjs` 为 `text eol=lf`）。新克隆验证（`core.autocrlf=true`）：属性生效，按清单重建的 22 个组件文件均为 LF，`dsh-wechat-muu/relationship-review.mjs` 与 `dshqqbot/.qqbot-extensions/lib/relationship-review.mjs` 均为 9746 字节；新克隆 `selftest-pack-contents`（36 项）、`selftest-wechat-catchup`、`selftest-channel-isolation` 通过。
+- 组件来源/摘要/构建：新增 `docs/wechat-components-manifest.json`（wechat-bridge 15 文件 + dsh-wechat-muu 7 文件，仅源码路径/字节数/sha256，不含配置/日志/消息/数据库）与 `scripts/build-wechat-components.mjs`（`--verify` 校验当前工作区；`--from <已核验源> --into <目录>` 按清单重建并逐文件校验摘要；拒绝越界/运行数据路径）；说明见 `docs/微信组件清单与构建步骤.md`。组件源码仍不入库，不整目录强制入库。
+- `scripts/x21a-node-rpc.mjs`：`assertNodeTarget` + `makeNodeCall`，地址与节点配对参数不匹配立即失败且请求/读钥次数均为 0；`x21a.mjs` 的 `wx-status` 补传节点参数，不再把平板地址当默认手机。
+- `scripts/wx-handoff-core.mjs`：主机交接编排重写——`catchUpNode` 仅明确 reconciled 才继续，`!ok`/未对账/超 32 页一律失败且不释放；释放前校验目标在有序 standby 列表、已预登记公钥、账号、桥就绪；先落 `HANDOFF_PENDING` 再签发；来源公钥只认 `nodeKeys` 预登记值，拒绝响应自带公钥；`continueHandoff` 在目标确认/回读同一 `grantId` 生效且消费者就绪后才写 `ACTIVE`，失败全程保持禁发待定；`resumeHandoff` 不重签；`renewHostLease` 先设备确认（或回读确认）再落账本与主机状态；`issueOfflineDelegation` 仅主机签发且上限 12 小时。
+- `dist/features/ha-channel-grant.js`：新增 `renewalDelegationBody`/`signRenewalDelegation`/`verifyRenewalDelegation`/`verifyDelegatedRenewal`；委托续租绑定原签发者、目标设备、账号、部署、代次与截止时间，禁止自授权，租约不得超过委托截止；续租消费拒绝 `RENEWAL_TARGET_MISMATCH`/`RENEWAL_NOT_EXTENDED`。
+- `dist/features/ha-authority.js`：`channelStateOf` 仅缺省状态回落 `ACTIVE`；未知状态（如 `HANDOFF_PENDING`）原样保留并被发信闸门拒绝（此前会被归一化成 `ACTIVE` 放行，属真实安全漏洞）。
+- `scripts/x21a-live.mjs` / `scripts/x21a-service.mjs`：`enableWx` 同 `grantId` 幂等重试；`releaseWxForHandoff` 持久化待定交接与已签凭证；`renewWx` 以本机绑定账号与现有授权账号双重校验、同 `grantId` 同租约幂等、支持带委托的设备密钥续租；新增 `submitWxDelegation`/`signDelegatedRenewal` 及 `/wx-delegation`、`/wx-renew-offline`。
+- `scripts/wx-direct-handoff.mjs`：设备本地直接交接（不读不写主机 `ha-state`）与主机恢复对账 `reconcileDevices`；`x21a.mjs` 新增 `wx-reconcile`。设备端 `scripts/wx-direct-handoff.mjs` CLI 通过预登记对端证书固定值与公钥进行 mTLS 交接；只接受同一 `grantId` 回读确认，不重签；主机对账采纳最高 epoch 合法持权者并补记账本，无持权者时保持/标记 `HANDOFF_PENDING` 禁发，不退回旧主。
+- 回归：新增 `scripts/wx-device-harness.mjs`、`scripts/selftest-wx-handoff-stage3.mjs`（6 段：节点寻址、前置失败、主机协调 手机↔平板、确认丢失/重启恢复/伪造公钥/错误登记公钥、主机续租错账号/回读/重放、短租约跨两个周期与有界离线委托）、`scripts/selftest-wx-direct-stage3.mjs`（主机退出下 手机→平板→手机 直接交接与主机对账、前置失败、丢响应/断链恢复与禁发待定）；`selftest-wx-device-grant` 续租段更新为"同 grantId 同租约幂等，被新续租超越后重放拒绝"。隔离回归 `wx-handoff-stage3`、`wx-direct-stage3`、`ha-wechat-tablet`、`wx-device-grant`、`node-target`、`wx-recovery`、`wechat-catchup`、`channel-isolation`、`dsh-ha`、`x21a-live`、`x21a-return`、`ha-module`、`pack-contents` 全部通过。
+- 只读盘点与评估：GPU 侧在独立目录 `F:\gpu-eval-2080ti` 完成只读硬件复查、8 次空闲基线采样（51℃、64.7W、6% 利用率、1720 MiB、无降频位）、可重复采样/本地 Ollama 基准脚本与评估报告，未运行解锁器、未改动任何启动/固件/驱动/电压/频率/功耗设置、未跑推理压测。设备侧 ADB 只读确认：X21A（Android 9）已装 Termux/api/boot/微信；TB132FU（Android 14）仅有微信，无 Termux 相关包。
+- 尚未验证（不得视为通过）：DSH NEXT 2.0.31 / 独立 DSH 0.4.0-rc.1 / 0.3.0-rc.3 的隔离实际运行（本机目前只有全局 `@deepseek-ai/dsh 0.1.5-rc.1`，0.4.0-rc.1 与 0.3.0-rc.3 独立安装物不存在，NEXT 正在运行不宜干扰）；真实 30 分钟租约跨两个原始租约周期的过夜测试（当前用短租约模拟）；`wx-direct-handoff.mjs` CLI 的真实 mTLS 双设备网络联调；平板安装 Termux/Node/微信桥与真实账号收发；三端连续两轮真机切换与长时稳定性；有/无独立仲裁的三端故障接管。需用户确认的真实设备安装、真实账号发信与业务权切换范围见第三阶段报告。
+
 ### 2026-12-31 · 第二阶段：候选环境隔离、节点定向同步、跨设备交接/续租与设备身份硬化
 
 - 候选依赖隔离：移除指向正式仓库的 `node_modules` Junction，独立 `npm install --ignore-scripts`（42 个包）；`selftest-channel-isolation` 在独立依赖下通过。正式仓库与已发布 v0.1.40 未改动。
