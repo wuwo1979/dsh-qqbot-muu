@@ -76,7 +76,12 @@ export function claimFeedDelivery({ dataRoot, account, kind, peer, senderId, mes
     if (row) {
       const stale = t - Number(row.updated_at || 0) > 10 * 60_000
       // 明确失败可重发；unknown 绝不盲目重发（可能平台已送达）；sending 未超时视为并发/进行中；sent 视为已送达
-      if (row.status === 'failed' || (row.status === 'sending' && stale)) {
+      if (row.status === 'sending' && stale) {
+        db.prepare("UPDATE chat_feed_deliveries SET status='unknown',updated_at=? WHERE key=?").run(t,key)
+        db.exec('COMMIT')
+        return { claim: false, key, status: 'unknown' }
+      }
+      if (row.status === 'failed') {
         db.prepare("UPDATE chat_feed_deliveries SET status='sending', error='', updated_at=?, created_at=? WHERE key=?").run(t, t, key)
         db.exec('COMMIT')
         return { claim: true, key, retried: true }
@@ -106,6 +111,7 @@ export function finishFeedDelivery({ dataRoot, key, status, receipt = '', error 
 export function createChatFeedMiddleware({ dataRoot, account, config = {}, logger, now = () => Date.now(), cooldown = new Map() }) {
   const acct = String(account || config.appId || '')
   return async function chatFeedMiddleware(ctx, next) {
+    let handled = false
     try {
       const settings = loadChatFeedSettings(dataRoot, acct)
       if (!settings.ok || settings.enabled !== true) return next()
@@ -138,31 +144,33 @@ export function createChatFeedMiddleware({ dataRoot, account, config = {}, logge
         finishFeedDelivery({ dataRoot, key: claim.key, status: 'failed', error: 'cooldown-suppressed', now: t })
         ctx.stop('chat-feed:cooldown'); return
       }
+      handled = true
       let receipt
       try { receipt = await ctx.bot.sendText(ctx.replyTarget, r.text) }
-      catch (e) {
-        finishFeedDelivery({ dataRoot, key: claim.key, status: 'failed', error: String(e?.message || e).slice(0, 120), now: now() })
-        try { logger?.warn?.('chat-feed: 发送失败，未降级模型重复回复') } catch {}
-        ctx.stop('chat-feed:send-failed'); return
+      catch {
+        // The platform may have accepted the request before a transport error.
+        finishFeedDelivery({ dataRoot, key: claim.key, status: 'unknown', error: 'send-unconfirmed', now: now() })
+        ctx.stop('chat-feed:receipt-unknown'); return
       }
       if (receipt === false) {
         finishFeedDelivery({ dataRoot, key: claim.key, status: 'failed', error: 'platform-returned-false', now: now() })
         ctx.stop('chat-feed:send-failed'); return
       }
-      const confirmed = receipt === true || (receipt !== null && typeof receipt === 'object')
+      const receiptId = typeof receipt?.id === 'string' ? receipt.id.trim() : ''
+      const confirmed = !!receiptId && receipt.ok !== false
       if (!confirmed) {
         // undefined/null 等无法确认平台是否已送达：记为 unknown，不标成功、不自动重发
         finishFeedDelivery({ dataRoot, key: claim.key, status: 'unknown', error: 'unconfirmed-receipt', now: now() })
         cooldown.set(ck, t)
         ctx.stop('chat-feed:receipt-unknown'); return
       }
-      const receiptId = typeof receipt === 'object' ? String(receipt.id ?? receipt.messageId ?? receipt.message_id ?? 'object-ack') : 'true'
       finishFeedDelivery({ dataRoot, key: claim.key, status: 'sent', receipt: receiptId, now: now() })
       cooldown.set(ck, t)
       try { ctx.state.chatFeed = { type: r.type, item: r.item, sent: true, receipt: receiptId, at: t } } catch {}
       ctx.stop('chat-feed')
     } catch (e) {
       try { logger?.warn?.('chat-feed middleware error: ' + String(e?.message || e)) } catch {}
+      if (handled) return ctx.stop('chat-feed:receipt-unknown')
       return next()
     }
   }

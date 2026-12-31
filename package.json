@@ -1,6 +1,6 @@
 {
   "name": "dsh-qqbot-muu",
-  "version": "0.1.40",
+  "version": "0.1.41",
   "description": "独立的 DSH QQ 桌宠助手插件：统一记忆库/印象卡、人格注入、表情包视觉打标、三形态桌宠+公网受限链接、逐帧视频流水线、B站运营（自持底盘，零 @zaofan 依赖）",
   "type": "module",
   "main": "./entry.js",
@@ -161,6 +161,7 @@
     "@tencent-connect/qqbot-nodejs": "^1.0.4",
     "js-yaml": "^4.1.0",
     "lamejs-fixed": "^1.2.2",
+    "pngjs": "^5.0.0",
     "qrcode": "^1.5.4",
     "ws": "^8.22.1",
     "abogus": "^2.1.1",

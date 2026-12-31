@@ -53,9 +53,19 @@ try {
   for (const sid of ['blocked', 'q1']) {
     const x = mkCtx({ message: { senderId: sid, messageId: 'deny-' + sid, content: '投喂' } }); await mw()(x.ctx, x.next); assert.equal(x.calls.length, 0); assert.equal(x.ctx.stopped, 'chat-feed:outbound-denied')
   }
+  for (const [name, result] of [['empty', {}], ['error', {ok:false}], ['timeout', null]]) {
+    const message = {senderId:name,messageId:name,content:'投喂'}
+    const first = mkCtx({message})
+    first.ctx.bot.sendText = async () => { if (name === 'timeout') throw Error('timeout'); return result }
+    await mw()(first.ctx, first.next)
+    assert.equal(first.ctx.stopped,'chat-feed:receipt-unknown')
+    const duplicate = mkCtx({message})
+    await mw()(duplicate.ctx,duplicate.next)
+    assert.equal(duplicate.calls.length,0)
+  }
   // F5 发送失败：不降级给模型、不记冷却，重试可发送
   mkdirSync(join(root, '.qqbot'), { recursive: true }); writeFileSync(join(root, '.qqbot', 'chat-feed.json'), JSON.stringify({ schema: 1, version: 1, accounts: { [account]: { enabled: true, cooldownMs: 0 } } }))
-  const f1 = mkCtx({ message: { senderId: 'u9', messageId: 'fail-1', content: '投喂' }, sendThrows: true }); await mw()(f1.ctx, f1.next)
+  const f1 = mkCtx({ message: { senderId: 'u9', messageId: 'fail-1', content: '投喂' }, sendResult: false }); await mw()(f1.ctx, f1.next)
   assert.equal(f1.ctx.stopped, 'chat-feed:send-failed'); assert.equal(f1.calls.includes('next'), false)
   const f2 = mkCtx({ message: { senderId: 'u9', messageId: 'fail-1', content: '投喂' } }); await mw()(f2.ctx, f2.next); assert.equal(f2.calls.length, 1)
   // 关闭后恢复原路由；未知食物走原路由

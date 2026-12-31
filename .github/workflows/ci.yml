@@ -39,3 +39,16 @@ jobs:
       #   备注：local 组里含 selftest-local-models（用假后端，只监听 127.0.0.1），不含 selftest-local-llm（device 组）。
       - name: 自测（core / local / privacy / style 全量离线）
         run: node scripts/flows.mjs selftest -g core,local,privacy,style
+
+      - name: QQ 投喂、边界、动态图和微信交接回归
+        run: |
+          node scripts/selftest-chat-feed.mjs
+          node scripts/selftest-chat-feed-runtime-stage6.mjs
+          node scripts/selftest-message-boundary-stage4.mjs
+          node scripts/selftest-animated-media-stage4.mjs
+          node scripts/selftest-wx-handoff-stage3.mjs
+          node scripts/selftest-wx-direct-stage3.mjs
+          node scripts/selftest-wx-direct-cli-stage3.mjs
+          node scripts/selftest-node-target.mjs
+          node scripts/selftest-wx-device-grant.mjs
+          node scripts/selftest-ha-wechat-tablet.mjs
