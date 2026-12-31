@@ -52,7 +52,7 @@ export function parseEvent(raw) {
         }
         case 'turn/end': {
             const reason = raw.data.reason ?? {};
-            return { type: 'turn/end', reason };
+            return { type: 'turn/end', reason, turn: typeof raw.data.turn === 'number' ? raw.data.turn : undefined };
         }
         default:
             return undefined;

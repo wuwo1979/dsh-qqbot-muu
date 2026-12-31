@@ -201,6 +201,47 @@ function freshDir(tag) {
 }
 
 // ════════════════════════════════════════════════════════
+// [4] T2-2 发送结果未知/意图已落盘无回执：不自动重发，转待核对
+// ════════════════════════════════════════════════════════
+{
+  const root = freshDir('unknown')
+  try {
+    const c = fakeClient()
+    const t = createTask(root, { type: 'text', payload: { content: 'hi' }, targets: [{ scope: 'group', peerId: 'g1' }], state: 'queued' })
+    mod.confirmTask(root, t.task_id)
+    // 4a. 模拟进程在发送前已落盘意图但没有回执：重启后不得重发
+    const store = mod.loadStoreSafe(root).store
+    const it = store.tasks.find((x) => x.task_id === t.task_id)
+    it.intents = { [mod.targetKey('group', 'g1')]: { state: 'sending', at: Date.now() } }
+    writeFileSync(join(root, '.qqbot', 'broadcast-tasks.json'), JSON.stringify(store, null, 2), 'utf8')
+    const after = await advanceTask(root, t.task_id, c, {})
+    ok(c.sent.length === 0, '[4a] 意图已落盘但无回执 → 重启不重发', JSON.stringify(c.sent))
+    ok(after?.state === 'pending_review', '[4a] 转待核对而非继续发送', after?.state)
+    ok(after?.results?.[mod.targetKey('group', 'g1')]?.unknown === true, '[4a] 结果标 unknown', JSON.stringify(after?.results))
+
+    // 4b. 发送抛错（平台可能已受理后回包丢失）→ 只写一次，第二次推进不重试
+    const root2 = freshDir('unknown2')
+    try {
+      let calls = 0
+      const c2 = {
+        sendGroupText: async () => { calls++; throw Error('accepted, then connection lost') },
+        sendC2cText: async () => { calls++; throw Error('accepted, then connection lost') },
+        sendGroupCard: async () => { calls++; throw Error('accepted, then connection lost') },
+        sendC2cCard: async () => { calls++; throw Error('accepted, then connection lost') },
+      }
+      const t2 = createTask(root2, { type: 'text', payload: { content: 'hi' }, targets: [{ scope: 'group', peerId: 'g1' }], state: 'queued' })
+      mod.confirmTask(root2, t2.task_id)
+      await advanceTask(root2, t2.task_id, c2, {})
+      const r2 = await advanceTask(root2, t2.task_id, c2, {})
+      ok(calls === 1, '[4b] 抛错结果未知只尝试一次', 'calls=' + calls)
+      ok(r2?.state === 'pending_review' && r2?.results?.[mod.targetKey('group', 'g1')]?.unknown === true, '[4b] 保留待核对且不自动重发', JSON.stringify({ state: r2?.state, results: r2?.results }))
+    } finally { rmSync(root2, { recursive: true, force: true }) }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// ════════════════════════════════════════════════════════
 console.log('')
 if (fails.length) {
   console.log(`selftest-broadcast: 通过 ${pass} 项，失败 ${fails.length} 项`)

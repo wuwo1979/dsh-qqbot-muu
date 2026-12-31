@@ -18,26 +18,28 @@ function prune(now) {
   }
 }
 
-/** 记住一条本实例出站、已经拿到的 messageId。 */
-export function rememberOwnMessage(id, ttlMs = DEFAULT_TTL_MS) {
-  const key = String(id ?? '');
-  if (!key) return;
-  const now = Date.now();
-  if (own.size >= 4000) prune(now);
-  own.set(key, now + Math.max(1000, Number(ttlMs) || DEFAULT_TTL_MS));
+/** 记住一条本实例出站、已经拿到的 messageId（scope 建议传 appId，避免多 Bot 同 ID 串扰）。 */
+export function rememberOwnMessage(id, ttlMs = DEFAULT_TTL_MS, scope = '') {
+    const key = String(id ?? '');
+    if (!key) return;
+    const now = Date.now();
+    if (own.size >= 4000) prune(now);
+    const scoped = String(scope ?? '').trim() ? String(scope).trim() + '\u0000' + key : key;
+    own.set(scoped, now + Math.max(1000, Number(ttlMs) || DEFAULT_TTL_MS));
 }
 
 /** 这一条入站是不是本实例自己发出去的回声？（只按 messageId，不按 senderIsBot 一刀切） */
-export function isOwnEcho(msg) {
-  const id = String(msg?.messageId ?? '');
-  if (!id) return false;
-  const exp = own.get(id);
-  if (!exp) return false;
-  if (exp <= Date.now()) {
-    own.delete(id);
-    return false;
-  }
-  return true;
+export function isOwnEcho(msg, scope = '') {
+    const id = String(msg?.messageId ?? '');
+    if (!id) return false;
+    const scoped = String(scope ?? '').trim() ? String(scope).trim() + '\u0000' + id : id;
+    const exp = own.get(scoped);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+        own.delete(scoped);
+        return false;
+    }
+    return true;
 }
 
 /** 仅测试/实例拆卸用。 */

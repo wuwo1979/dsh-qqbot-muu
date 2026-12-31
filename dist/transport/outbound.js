@@ -1,4 +1,7 @@
-import {releaseTurn,cancelActiveTurn} from '../features/resource-budget.js';
+import {recordProcessing} from '../features/ha-inbox.js';
+import { queueFollowup as queueCorrection, flushQueuedFollowup, takeQueuedItems, restoreQueuedItems } from '../features/queued-followup.js';
+import { workKey, correctEmptyTurn, observeWork, finishWork, interruptWork } from '../features/work-goals.js';
+import {releaseTurn,cancelActiveTurn,retryCancelActiveTurn,quarantineStalledTurn,noteTurnProgress} from '../features/resource-budget.js';
 import { maybeTrimByBudget, estimateAgentTokens } from '../features/contextless-trim.js';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { resolveMsgIndex } from './msg-index.js';
@@ -12,6 +15,7 @@ import { getLastSender } from '../features/attitude.js';
 import { formatToolResult } from './tool-presenter.js';
 import { disableStreamingWithExt } from '../features/runtime-tuning.js';
 import { hasOutboundExtensions } from '../features/firstrun.js';
+import { confirmPlatformDelivery, recordModelTurnEnd, recordSendUncertain, recordIntentState } from '../features/intent-delivery.js';
 // 2026-11-25 任务 C：出站「去鱼味」后处理（削八股腔/客服腔/AI 腔，保护代码块与媒体标记）
 import { softenOutbound } from '../features/style-layer.js';
 // 2026-11-25 任务 D：出站精修（同条去重 / 标点收敛 / 会话口癖；默认关）
@@ -174,33 +178,65 @@ class OutboundRouter {
         const _stuckMs = Number.isFinite(_timeoutMs) && _timeoutMs > 0 ? _timeoutMs : 15 * 60_000;
         const _sweepMsRaw = Number(process.env.QQBOT_TURN_WATCHDOG_SWEEP_MS || 60_000);
         const _sweepMs = Number.isFinite(_sweepMsRaw) && _sweepMsRaw >= 10 ? _sweepMsRaw : 60_000;
+        const _cancelRaw = Number(process.env.QQBOT_CANCEL_BUDGET_MS);
+        this.cancelBudgetMs = Number.isFinite(_cancelRaw) && _cancelRaw > 0 ? _cancelRaw
+            : (_stuckMs <= 1000 ? Math.max(1000, _stuckMs * 5) : 30_000);
+        const _toolRaw = Number(process.env.QQBOT_TOOL_BUDGET_MS);
+        this.toolBudgetMs = Number.isFinite(_toolRaw) && _toolRaw > 0 ? _toolRaw
+            : Math.max(1000, Math.min(_stuckMs * 5, 30 * 60_000));
+        this.stuckMs = _stuckMs;
         this.stuckWatchdog = setInterval(() => {
             try {
                 const recs = this.manager?.sessions;
                 if (!recs || typeof recs.values !== 'function')
                     return;
                 const now = Date.now();
+                // 清理已不活跃但残留的隔离项由 releaseTurn 处理。
                 for (const rec of recs.values()) {
                     if (!rec?.turnActive || !rec.turnStartedAt)
                         continue;
                     const key = rec.sessionKey;
+                    const lease = rec.activeLease;
                     const pending = this.turnPendingTools.get(key);
-                    // 有工具在跑：回合还没交回给模型，不能按无响应处理。
-                    // 工具自身有各自的超时；硬砍会把已经快完成的出图/渲染一起打断。
-                    if (pending && pending.size > 0)
-                        continue;
-                    const lastProgress = Math.max(rec.turnStartedAt, this.turnProgressAt.get(key) || 0);
+                    const base = this.turnProgressAt.get(key) || 0;
+                    const lastProgress = Math.max(rec.turnStartedAt, base, lease?.lastProgressAt || 0, lease?.cancelRequestedAt || 0);
                     const idle = now - lastProgress;
+                    if (lease?.cancelRequested) {
+                        // 取消请求发出后若宿主仍忙且超过预算，升级为隔离+受控恢复；绝不直接释放许可。
+                        const cancelAge = now - (lease.cancelRequestedAt || 0);
+                        const hasTool = !!(pending && pending.size > 0);
+                        if (cancelAge >= this.cancelBudgetMs / 2 && retryCancelActiveTurn(rec, this.logger))
+                            continue; // 给异步空闲确认一次机会，避免同时触发宿主重启。
+                        if (cancelAge >= this.cancelBudgetMs && cancelAge >= (hasTool ? this.toolBudgetMs : 0)) {
+                            const reason = lease.cancelFailed ? 'cancel-rejected' : hasTool ? 'tool-no-result-after-cancel' : 'cancel-unresolved';
+                            quarantineStalledTurn(rec, reason, this.logger, {
+                                dataRoot: dataRootOf(this.config), noProgressMs: idle, toolPending: pending?.size || 0,
+                            });
+                            this.detach(rec);
+                        }
+                        continue;
+                    }
+                    // 工具在跑：正常长任务不砍；但超过工具预算仍无任何进展时也不能无限豁免。
+                    if (pending && pending.size > 0 && idle < this.toolBudgetMs)
+                        continue;
                     if (idle < _stuckMs)
                         continue;
-                    this.logger.warn?.(`im-qqbot: 回合已 ${Math.round((now - rec.turnStartedAt) / 60000)} 分钟，但连续 ${Math.round(idle / 60000)} 分钟无进展且无工具在跑，判定卡住并取消 key=${key}（可用 QQBOT_TURN_TIMEOUT_MS 调整阈值）`);
+                    const reason = pending && pending.size > 0 ? 'tool-no-result' : 'no-progress';
+                    this.logger.warn?.(`im-qqbot: 回合已 ${Math.round((now - rec.turnStartedAt) / 60000)} 分钟，连续 ${Math.round(idle / 60000)} 分钟无进展（${reason}），判定卡住并取消 key=${key}（可用 QQBOT_TURN_TIMEOUT_MS 调整阈值）`);
                     const managed=cancelActiveTurn(rec,this.logger);
                     if (!managed) {
-                        try { rec.agent?.cancel?.({ kind: 'user' }); }
-                        catch { /* ignore */ }
-                        rec.turnActive = false;
-                        releaseTurn(rec);
-                        rec.turnStartedAt = undefined;
+                        if (lease) {
+                            // 有许可但宿主未能接管取消：隔离并等待受控恢复，绝不无证释放。
+                            quarantineStalledTurn(rec, reason, this.logger, { dataRoot: dataRootOf(this.config), noProgressMs: idle, toolPending: pending?.size || 0 });
+                        } else {
+                            try {
+                                Promise.resolve(rec.agent?.cancel?.({ kind: 'user' })).catch(() =>
+                                    this.logger.warn?.('im-qqbot: 无活动许可的旧回合异步取消失败'));
+                            } catch { this.logger.warn?.('im-qqbot: 无活动许可的旧回合取消失败'); }
+                            rec.turnActive = false;
+                            releaseTurn(rec);
+                            rec.turnStartedAt = undefined;
+                        }
                     }
                     // Managed cancellation keeps the budget slot and turn flag until the host
                     // confirms idle or emits its real turn/end (cancel() returning is not proof).
@@ -208,7 +244,7 @@ class OutboundRouter {
                 }
             }
             catch { /* 看门狗自身异常不影响出站 */ }
-        }, _sweepMs);
+        }, Math.min(_sweepMs, Math.max(10, Math.floor(this.cancelBudgetMs / 2))));
         this.stuckWatchdog.unref?.();
     }
     clearPendingTools(key) {
@@ -217,6 +253,10 @@ class OutboundRouter {
     }
     // sessionKey 会跨档复用。被替换的会话可能永远等不到 turn/end。
     detach(record) {
+        if (record[workKey]) {
+            try { interruptWork(record[workKey]); } catch {}
+            delete record[workKey];
+        }
         const {sessionKey:key,sessionId:sid}=record;
         clearTimeout(this.toolNotices.get(key)?.timer);
         this.clearPendingTools(key);
@@ -254,11 +294,14 @@ class OutboundRouter {
     /** 记录本回合“有进展”（文本、思考或工具事件）。 */
     touchTurn(record) {
         const now = Date.now();
-        record.turnActive = true;
-        record.turnStartedAt = record.turnStartedAt ?? now;
+        // 回合是否活跃由真实提交/结束事件决定；这里只刷新已开始回合的进度，
+        // 避免 fixture/迟到事件把已结束会话误标成活跃而阻塞轮换。
+        if (record.turnActive) record.turnProgress = (Number(record.turnProgress) || 0) + 1;
+        if (record.turnActive) record.turnStartedAt = record.turnStartedAt ?? now;
         // 会话闲置计时看的是活动，不是“本轮第一次入站的时间”；长任务有进展就该续期。
         record.lastActivity = now;
         this.turnProgressAt.set(record.sessionKey, now);
+        try { noteTurnProgress(record); } catch {}
     }
     /** 出站目标(每次实际发送前逐条调用, [RECALL] 除外):
      *  passive → 一律带 msg_id 回复(其余行为不变; 唯一例外: 回合主回复正文块>5 时
@@ -371,7 +414,7 @@ class OutboundRouter {
         void this.bot.sendMarkdown(this.activeTarget(record), st.last).then(() => this.logger.info(`im-qqbot: [passive 收尾] 回合正文 ${st.count} 块 > 5, 已把最后一块单独补发(主动)`), (err) => this.logger.warn(`im-qqbot: [passive 收尾] 最后一块补发失败: ${err instanceof Error ? err.message : String(err)}`));
     }
     /** 事件分发入口 */
-    route(session, raw) {
+    route(session, raw, confirmed = false) {
         const event = parseEvent(raw);
         if (event === undefined)
             return;
@@ -458,10 +501,105 @@ class OutboundRouter {
         // LLM 回合进行中(turnActive=true): debounce 见忙就把该会话新消息全攒着;
         // turn/end 复位 false → 攒的消息才批量入站。assistant/tool 事件=回合活跃。
         if (event.type === 'turn/end') {
+            // P0-A3：把结束事件绑定到当前在途许可/回合。旧进程或重复帧的 turn/end 不得释放新许可。
+            // 无本进程登记的回合（热重载中途/Web 会话）不释放许可，但仍继续做收尾/缓冲/轮转等处理。
+            const _lease = record.activeLease;
+            const _turnNo = typeof event.turn === 'number' && Number.isFinite(event.turn) ? event.turn : undefined;
+            if (event.turn !== undefined) {
+                const settled = record.settledTurns instanceof Map ? record.settledTurns : null;
+                const prior = settled?.get(event.turn);
+                const sameTurn = prior && prior.sid === record.sessionId && event.turn === record.turnId;
+                // 已结算过的回合号（跨工具层迟到/重放/热重载）在未成为当前回合时一律拦截。
+                if (prior && prior.sid === record.sessionId && !(_lease && sameTurn)) {
+                    const currentTurn = record.turnId;
+                    const isCurrent = sameTurn || (currentTurn !== undefined && event.turn === currentTurn);
+                    if (!isCurrent) {
+                        this.logger.warn?.(`im-qqbot: 忽略已结算/迟到的旧回合结束事件 key=${record.sessionKey} turn=${event.turn}`);
+                        return;
+                    }
+                }
+                if (typeof event.turn === 'number' && typeof record.turnId === 'number' && event.turn < record.turnId && _lease) {
+                    this.logger.warn?.(`im-qqbot: 忽略更老的乱序 turn/end key=${record.sessionKey} turn=${event.turn} current=${record.turnId}`);
+                    return;
+                }
+                // 已滚动出 64 条窗口的更老回合：没有任何当前回合证据时同样拦截。
+                if (_lease && _turnNo !== undefined && Number.isFinite(record.maxSettledTurn) &&
+                    _turnNo <= record.maxSettledTurn && record.turnId !== _turnNo && !((Number(record.turnProgress) || 0) > 0)) {
+                    this.logger.warn?.(`im-qqbot: 忽略超出窗口的旧回合 turn/end key=${record.sessionKey} turn=${event.turn} max=${record.maxSettledTurn}`);
+                    return;
+                }
+            }
+            // A delayed duplicate can follow a text delta (no turn id yet), or itself be an error.
+            const ended = record.lastSettledTurn;
+            if (_lease && event.turn !== undefined && ended?.agent === record.agent &&
+                ended?.sid === record.sessionId && ended?.turn === event.turn && record.turnId === undefined) {
+                this.logger.warn?.('im-qqbot: 忽略已结算的重复回合结束事件');
+                return;
+            }
+            const _tracked = record.turnActive === true || !!_lease;
+            if (_tracked && confirmed !== true) {
+                const _reasonKind = String(event.reason?.kind ?? 'completed');
+                const _completed = _reasonKind === 'completed' || _reasonKind === 'success' || _reasonKind === 'stop';
+                const _progressed = (Number(record.turnProgress) || 0) > 0;
+                const _turnKnown = event.turn !== undefined && record.turnId !== undefined;
+                if (_turnKnown && event.turn !== record.turnId) {
+                    this.logger.warn?.(`im-qqbot: 忽略旧回合 turn/end key=${record.sessionKey} turn=${event.turn} current=${record.turnId}`);
+                    return;
+                }
+                // 错误结束（timeout/tool error/溢出等）可能在没有任何正文或工具事件前到达，必须正常释放；
+                // 仅正常完成且当前回合无进展/无回合号时，才需要用宿主空闲确认来分辨重复帧或空回合。
+                if (_completed && !_progressed && !_turnKnown) {
+                    const ag = _lease?.agent || record.agent;
+                    if (typeof ag?.whenIdle === 'function') {
+                        let idle;
+                        try { idle = ag.whenIdle(); } catch { idle = false; }
+                        if (idle === false) {
+                            this.logger.warn?.(`im-qqbot: 忽略重复/迟到 turn/end(当前回合无进展，宿主仍忙) key=${record.sessionKey}`);
+                            return;
+                        }
+                        if (idle && typeof idle.then === 'function') {
+                            const progAt = Number(record.turnProgress) || 0;
+                            const leaseAt = _lease || null;
+                            Promise.resolve(idle).then((ok) => {
+                                if (ok === false || record.turnActive !== true) return;
+                                if ((record.activeLease || null) !== leaseAt) return;
+                                if ((Number(record.turnProgress) || 0) !== progAt) return;
+                                this.route(session, raw, true);
+                            }, () => {});
+                            return;
+                        }
+                    }
+                    // 无 whenIdle 的旧式宿主保留真实 turn/end 释放兼容（旧进程重复帧仅在宿主声明 whenIdle 时才能可靠分辨）。
+                }
+            }
+            const target=record.replyTarget;
+            try {
+                if (event.turn !== undefined) {
+                    record.lastSettledTurn = {sid:record.sessionId, agent:record.agent, turn:event.turn};
+                    if (typeof event.turn === 'number' && Number.isFinite(event.turn))
+                        record.maxSettledTurn = Math.max(Number(record.maxSettledTurn) || -Infinity, event.turn);
+                    if (!(record.settledTurns instanceof Map)) record.settledTurns = new Map();
+                    record.settledTurns.delete(event.turn);
+                    record.settledTurns.set(event.turn, {sid:record.sessionId, agent:record.agent, at:Date.now()});
+                    while (record.settledTurns.size > 64) record.settledTurns.delete(record.settledTurns.keys().next().value);
+                }
+                recordModelTurnEnd({dataRoot:dataRootOf(this.config),appId:this.config.appId,target,reasonKind:event.reason?.kind});
+            } catch { /* 逐条交付台账失败不影响出站 */ }
+            if(process.env.QQBOT_HA_INBOX==='1' && target?.msgId)
+                recordProcessing(dataRootOf(this.config),this.config.appId,target,target[mergedMessages] || [target.msgId],
+                    event.reason?.kind==='completed'?'model_completed':'model_interrupted',this.logger);
             record.turnActive = false;
             releaseTurn(record);
             record.turnStartedAt = undefined;
+            record.turnProgress = 0;
+            record.turnId = undefined;
             record.lastActivity = Date.now();
+            // 回合结束后立即推进该会话的待发队列，避免逐条 1.2s 重试造成长期积压。
+            const _qk = record.queuedFollowupKey || record.sessionId || record.sessionKey;
+            if (_qk) {
+                const _qt = setTimeout(() => { try { void flushQueuedFollowup(_qk).catch(() => { /* 队列自身会重试 */ }); } catch { /* ignore */ } }, 0);
+                _qt.unref?.();
+            }
             this.turnProgressAt.delete(record.sessionKey);
             this.clearPendingTools(record.sessionKey);
             this.streamAttempt.delete(session.header.id);
@@ -489,6 +627,7 @@ class OutboundRouter {
         else if (event.type === 'assistant/chunk' || event.type === 'assistant/message'
             || event.type === 'tool/call' || event.type === 'tool/result') {
             this.touchTurn(record);
+            if (event.type === 'assistant/message' && event.turn !== undefined) record.turnId = event.turn;
             if (event.type === 'tool/call') {
                 let pending = this.turnPendingTools.get(record.sessionKey);
                 if (!pending) {
@@ -515,6 +654,33 @@ class OutboundRouter {
                 this.buffers.delete(session.header.id);
             }
             return;
+        }
+        const work=record[workKey];
+        if (work) {
+            // Buffer this turn only. Tool announcements are not proof of completion.
+            if(event.type!=='turn/end') {
+                try { observeWork(work,event); } catch { work.failed=true; }
+                return;
+            }
+            delete record[workKey];
+            delete record.replyTarget[workKey];
+            let answer, deliverable = true;
+            try {
+                const retry=correctEmptyTurn(work,event.reason,(next,text)=>queueCorrection({
+                    record,agent:record.agent,key:record.sessionId,replyTarget:{...record.replyTarget,[workKey]:next},
+                    text,dedupeMs:0,makeMessage:work.makeMessage,logger:this.logger
+                }));
+                if(!retry) {
+                    answer=finishWork(work,event.reason);
+                    // 只有真正产出结果（完成/提醒正文）才按答复确认平台送达；失败/等待摘要只是状态通知。
+                    deliverable=!!work.lastOutput;
+                }
+            }
+            catch { answer='执行状态未能核实，请先核对目标 #'+work.id+'，不要重复操作。'; deliverable=false; }
+            if(answer) {
+                this.noteGenerated(record.sessionKey,record.replyTarget.msgId ?? '',answer);
+                void this.send(record,answer,deliverable?'sendMarkdown':'sendWorkStatus');
+            }
         }
         switch (event.type) {
             case 'assistant/chunk':
@@ -797,8 +963,32 @@ class OutboundRouter {
                     ticket.phase = reduced ? 'trimmed' : 'rotating';
                     if (reduced) this.logger.info?.('[rotate] 上下文已压缩，保留原会话等待补答');
                     else {
+                        // P0-A4：换档前取出未提交的排队消息，换档成功后转交新会话（恰好执行一次），失败则恢复原队列。
+                        let _pendingOverflow = [];
+                        try { _pendingOverflow = takeQueuedItems(_record); } catch { _pendingOverflow = []; }
                         const result = await this.manager.forceRotate(_record.scope, _record.peerId ?? _record.targetId, 'context-overflow');
                         ticket.phase = result?.rotated || result?.committed ? 'rotated' : 'failed';
+                        if (result?.rotated || result?.committed) {
+                            if (_pendingOverflow.length) {
+                                let restored = 0;
+                                try {
+                                    const nr = await this.manager.getOrCreate?.(_record.scope, _record.peerId ?? _record.targetId, _record.replyTarget?.requester, _record.replyTarget);
+                                    if (nr) restored = restoreQueuedItems(nr, _pendingOverflow, { logger: this.logger });
+                                } catch { restored = 0; }
+                                if (restored < _pendingOverflow.length) {
+                                    for (const item of _pendingOverflow.slice(restored)) {
+                                        const ids = (item.meta?.originals || []).map(o => o.msgId).filter(Boolean);
+                                        if (ids.length) {
+                                            try {
+                                                recordIntentState({ dataRoot: dataRootOf(this.config), appId: this.config.appId, scope: _record.scope, peerId: _record.peerId ?? _record.targetId, ids, state: 'pending_review', reason: 'overflow-rotate-transfer-failed' });
+                                            } catch { /* ignore */ }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (_pendingOverflow.length) {
+                            try { restoreQueuedItems(_record, _pendingOverflow, { logger: this.logger }); } catch { /* ignore */ }
+                        }
                         this.logger.warn?.('[rotate] context-overflow '+ticket.phase);
                     }
                 } catch (err) {
@@ -878,6 +1068,9 @@ class OutboundRouter {
             if (tag==='sendMarkdown' && !delivery && outText.indexOf('qqbot-media://') >= 0) {
                 try {
                     await this.bot.sendMarkdown(this.activeTarget(_record), outText);
+                    if (tag === 'sendMarkdown') {
+                        try { confirmPlatformDelivery({ dataRoot: dataRootOf(this.config), appId: this.config.appId, target: _record.replyTarget }); } catch { /* ignore */ }
+                    }
                     return;
                 }
                 catch (err) {
@@ -885,11 +1078,17 @@ class OutboundRouter {
                 }
             }
             // 0.1.6：同样要把 target/sender/phase 传下去（0.1.5 只传到 refLookup ⇒ 扩展的补发落在 null sender 上）
-            await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), { target: _record.replyTarget, sender: this.bot, logger: this.logger, turnId: _record.sessionKey, phase: 'send', delivery, nonReply:tag!=='sendMarkdown', dataRoot:dataRootOf(this.config) });
+            const delivered = await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), { target: _record.replyTarget, sender: this.bot, logger: this.logger, turnId: _record.sessionKey, phase: 'send', delivery, nonReply:tag!=='sendMarkdown', dataRoot:dataRootOf(this.config) });
             if (delivery?.accepted) confirmBatch({...delivery,uncertain:delivery.missing});
+            if (tag === 'sendMarkdown' && delivered > 0) {
+                try { confirmPlatformDelivery({ dataRoot: dataRootOf(this.config), appId: this.config.appId, target: _record.replyTarget }); } catch { /* 台账失败不影响已发出的回复 */ }
+            }
         }
         catch (err) {
             this.logger.error(`im-qqbot: ${tag} failed: ${err instanceof Error ? err.message : String(err)}`);
+            if (tag === 'sendMarkdown') {
+                try { recordSendUncertain({ dataRoot: dataRootOf(this.config), appId: this.config.appId, target: _record.replyTarget, reason: 'send_failed_unknown' }); } catch { /* ignore */ }
+            }
         }
     }
 }
@@ -919,8 +1118,11 @@ export function createOutboundHandler(manager, bot, config, logger, toolsRegistr
     handler.routeStreamFrame = (agentId, delta) => router.routeStreamFrame(agentId, delta);
     const detach = record => router.detach(record);
     manager.onSessionDetached = detach;
+    const replyWork=(target,text)=>bot.sendMarkdown(target,text);
+    manager.replyWork=replyWork;
     handler.dispose = () => {
         if (manager.onSessionDetached===detach) delete manager.onSessionDetached;
+        if (manager.replyWork===replyWork) delete manager.replyWork;
         router.dispose();
     };
     return handler;

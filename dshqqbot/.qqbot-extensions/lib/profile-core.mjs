@@ -35,6 +35,28 @@ export const MOOD_KEY = '__mood';
 export const GLOBAL_SCOPE = '__global__';
 
 export const PROFILE_DEFAULTS = { enabled: true, maxChars: 300 };
+
+/**
+ * 2026-12-30 跨渠道隔离：小天才（xtc: 命名空间）的“个人层”必须独立于 QQ 的全局卡。
+ *   · 独立小天才身份键 = `xtc:c2c:<id>`，与 QQ 同数字 senderId 的 `card:<id>`/`fam:<id>` 互不相干；
+ *   · 独立小天才有自己的本地 person 层（scope 本身），不再写进 __global__ 让 QQ 全局卡读到；
+ *   · 显式绑定到 QQ 的人仍走 c2c:<personId> / __global__，同人共享；
+ *   · 已是带平台前缀的 senderId（xtc:... / wechat:...）保持幂等，不重复加前缀。
+ */
+function isXtcScoped(scope) {
+  return String(scope || '').startsWith('xtc:')
+}
+export function normalizeWho(scope, who = {}) {
+  const sid0 = String(who && who.senderId || '').trim();
+  const senderName = String(who && who.senderName || '').trim();
+  let senderId = sid0;
+  if (senderId && !senderId.includes(':') && isXtcScoped(scope)) senderId = 'xtc:c2c:' + senderId;
+  return { ...(who || {}), senderId, senderName };
+}
+function personalScopeOf(scope) {
+  // 独立小天才：个人卡/熟识度留在自己的 scope；QQ 与显式绑定人继续用跨群 global 个人层
+  return isXtcScoped(scope) ? String(scope) : GLOBAL_SCOPE;
+}
 export const MOOD_DEFAULTS = { enabled: true, maxChars: 30, ttlMs: 30 * 60 * 1000 };
 export const BOND_DEFAULTS = {
   enabled: true, maxChars: 240, startAffinity: 12, startTrust: 10,
@@ -62,14 +84,16 @@ function num(v, d) {
 }
 
 /** 当前这个人的印象卡（个人层优先 = 跨群统一；退回本会话旧卡兼容历史数据） */
-export function getProfileCard(dataRoot, scope, { senderId = '', senderName = '' } = {}) {
+export function getProfileCard(dataRoot, scope, whoIn = {}) {
+  const { senderId, senderName } = normalizeWho(scope, whoIn);
   const keys = [];
   if (senderId) keys.push(CARD_PREFIX + String(senderId));
   if (senderName) keys.push(CARD_PREFIX + String(senderName));
   if (!keys.length) return null;
-  const scopes = [GLOBAL_SCOPE];
   const local = String(scope || '').trim();
-  if (local && local !== GLOBAL_SCOPE) scopes.push(local);
+  // 独立小天才只读自己的 scope，不去 __global__ 里撞 QQ 同名/同数字的卡
+  const scopes = isXtcScoped(local) ? [local] : [GLOBAL_SCOPE];
+  if (!isXtcScoped(local) && local && local !== GLOBAL_SCOPE) scopes.push(local);
   for (const sc of scopes) {
     for (const k of keys) {
       try {
@@ -281,30 +305,32 @@ export function readNativeFamiliarity(dataRoot, senderId) {
  *   写：一律写 GLOBAL_SCOPE。
  *   群级隔离只针对聊天台账/记忆/心情，不针对「你认识这个人到什么程度」。
  */
-export function getFamiliarity(dataRoot, scope, who = {}, cfg = {}) {
+export function getFamiliarity(dataRoot, scope, whoIn = {}, cfg = {}) {
   const c = { ...BOND_DEFAULTS, ...(cfg || {}) };
   if (c.enabled === false) return null;
+  const localScope = String(scope || '').trim();
+  const who = normalizeWho(localScope, whoIn);
   const key = famKeyOf(who);
   if (!key) return null;
   try {
     let migrated = false;
-    const localScope = String(scope || '').trim();
-    let v = getPersonaValue(dataRoot, GLOBAL_SCOPE, key);
+    const storeScope = personalScopeOf(localScope);
+    let v = getPersonaValue(dataRoot, storeScope, key);
     let f;
     if (v && String(v.value || '').trim()) {
       f = parseFam(v.value, c);
     } else {
       // 旧数据迁移①：本会话的 fam
-      const lv = localScope && localScope !== GLOBAL_SCOPE ? getPersonaValue(dataRoot, localScope, key) : null;
+      const lv = localScope && localScope !== storeScope ? getPersonaValue(dataRoot, localScope, key) : null;
       if (lv && String(lv.value || '').trim()) {
         f = parseFam(lv.value, c);
         migrated = true;
       } else {
-        // 旧数据迁移②：更老的 bond（本会话 → 个人层）
+        // 旧数据迁移②：更老的 bond（本会话 → 个人层）；独立小天才不读 __global__ 旧裸数字键
         const oldKey = bondKeyOf(who);
         const ov = oldKey
           ? (localScope && localScope !== GLOBAL_SCOPE ? getPersonaValue(dataRoot, localScope, oldKey) : null)
-            || getPersonaValue(dataRoot, GLOBAL_SCOPE, oldKey)
+            || (storeScope === GLOBAL_SCOPE ? getPersonaValue(dataRoot, GLOBAL_SCOPE, oldKey) : null)
           : null;
         f = parseFam(ov && ov.value, c);
         migrated = !!ov;
@@ -325,11 +351,11 @@ export function getFamiliarity(dataRoot, scope, who = {}, cfg = {}) {
 
     if (migrated || synced) {
       const rec = { ...f, ts: f.ts || now };
-      try { setPersona(dataRoot, GLOBAL_SCOPE, { ckey: key, cvalue: JSON.stringify(rec), weight: 2 }); } catch { /* 写失败只影响下次同步 */ }
+      try { setPersona(dataRoot, storeScope, { ckey: key, cvalue: JSON.stringify(rec), weight: 2 }); } catch { /* 写失败只影响下次同步 */ }
     }
     const s = clamp(f.a * 0.6 + f.t * 0.4, 0, 100);
     return {
-      key, scope: GLOBAL_SCOPE, a: f.a, t: f.t, s,
+      key, scope: storeScope, a: f.a, t: f.t, s,
       level: levelOf(s), levelLabel: levelLabel(levelOf(s)),
       note: f.note, ts: f.ts || (v && v.ts) || 0, hist: f.hist || [],
       talk: f.talk || 0, last: f.last || 0,   // v2：给 bump/展示层用
@@ -340,9 +366,12 @@ export function getFamiliarity(dataRoot, scope, who = {}, cfg = {}) {
 }
 
 /** 写一次完整记录（供 profile-digest 联动 relation 备注；一律写个人层） */
-export function setFamiliarity(dataRoot, scope, who = {}, patch = {}, cfg = {}) {
+export function setFamiliarity(dataRoot, scope, whoIn = {}, patch = {}, cfg = {}) {
   const c = { ...BOND_DEFAULTS, ...(cfg || {}) };
   if (c.enabled === false) return { ok: false, reason: 'disabled' };
+  const localScope = String(scope || '').trim();
+  const who = normalizeWho(localScope, whoIn);
+  const storeScope = personalScopeOf(localScope);
   const key = famKeyOf(who);
   if (!key) return { ok: false, reason: 'no-who' };
   try {
@@ -365,7 +394,7 @@ export function setFamiliarity(dataRoot, scope, who = {}, patch = {}, cfg = {}) 
       next.hist.push({ ts: next.ts, a: next.a, t: next.t, why: String(patch.why || 'set').slice(0, 24) });
       next.hist = next.hist.slice(-10);
     }
-    const r = setPersona(dataRoot, GLOBAL_SCOPE, { ckey: key, cvalue: JSON.stringify(next), weight: 2 });
+    const r = setPersona(dataRoot, storeScope, { ckey: key, cvalue: JSON.stringify(next), weight: 2 });
     return r && r.ok ? { ok: true, key, ...next, level: levelOf(next.a * 0.6 + next.t * 0.4) } : { ok: false, reason: (r && r.reason) || 'write-fail' };
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : String(e) };

@@ -38,41 +38,87 @@ function readMemoryVision(root) {
   }
 }
 
+// 按 Bot 根隔离的后台并发闸门与每分钟限额，避免刷图时并发打满视觉模型/拖慢收件与续租。
+const visionLanes = new Map();
+const visionRates = new Map();
+function visionRootOf(ctx) {
+  const explicit = ctx?.config?.dataRoot || process.env.QQBOT_ROOT || '';
+  if (explicit) return String(explicit);
+  const c0 = loadConfig(dataRootOf({}));
+  return String(c0?.dataRoot || dataRootOf(c0));
+}
+function visionRateAllow(root, maxPerMin) {
+  const limit = Math.max(1, Number(maxPerMin) || 6);
+  const now = Date.now();
+  const list = (visionRates.get(root) || []).filter((t) => now - t < 60000);
+  if (list.length >= limit) { visionRates.set(root, list); return false; }
+  list.push(now);
+  visionRates.set(root, list);
+  return true;
+}
+function withVisionLane(root, fn) {
+  const prev = visionLanes.get(root) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(() => {}, () => {});
+  visionLanes.set(root, tail);
+  tail.then(() => { if (visionLanes.get(root) === tail) visionLanes.delete(root); });
+  return run;
+}
+
 export async function onInbound(ctx, next) {
   try {
-    let cfg = loadConfig(dataRootOf({}));
-    cfg = loadConfig(dataRootOf(cfg));
-    if (cfg?.visionBridge === false) return next();
-    const root = String(cfg?.dataRoot || dataRootOf(cfg));
+    const root = visionRootOf(ctx);
+    // 每次按当前 Bot 根读取开关与端点；关闭侧不读图、不请求、不写状态。
+    const cfg = loadConfig(root);
+    if (!cfg || cfg?.visionBridge === false) return next();
     const refs = imageRefsOf(ctx?.message, 2);
     if (!refs.length) return next();
 
     const mv = readMemoryVision(root);
+    if (mv.enabled === false) return next();
     const model = String(mv.model || cfg.visionModel || DEFAULT_MODEL);
     const endpoint = String(process.env.QQBOT_VISION_URL || cfg.visionEndpoint || mv.endpoint || DEFAULT_ENDPOINT);
     const timeoutMs = Math.max(10000, Number(mv.timeoutMs || cfg.visionTimeoutMs || 45000));
+    if (!visionRateAllow(root, mv.maxPerMin)) return next();
     const desc = [];
+    const handled = [];
+    const results = {};
     for (const ref of refs) {
-      const r = await describeImage(root, ref, { model, endpoint, timeoutMs });
+      const r = await withVisionLane(root, () => describeImage(root, ref, { model, endpoint, timeoutMs }));
+      handled.push(ref);
       if (r.ok && r.text) {
+        results[ref] = { ok: true, text: r.text };
         desc.push(r.text);
         ctx?.logger?.info?.(`[vision] 已识图（${r.cached ? '缓存' : r.ms + 'ms'}）：${r.text.slice(0, 40)}…`);
       } else {
+        results[ref] = { ok: false, error: String(r.error || '未识别') };
         ctx?.logger?.debug?.(`[vision] 没看成：${r.error}`);
       }
+    }
+    if (handled.length) {
+      try {
+        const state = ctx.state || (ctx.state = {});
+        const prevHandled = Array.isArray(state.visionHandled) ? state.visionHandled : [];
+        state.visionHandled = Array.from(new Set([...prevHandled, ...handled]));
+        state.visionResults = { ...(state.visionResults && typeof state.visionResults === 'object' ? state.visionResults : {}), ...results };
+        state.visionText = desc.join('；');
+        // 逐张记录结果：一条多图消息里一张成功一张失败时，不能把整条标成“都看过了”。
+        state.visionSeen = refs.every((ref) => results[ref] && results[ref].ok === true);
+      } catch { /* state 只读时忽略 */ }
     }
     if (desc.length) {
       const text = desc.join('；');
       const block = `[看见]${text}[/看见]`;
       try {
-        const state = ctx.state || (ctx.state = {});
-        state.visionText = text;
-        state.visionSeen = true;
-      } catch { /* state 只读时忽略 */ }
-      try {
         if (typeof ctx.rewrite === 'function') ctx.rewrite({ text: String(ctx.text || '') + '\n' + block });
         else ctx.text = String(ctx.text || '') + '\n' + block;
       } catch { /* 写回失败也不阻断后续 */ }
+    } else if (handled.length) {
+      // 一张都没看成（模型忙/超时/退避中）：明确“没看清”，别让模型瞎猜；后续由失败退避避免每次重试。
+      try {
+        if (typeof ctx.rewrite === 'function') ctx.rewrite({ text: String(ctx.text || '') + '\n[看见]图没看清，别编内容。[/看见]' });
+        else ctx.text = String(ctx.text || '') + '\n[看见]图没看清，别编内容。[/看见]';
+      } catch { /* ignore */ }
     }
   } catch (e) {
     ctx?.logger?.debug?.('[vision] 跳过：' + (e instanceof Error ? e.message : String(e)));

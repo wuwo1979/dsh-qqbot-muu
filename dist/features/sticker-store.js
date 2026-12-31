@@ -307,6 +307,7 @@ export class StickerStore {
                 return;
             this.dirty = false;
             try {
+                this.adoptExternalManual();
                 const payload = { version: 1, items: [...this.items.values()] };
                 writeFileSync(this.indexPath(), JSON.stringify(payload, null, 2), 'utf8');
             }
@@ -314,6 +315,30 @@ export class StickerStore {
                 this.logger?.warn?.(`[sticker-store] index save failed: ${err instanceof Error ? err.message : String(err)}`);
             }
         }, 500);
+    }
+    /**
+     * 2026-12-29：外部手工入口（扩展工具 sticker_tag、用户直接改 index.json）会写 tagsSource/manualTags 标记。
+     * 插件进程里的内存索引可能比磁盘旧 —— 落盘前把磁盘上的人工标签/描述合并进来，人工结果优先，自动补标不得覆盖。
+     */
+    adoptExternalManual() {
+        try {
+            if (!existsSync(this.indexPath())) return;
+            const data = JSON.parse(readFileSync(this.indexPath(), 'utf8'));
+            for (const ext of (data.items ?? [])) {
+                const it = this.items.get(ext.id);
+                if (!it) continue;
+                if (ext.tagsSource === 'manual' || ext.manualTags === true) {
+                    if (Array.isArray(ext.tags)) it.tags = ext.tags;
+                    it.tagsSource = 'manual';
+                }
+                if (ext.descSource === 'manual' || ext.manualDesc === true) {
+                    if (typeof ext.desc === 'string' && ext.desc.trim()) it.desc = ext.desc;
+                    it.descSource = 'manual';
+                    it.needsDescribe = false;
+                }
+            }
+        }
+        catch { /* index 不存在或正被其他入口写入：本轮不合并 */ }
     }
     /** 关闭时立即落盘（进程退出兜底） */
     flush() {
@@ -323,11 +348,28 @@ export class StickerStore {
         }
         if (!this.dirty)
             return;
+        this.persistNow();
+    }
+    /**
+     * 立即同步落盘并如实返回是否写成功（后台打标队列写回失败要退避重试，不能被 save() 的
+     * 500ms 防抖 + catch 吞掉，否则内存里看着成功、进程重启后标签全丢）。
+     */
+    persistNow() {
+        if (this.saveTimer) {
+            clearTimeout(this.saveTimer);
+            this.saveTimer = null;
+        }
         this.dirty = false;
         try {
+            this.adoptExternalManual();
             writeFileSync(this.indexPath(), JSON.stringify({ version: 1, items: [...this.items.values()] }, null, 2), 'utf8');
+            return true;
         }
-        catch { /* ignore */ }
+        catch (err) {
+            this.dirty = true;
+            this.logger?.warn?.(`[sticker-store] index persist failed: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
+        }
     }
     filePathOf(meta) {
         return join(this.dataDir, LAYER_DIRS[meta.layer], `${meta.id}.${meta.ext}`);
@@ -530,12 +572,19 @@ export class StickerStore {
             useCount: it.useCount,
         }));
     }
-    /** 更新一张图的标签与详细描述(tags/desc 传 undefined 表示不动该项; 自动去重) */
-    setDescTags(id, tags, desc) {
+    /**
+     * 更新一张图的标签与详细描述(tags/desc 传 undefined 表示不动该项; 自动去重)
+     * opts.source: 'manual'(默认，人工/工具显式写入) | 'auto'(后台视觉补标)。
+     * 人工写过的字段会打上 tagsSource/descSource='manual' 锁；auto 写不覆盖人工字段（返回时保持原值）。
+     */
+    setDescTags(id, tags, desc, opts = {}) {
         const it = this.items.get(id);
         if (!it)
             return false;
-        if (tags !== undefined) {
+        const source = opts && opts.source === 'auto' ? 'auto' : 'manual';
+        const tagsLocked = source === 'auto' && (it.tagsSource === 'manual' || it.manualTags === true);
+        const descLocked = source === 'auto' && (it.descSource === 'manual' || it.manualDesc === true);
+        if (tags !== undefined && !tagsLocked) {
             const seen = new Set();
             const cleaned = [];
             for (const t of tags) {
@@ -548,12 +597,14 @@ export class StickerStore {
                     break;
             }
             it.tags = cleaned;
+            if (source === 'manual') it.tagsSource = 'manual';
         }
-        if (desc !== undefined) {
+        if (desc !== undefined && !descLocked) {
             const d = (desc ?? '').trim();
             if (d) {
                 it.desc = d.slice(0, 300);
                 it.needsDescribe = false;
+                if (source === 'manual') it.descSource = 'manual';
             }
             else if (it.desc) {
                 it.desc = undefined;

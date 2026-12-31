@@ -63,7 +63,7 @@ async function biliStatus(root) {
  * [qqbot-mod] budget-guard 2026-10-27：总预算硬闸。
  * 账号总览是浮窗首屏，客户端 HTTP 超时 30s；网络坏时 douyin 重试链 + bili nav(15s fetch)
  * 可能拖到 50s+，客户端 abort 后只显示"读取失败：空返回"。
- * 这里给每个平台的核验 promise 限时，到点不再等，降级返回（抖音侧另有 last-status.json 缓存兑底）。
+ * 这里给每个平台的核验 promise 限时，到点不再等，降级返回（保留授权，不能沿用旧账号身份）。
  */
 function withBudget(p, ms, degrade) {
   return new Promise((resolve) => {
@@ -88,17 +88,20 @@ const OVERVIEW_TTL = 30000
 /** 所有平台一眼看全（面板「账号管理」首屏角标）。 */
 export async function overview(root, opts = {}) {
   const force = !!opts.force
-  const cached = __ovCache.get(root)
+  const generation = douyin.probeGeneration(root)
+  const previous = __ovCache.get(root)
+  const cached = previous?.generation === generation ? previous : null
   // 单飞不分 force 与否：并发请求一律合并（force 只绕 TTL，不绕单飞——否则连点两下刷新就是两次重算）
   if (cached && cached.promise) return cached.promise
   if (!force && cached && cached.data && Date.now() - cached.at < OVERVIEW_TTL) return cached.data
-  const entry = cached || { at: 0, data: null, promise: null }
+  const entry = cached || { generation, at: 0, data: null, promise: null }
   entry.promise = (async () => {
     const data = await __overviewCompute(root, opts)
+    if (generation !== douyin.probeGeneration(root)) return overview(root, opts)
     entry.data = data
     entry.at = Date.now()
     return data
-  })().finally(() => { entry.promise = null; __ovCache.set(root, entry) })
+  })().finally(() => { entry.promise = null })
   __ovCache.set(root, entry)
   return entry.promise
 }

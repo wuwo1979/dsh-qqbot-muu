@@ -198,6 +198,7 @@ export default {
     };
 
     if (action === 'list') {
+      db.jobs = db.jobs.filter(j => !j.work); // 目标由原发起人通过“查看目标”管理
       if (!db.jobs.length) return { ok: true, msg: '现在没有任何任务（.qqbot/timers.json 是空的）' };
       const now = Date.now();
       const rows = db.jobs.slice(-40).map((j) => {
@@ -452,7 +453,7 @@ export default {
 
     const id = String(args.id || '').trim();
     if (!id) return { ok: false, msg: '要指定 id（先用 action=list 看）' };
-    const i = db.jobs.findIndex((j) => String(j.id) === id);
+    const i = db.jobs.findIndex((j) => !j.work && String(j.id) === id);
     if (i < 0) return { ok: false, msg: `没有这个任务：${id}` };
 
     if (action === 'rm') {

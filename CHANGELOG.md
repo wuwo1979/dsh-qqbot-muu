@@ -1,5 +1,61 @@
 # 更新日志
 
+## 0.1.40 — 2026-12-31
+
+- 微信入站去重：推送原始消息与轮询历史用不同消息号描述同一条消息时，按会话、发送者、类型和正文在 30 秒窗口跨来源去重，先拦截再落库，避免同一句消息重复入库和二次回复；配套回归加入 scripts/selftest-wx-recovery.mjs。
+- 微信发送等待：插件等待 /wx/send 的时间从 15 秒延长到 60 秒，与桥接内部重试对齐，避免慢响应时过早放弃等待并遗留未确认；手机桥配置平板超时调到 20 秒；桥接 adb 调用统一带设备选择参数，避免多设备时唤醒错对象。
+- 发布说明：新增 docs/手机备机与多人独立部署说明.md，写明电脑正常时不依赖手机在线、故障接管时手机必须供电且 Termux/Tailscale 在线并在重启后解锁一次、平板微信辅助设备须独立供电常亮、多人部署不得复制 MuU 私有证书/账号/数据库；同步更新权威规范与 README 入口。
+- 本次维护在电脑端登记了 DSH NEXT 与 HA 守护的开机自启；真实电脑微信在线私聊与群 @ 验收通过，真实副机接管和离线保存沿用 2026-12-30 至 12-31 真机证据，仍以实际运行状态为准。
+
+## 未发布
+
+### 2026-12-30 · 0.1.39 本地稳定性补丁
+
+- QQ 单并发取消只重试一次，重查宿主空闲状态。未确认旧执行者停止时仍保留许可。限资源夹具与独立守护测试通过，完整 DSH 在 2 核 2 GB 下仍待实测。
+- 微信修正拒发后误记成功、轮询异常被吞、台账写入未确认即推进游标。桥重启仅补录能唯一对齐的历史。测试账号私聊已回读测试文字和本地语音，群聊和副机独立收信待验证。
+- 电脑 DSH 在辅助网络请求超时后退出。修复抖音适配器未等待 webid 异步结果的问题，隔离注入超时不再导致未处理拒绝，未执行真实评论或投稿测试。
+
+### 2026-12-30 · 0.1.39 候选，待独立复核
+
+- 第三轮候选接续修复（2026-12-30，未发布）：重新生成与源码一致的 `version-manifest.json`（`39b3ad2a986bde40`）；修复 `channel-tools.js` 从扩展库读取停用状态时缺失导出导致主入口加载失败；补强正常结束事件的无进展确认（保留错误结束与旧宿主兼容，防止旧 turn/end 释放新许可）；广播发送意图落盘后若进程在回执前退出转 unknown 待核对、不重发；恢复账本陈旧写入不再把未落盘结果当成功返回。对应隔离回归全部通过，仍待授权部署与真机验收。
+- 候选集成完成（`F:\qqbot-candidate-92a1`，内容清单构建 `39b3ad2a986bde40`，392 个文件；未发布）：P0-A 补显式过载/按请求者合并/逐意图交付台账；P0-B 补签名独立仲裁、双工确认暂停恢复、签名自动交还与主机恢复追平门；T1 抖音 114 项隔离加固；T4 渠道身份/迁移/卡片编辑；T5/T6 视觉缓存与加载隐私闸门。最终回归 P0、HA、T1、T4–T6、路由/资源/发版套件均通过；发版检查普通及临时提供私有名单后的 strict 均通过。只验证候选源码与隔离测试：生产目录未更新、安装副本未更新、运行进程未加载，未发布、未真机演练、未操作真实账号。详见[最终候选验收报告](docs/0.1.39候选版稳定性与故障接管-最终交付报告.md)。
+- 修复单并发取消、异步拒绝和排队合并，限制每会话积压及后台打标重试。CLI 识图按内容、模板和作用域复用。
+- 副机授权绑定账号、部署、节点和代次，增加心跳新鲜度、队列快照、收件处理结果和交还复核。电脑登录守护仅提供可选安装脚本。
+- 增加 QQ SDK、群管、广播、微信、小天才及评论写入前的业务权校验。已知微信账号分隔新会话和记忆，迁移前核验网关停机。
+- 抖音评论按目标子评论和账号去重，共享进程间写锁，保留待核对记录并限制分页。模拟回归通过，未操作真实账号。详见[操作手册](docs/抖音发布评论与封面-操作手册.md)与[故障复核](docs/单并发与副机故障复核.md)。
+
+- 跨渠道统一管理（2026-12-29 夜，仍 0.1.39，未发布、未重启 DSH 主进程）：QQBot 浮窗「记忆」页新增按平台/账号/对象类型/原始 ID 隔离的目录投影（联系人、群聊、现有会话、印象/事实、特别关心），后端新增 `channel-directory.mjs` 与 `channel-preferences.json`，外部渠道偏好不再混入 QQ `group-tiers.json`。微信接入：WCX `/api/contacts?type=groups` 群列表（实测 2 群）+ watch 群合并；桥接瞬时失败退避由 1 小时改为 30 秒，`/wx/health` `/wx/watch` 暴露 discovery 状态/群列表；微信插件写账号级快照，统一特别关心即时覆盖旧配置。修复 `person-link.mjs` 按同名跨平台合并（改为只认显式 ID/qqId）；同一数字 ID 在 QQ/XTC 并存时旧名单标 unknown 不猜；旧名单中可确认的小天才数字 ID 幂等迁移到 xtc 偏好（先备份、原画像和聊天不删）。XTC 插件补 `dispose` 释放定时器与目录快照。新增 `selftest-channel-directory.mjs` 12/12；既有渠道隔离 17/17；发版检查通过。独立守护已重启到新 PID；DSH 主进程仍为旧实例，浮窗新界面/插件新代码需重启 DSH 后生效。
+- 真实入口验收与修复（2026-12-29 夜，仍 0.1.39）：用户正常启动 DSH 后核对内容构建 `9efa623a84a24aac`（仓库/安装副本/清单一致，晚于部署早于宿主启动的 mtime；真实聊天写出 `general-json-1` 新格式内容哈希缓存与 `[vision] 已识图（27396ms）`，in 1368 / out 1588 / 1 次调用）。电脑 `ACTIVE/owner=pc/autoTakeover=false`，X21A `ready/standbyOnly=true/qq.enabled=false`（手机在热备用下不加载 QQ 插件，无法真实离线收信，属于架构边界）。修复两处已复现缺陷：`recovery.enabled=true` 但 `recovery.command` 为空时过去会消耗一次尝试预算并写失败冷却 → 现 `recoveryTick` 先返回 `unconfigured` 不建账本；`haStatus.recoveryCoord` 的 `enabled` 过去对未配置环境也为 true → 现为「账本未停止且 configured」，新增 `ledgerEnabled`，`configured` 要求非空命令，`assistEnabled` 还要求账本未停止且有命令。新增 `scripts/selftest-ha-recovery-proc.mjs`（真子进程/真心跳/真命令，6/6）；`selftest-ha-recovery.mjs` 21/21、`selftest-ha-assist-mtls.mjs` 与 `selftest-dsh-ha.mjs` 通过。未配置/未授权真实恢复、协助、camera、离线 QQ 收信与受控视觉多场景，详见[真实入口验收报告](docs/真实入口验收-2026-12-29.md)。运行中守护/DSH 未重启，修复的新模块下次重启加载。
+
+- 守护增加单实例和按实例退出。桌面和 X21A 已更新，主机业务未启动。识图与打标并发冷缓存复用、分数据根隔离、禁止模型请求自动重定向、手动补标保留人工编辑。视觉回归 19 项通过，本地单图样本 3047 → 1528 Token。
+
+- 主副机协助恢复增加副机请求端、电脑本地证据复核、限时授权和维护停止开关。默认关闭，不改变正式业务权。
+
+- 表情包/识图低 Token 链路（2026-12-29 晚，工作树，未发布）：修复新图收藏时「新图自动打标 + 无标签补打」双触发导致的一次下载两次视觉调用；`vision.mjs` 视觉缓存改为**内容 sha256** + 模型 + 提示词版本 + 分析类型 + 隐私范围，同图换路径/URL 仍命中、同路径等长换内容不再误命中；聊天识图与自动打标共用一次「通用分析」JSON（desc+tags），谁先分析另一个零调用复用；同 key 并发单任务、失败退避（1min→6h，连续 6 次锁定 7 天）；新增 `sticker-tag-queue` 后台唯一打标队列（并发 1、id 去重、失败退避、热重载不重复、dispose 作废），收藏/历史回填都走它；`StickerStore` 增加人工标签锁（`tagsSource/descSource='manual'`），自动补标不覆盖人工标签，落盘前合并扩展侧手工写入；`00-vision`/`ac-image-see` 改为逐张 `visionHandled/visionResults`（一张成功一张失败不再误判整条已识别）；`inbound.js` 首图预检只下载/哈希一次并在评分段复用；`sticker_stats/sticker_untagged/sticker_tag` 工具说明不再鼓励主模型主动逐张维护；视觉端点仅本地/局域网/Tailscale 自动发送，公网需显式授权、失败不回退云端。新增 `scripts/selftest-sticker-vision-cache.mjs`（17/17，假 Ollama）与 `scripts/sticker-vision-bench.mjs`：同一张真实图 qwen3-vl:8b 旧链路 2 次调用/2935 tok/16.4s → 新链路 1 次/1555 tok/5.1s，再遇同图 0 次。详见[表情包识图与省Token](docs/表情包识图与省Token.md)。
+- 主副机恢复执行权与互助恢复（2026-12-29 晚，默认关闭，守护已重载）：新增 `dist/features/ha-recovery.js`（持久账本 + 跨进程互斥 + fencing/租约 + 同故障/同请求去重 + 30 分钟 3 次预算与失败冷却 + `stoppedByUser` 用户停止保护 + 真实就绪判定：新鲜网关心跳且在线才算，PID 不算）；`scripts/ha-recovery-runtime.mjs` 接入 `dsh-ha-service`：仅 `ha.json` 的 `recovery.enabled=true` 且配置本机命令时，确认网关异常后才执行本机恢复，无心跳证据/暂停/非 owner 时不动；新增 `scripts/dsh-ha-assist.mjs` 受控备用入口（独立进程、mTLS + 证书指纹 + 身份/授权/动作白名单，只能用本机预置的 `restart-business`/`restart-guardian` 命令，与本地守护共用账本）；`haStatus.recoveryCoord` 展示恢复进度/最近异常。新增 `scripts/selftest-ha-recovery.mjs`（20/20 隔离通过）。边界：手机侧已部署、隔离 mTLS 已通过、真实协助重启未实机验证、现网 `recovery.enabled=false`。详见[协同模块手册](docs/主副机协同模块.md)。
+
+- 协同模块 v1 新增分端代码清单与本地桌面覆盖部署入口。MuU 两端已部署，保留原插件版本，未发布。
+
+- 主副机模块新增节点状态列表、手机控制台票据授权与 SSE、相机异步结果、默认关闭的 QQ 私聊拍照快捷指令与 JPEG 直传、按账号保存与恢复 QQ 入站消息。修复双向确认游标混用、无期限租约、合并失败仍推进游标和模型凭据误报摄像头状态。详见[配置与验证边界](docs/主副机协同模块.md)。
+
+- 首页一键操作与全链落地（2026-12-29 17:30）：DSH 设置首页新增「MuU 主副机管理卡」一键按钮（刷新状态、立即同步、启停守护、恢复电脑主机、暂停/恢复业务、重连 QQ、手机拍照、隔离演练），浮窗新增「🛡 主副机」页签同源操作；新增受控后端 `/api/qqbot-settings/ha/action` 与隔离回归 `scripts/selftest-ha-home-actions.mjs`。修复正式账号 AppID 误用 mock、向量 BLOB 不能绑定、手机 `/history` 未交接时无 account 三个联调 bug。手机 X21A Termux 服务已更新重启（PID 17837），`/duplex` 与双向业务增量、回执对账实测通过；桌面 DSH 与全部 11 个插件副本已同步重启，实时心跳生效，主副机守护已运行。仍未验证真实断电自动接管/交还与平板仲裁。
+- 主副机架构纠偏（2026-12-29 晚）：电脑恒为主服务器、X21A 恒为备用机、TB132FU 可选辅助，约束写入 `AGENTS.md`，新增唯一权威架构规范 `docs/DSH主副机架构权威规范.md`。电脑正式 QQ 已恢复（`bot-status.json=ready`、手机 `qq.enabled=false`、`.dsh-pair-required` 已释放）；移除「手机常驻业务主机」路径，`guardPair` 不再承认无有效租约的 `x21a-exclusive`，`X21A-takeover.cmd` 需明确释放凭证与有限租约。新增 `dist/features/ha-authority.js` 状态机与发送闸门（接入 bootstrap 全部 QQ 发送入口）、5s 网关实时心跳、持久全双工日志 `scripts/dsh-duplex-core.mjs`、电脑侧守护 `scripts/dsh-ha.mjs`/`dsh-ha-service.mjs`、真实业务增量合并 `scripts/dsh-business-merge.mjs`、手机 `/duplex` `/business-delta` `/business-apply` `/renew` 接口（待部署到手机）、设置页主副机管理卡与 `/api/qqbot-settings/ha-status`（修复「QQ 未知」）、统一管理入口 `DSH主副机管理.cmd` 与凭据用途索引 `secrets/CREDENTIALS-INDEX.md`。隔离演练 `scripts/selftest-dsh-ha.mjs`、`selftest-x21a-return.mjs`、`selftest-dsh-pair.mjs` 通过；真实断电恢复、平板仲裁与手机端新服务联调尚未执行。
+- X21A 正式 QQ 交接（2026-12-29 下午）已在实机收到 ready，电脑同数据目录保持待机。新增交接与归档脚本，隔离测试覆盖 450 条历史、分页和重复恢复。平板微信桥可达。电脑抖音投稿专窗与评论授权确认同一账号，未进行写操作。（历史记录；上述手机常驻交接方案已按权威规范撤销）
+
+- X21A 已在 Termux 私有目录部署 178.8 MiB 备用快照。修复 Android 会话文件锁与硬链接兼容问题，实机独立 DSH 对话通过。新增 X21A.cmd 无线检查及开机只读对账。隔离测试覆盖 41 条回执、断线追平和交接，该轮验收时正式 QQ 仍由电脑收发。
+
+- 文档整理与冗余清理（2026-12-29）：`docs/手机备用主机方案与摄像头调用.md` 定为手机备用主机唯一现行文档（补充文档分工与清理后状态）；`docs/MuU-X21A部署.md` 重排为“部署步骤 + 2026-12-29 历史记录”，删除与现行文档重复的段落并修正过时表述（未装 Termux/重启不自启等）；`docs/README.md`、`docs/专题索引.md`、根 `README.md` 入口统一指向现行文档；过时的 `主机与手机协同提示词.md`、`主机与手机协同规划包.zip` 移入 `docs/_archive/2026-12-29-obsolete/`。清理本次会话产生的临时文件：主机 `tmp/x21a-apk`（约 134 MB 安装包与脚本）、`tmp/ui*.xml`、旧拍照样张；手机 `/sdcard/Download` 过渡副本（约 280 MB）与旧 `/data/local/tmp/muu-pair-v1`（约 267 MB）。手机服务仍经 Tailscale 返回 `phase:ready`/`verified:true`。
+- 手机 X21A 摄像头（R6 通过，Termux 自启模式）：在手机 Termux 内安装 `termux-api` 0.60.1（`termux-camera-photo`，来自 `mirrors.nju.edu.cn/termux/apt/termux-main`），Termux:API App 0.53.0 已授权 `CAMERA`。`x21a-service.mjs` 的 Termux 拍照分支启用：`termux-camera-photo -c 0 ~/muu/camera/x21a-<时间戳>.jpg`，写入稳定后回传。实测主机 `node scripts/x21a.mjs camera` 返回 `ok:true`，保存 4224×5632 JPEG 3,741,054 字节；手机本机控制台 `POST /api/camera` 返回 `ok:true`、`GET /api/photo` 返回 200（3,773,796 字节）。无需亮屏或解锁。文档 `docs/手机备用主机方案与摄像头调用.md` 的 R6 状态、4.2/4.3 与剩余项已同步；仍未完成 R2/R7 真实 QQ 业务与账号上手机。
+- 手机 X21A 备用主机 Termux 自启（R5 通过）：手机上安装 Termux 0.118.3、Termux:Boot 0.8.1、Termux:API（清华 F-Droid 镜像，哈希与索引一致）；运行栈 223 MB 从 `/data/local/tmp/muu-pair-v1` 迁到 Termux 私有目录 `~/muu`，重建 501 个符号链接；`~/.termux/boot/90-x21a-start.sh` → `start.sh` → `x21a-phone-keeper.sh` → `x21a-service.mjs` → DSH Web。vivo 自启动白名单（i管家）加入 Tailscale、Termux、Termux:Boot 后，`adb reboot` 实测系统开机广播自动拉起全部进程（锁屏阶段已启动），解锁后 Tailscale 在线，`status` 为 `phase:ready`、`check` 为 `verified:true`。`x21a-service.mjs` 适配 Termux 应用身份：`/open` 改为 best-effort 唤醒 + `am start` 打开手机 Chrome 控制台（已实测）；拍照在 Termux 模式改走 `termux-camera-photo` 分支（客户端未装前返回 `camera-unavailable-in-termux`，USB shell 模式拍照仍有效）；已写 `always_on_vpn_app=com.tailscale.ipn`。文档 `docs/手机备用主机方案与摄像头调用.md` 更新 R1–R8 状态、人工解锁流程（重启后需本人上滑输入锁屏密码一次，vivo 安全键盘不接受 ADB 注入）、证据与缺口。仍未完成：R2/R7 真实 QQ 业务与账号上手机。
+- 手机 X21A 从“后台空跑”补到可见可用：新增 [手机备用主机方案与摄像头调用](docs/手机备用主机方案与摄像头调用.md)（目标 R1–R8、现状对照、架构、调用与验收）。`scripts/x21a-service.mjs` 增加手机本机控制台 `127.0.0.1:18447`（状态、打开备用对话、重检、启停 DSH Web、拍照、最新照片），mTLS 增加 `/camera`、`/open-web`，`/open` 改为打开控制台；新增手机端守护 `scripts/x21a-phone-keeper.sh`（服务退出 3 秒后重启）。`scripts/x21a.mjs` 增加 `camera`（经 Tailscale 拍照并保存到 `data/x21a-camera/`）与 `web`。修复拍照轮询读到未写完文件（改为大小稳定两次后再读）。实测手机服务 `ready`/`verified:true`、控制台截图正常、杀进程后约 6 秒自动恢复、拍照回传 1,721,318 字节 JPEG 与手机原文件一致。仍未完成：手机重启自启（需 Termux:Boot）、真实 QQ 业务数据与账号上手机、真实发信权交接。
+- X21A 连接与弹窗复发修复：vivo X21A 的自动播放默认项仍为 `MSWPDShellNamespaceHandler`，手机重新枚举时继续弹出资源管理器；新增长期守护脚本 `scripts/x21a-autoplay-guard.ps1`，把每台 X21A 容器的默认选择与用户选择两处都设为不执行操作并尝试关闭非卷设备自动播放，`x21a-usb.mjs`/`x21a.mjs` 运行时自动调用。`x21a-usb.mjs serve` 改为自动恢复的常驻循环：USB 掉线或手机端进程被杀后自动重建 `adb reverse` 并重新拉起手机端同步，`status` 增加 `reverse` 字段。实测 3 条事件双向追平，模拟 adb server 重建与手机端进程被杀均自动恢复，停止后无残留；真实重插线仍需人工确认弹窗消失。
+- X21A 主副机 USB 稳定性：修复 adb-broker 在平板离线时反复 `reconnect`/`kill-server` 导致 X21A USB 会话断开和 Windows 自动播放反复弹出资源管理器的问题；改为按设备冷却恢复、在线设备存在时不重建 adb server，微信桥不再重复兜底调用 adb，并将 vivo X21A 的自动播放处理设为不执行操作。更换数据线后真机重连验证：设备在线跨过 broker 30 秒轮询保持连接（adb server PID 不变、资源管理器窗口 0），两端配对状态均为 22/22/22；随后真机交接演练通过（22→42→44、epoch 2→4、4.9 秒、手机 RSS 约 48 MiB），QQ 插件待机拦截通过。
+- X21A 手机独立 DSH Web：修复手机 profile 的 `patchReload: live` 触发 HMR 缺少 `--expose-internals` 导致启动崩溃和 404 的问题；`x21a-web-check.mjs`、`x21a-service.mjs` 启动前自动将手机 profile 设为 `startup`。`web-check` 真机通过（HTTP 200、会话、HTML 与主脚本，约 10.7 秒，峰值采样约 348 MiB）；`x21a-service.mjs` 已在手机后台部署并通过 Tailscale 验证 `phase:ready`、`verified:true`，锁屏 15 秒与 `adb kill-server` 断 USB 后服务仍正常。当前为空测试 profile，真实 QQ 接班和生产数据同步尚未启用。
+- MuU 新增双端证书配对、WSS 事件同步、断线追平、QQ 网关启动检查、停机交接和 X21A USB 部署脚本。X21A 已部署 USB 隔离验证环境，真机双向收发、断线补传和模拟交接通过。尚未接入生产，星星仅保留说明。
+- 配对模式的本地文本委派检查回环地址、拒绝重定向，校验 JSON 输出，扣除冷启已用时长。
+- 评论自检修复代理隧道接入，按授权代次合并和刷新，限制等待时间。重复保存同一 Cookie 不再重复备份。电脑 Node 真实只读核验成功，未执行账号写操作。原故障未复现，评论和发布写链仅做隔离回归。
+- v0.1.39 保持版本号。QQBOT_UPDATE_MODE 支持 auto、developer、production。自动识别源码及本地 file 依赖的开发副本，保留构建差异，开发模式同版本只提示代码变化。实际版本不同仍提示重启。
+
 ## 0.1.39 — 2026-12-28
 
 - **会话切换**：修复旧上下文残留、同一会话并发打开重复创建实例、旧会话未完成的工具调用干扰新会话卡死检测。连续换档释放旧句柄、缓存和定时器，不保留空占位；创建失败不发布空记录，切换写盘失败保留旧会话。隔离验证同一会话并发打开 8 次只创建一个句柄、连续换档 50 次通过，旧聊天存档仍保留。
@@ -672,3 +728,10 @@
 
 ## 0.1.6 — 2026-11-13
 - 多通道（QQ / 微信 / 小天才）积压消息补回；端口自愈（桥接写 `.port`，插件读取）；任务管理支持「时间窗 OR 事件」。
+
+## 2026-12-30 · 0.1.39 第三轮修复（候选，未发布）
+
+- 修复 P0-A1~A5：独立请求分别派发/完整交付、回合许可代次绑定、溢出换档转交、无空闲能力宿主拒绝受理。
+- 修复 T2/T3/P0-B 九项主副机缺陷与 D1/T5-1/T5-2/T6-1 四项部署/视觉/取消/停用缺陷。
+- 292 条固定回归：263 ok / 25 明确过载 / 1 注入拒绝 / 3 注入错误，单并发峰值 1。
+- 报告：docs/releases/2026-12-30-0.1.39第三轮修复验收.md（已生成）。

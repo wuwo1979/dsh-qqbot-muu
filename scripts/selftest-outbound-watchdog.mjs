@@ -118,6 +118,74 @@ try {
       check('下一回合若真卡住仍会被取消（旧工具不永久豁免）', f.cancelled === 1, `cancelled=${f.cancelled}`);
     } finally { h.dispose(); }
   }
+  // 6) 取消不确认时不能释放许可：持久化隔离在途项，只有独立恢复确认旧执行者停止后才继续队列
+  {
+    const rb = await import(pathToFileURL(join(REPO, 'dist', 'features', 'resource-budget.js')).href);
+    rb.setResourceGuardEnabled(true, 1);
+    process.env.QQBOT_CANCEL_BUDGET_MS = '80';
+    const sym = Symbol.for('qqbot.turn-recovery.v1');
+    let stopRecovery;
+    let captured;
+    globalThis[sym] = (info) => new Promise((resolve) => { stopRecovery = resolve; captured = info; });
+    try {
+      const f = fixture(5000);
+      let cancelled = 0;
+      f.record.agent = {
+        followup() {},
+        cancel() { cancelled += 1; return Promise.reject(new Error('fixture cancel rejected')); },
+        whenIdle() { return false; },
+      };
+      const lease = await rb.reserveTurn(f.record, f.record.agent);
+      rb.submitTurn(lease, {});
+      const next = { sessionKey: 'group:next-after-stall', agent: { followup() {} } };
+      const waiting = rb.reserveTurn(next, next.agent, true);
+      const h = make(f);
+      try {
+        for (let i = 0; i < 40 && !captured; i++) await sleep(25);
+        check('取消失败且持续无响应会进入隔离恢复', !!captured && cancelled >= 1 && captured.reason === 'cancel-rejected', `cancelled=${cancelled} reason=${captured && captured.reason}`);
+        check('隔离期间保留唯一许可且后续请求仍排队', rb.loadState().active === 1 && rb.loadState().waiting === 1, JSON.stringify(rb.loadState()));
+        stopRecovery({ stopped: true });
+        const got = await Promise.race([waiting, sleep(250).then(() => null)]);
+        check('确认旧执行者停止后才推进后续队列且峰值仍为 1', !!got && rb.loadState().active === 1, JSON.stringify(rb.loadState()));
+        if (got) rb.releaseTurn(next, got);
+      } finally { delete globalThis[sym]; delete process.env.QQBOT_CANCEL_BUDGET_MS; h.dispose(); }
+    } finally {
+      if (globalThis[sym] === undefined) { /* already removed */ }
+    }
+  }
+  {
+    const f=fixture(5000);
+    f.record.agent.cancel=()=>Promise.reject(Error('legacy cancellation rejected'));
+    const h=make(f);
+    try {
+      await sleep(120);
+      check('旧回合无许可时异步取消拒绝不导致进程退出', !f.record.turnActive);
+    } finally { h.dispose(); }
+  }
+  // 第一次取消拒绝，第二次结束但宿主不再发 turn/end。不能等 30 秒通用探针。
+  {
+    const rb = await import('../dist/features/resource-budget.js');
+    const f = fixture(5000);
+    let attempts = 0, recovery = 0;
+    const sym = Symbol.for('qqbot.turn-recovery.v1');
+    globalThis[sym] = () => { recovery++; return {queued:false}; };
+    process.env.QQBOT_CANCEL_BUDGET_MS = '120';
+    f.record.agent = {
+      followup() {},
+      cancel() { if (++attempts === 1) return Promise.reject(Error('first cancel rejected')); },
+      whenIdle() { return attempts === 2; },
+    };
+    const lease = await rb.reserveTurn(f.record, f.record.agent);
+    rb.submitTurn(lease, {});
+    const next = {agent:{followup(){}}};
+    const waiting = rb.reserveTurn(next,next.agent,true);
+    const h = make(f);
+    try {
+      const got = await Promise.race([waiting, sleep(800).then(()=>null)]);
+      check('二次取消确认空闲后继续，不重复取消或重启', !!got && attempts===2 && !recovery && rb.loadState().active===1);
+      if (got) rb.releaseTurn(next,got);
+    } finally { delete globalThis[sym]; delete process.env.QQBOT_CANCEL_BUDGET_MS; h.dispose(); }
+  }
 } catch (e) {
   check('夹具异常：' + (e && e.message ? e.message : String(e)), false);
 } finally {

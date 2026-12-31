@@ -1,79 +1,337 @@
 /**
- * vision.mjs — 让她真的看得见图。
+ * vision.mjs — 图片统一分析 + 内容哈希缓存 + 并发去重 + 失败退避
  *
- * 背景（2026-11-02 主人报「图片识别不了」）：
- *   宿主会把她收到的图片塞进 ctx.message.attachments（每项 { contentType:'image/*', url }），
- *   但 url 只是"透传"给多模态模型用的 —— 我们跑的是纯文本模型，于是她看到的永远是字面量 `[图片]`。
- *   本模块补上这一环：把图交给**本机 ollama 的视觉模型**（qwen2.5vl:3b，已在本机 3.2GB），
- *   拿一句"图里有什么 + 图里的字"回来，再拼进这轮上下文。
+ * 2026-12-29 收敛（低 Token/低本地算力）：
+ *   - 缓存键 = 图片**字节内容 sha256** + 模型 + 提示词版本 + 分析类型 + 隐私范围。
+ *     同一张图换 URL / 文件路径仍然命中；同路径等长替换内容不会误命中旧描述。
+ *   - 一次“通用分析”同时产出简述与可复用标签（JSON），表情包自动打标（dist/features/sticker-tagger.js）
+ *     与聊天识图共用同一条缓存记录：谁先分析，另一个直接复用，不再各自调一次视觉模型。
+ *     两侧必须保持同一份 prompt / key 规则（本文件是规范，sticker-tagger.js 镜像实现，测试校验一致）。
+ *   - 同一 key 并发只发一个模型请求；失败（超时/空回复/HTTP 错）写失败记录并退避，避免每看到一次就重算。
+ *   - 端点边界：只有回环/局域网/Tailscale 等本地地址才自动发送图片；公网视觉端点必须显式授权
+ *     （QQBOT_VISION_ALLOW_REMOTE=1 或调用方 allowRemote），且绝不因本地失败自动回退到云端模型。
  *
- * 设计取舍：
- *   - 只用本地模型：不花云 token、不外传图片（这机器上图片常常是隐私截图）。
- *   - 结果按 ref 的 sha1 缓存 30 天：同一张图（表情包、反复发的截图）不重复推理，10s→0ms。
- *   - 失败一律静默降级成 ''：看图是加分项，绝不能因为它挂掉整轮对话。
+ * 结果文件（都在 <dataRoot>/.qqbot/vision-cache/）：
+ *   a-<key>.json  成功分析 {text, tags, usage, model, promptRev, scope, contentHash, ts}
+ *   f-<key>.json  失败退避 {attempts, nextRetryAt, error, lastAt}
+ * 旧版按 ref+字节长度做的缓存自然失效（换用新文件名），不会继续拿错描述。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { isIP } from 'node:net';
+import { resolve, join } from 'node:path';
 
 const DEFAULT_MODEL = 'qwen3-vl:8b';
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:11434';
 const MAX_BYTES = 8 * 1024 * 1024;
 const CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
-// 2026-12-17 实测（qwen3-vl:8b，同一张图反复跑，记下 think 段长度与耗时）：
-//   · ollama show 出来的模板只有 `{{ .Prompt }}`，**没有 enable_thinking** —— 思考关不掉，
-//     think:false 发过去等于没发。所以唯一的旋钮就是 num_predict 给够。
-//   · think 段长度波动极大，同一张图同一个 prompt 实测出现过 265 / 581 / 1922 三种。
-//     num_predict=600 或 1200 都在这条波动线下面 → 大约每几次就有一次「think 吃光预算、content 为空」，
-//     而且**不报错**，只得到一句空描述（她那边表现成「收到一张图」）。
-//   · 给 4096 + 下面这版短 prompt：连跑 6 次 0 空、think 265~370、耗时 2.8~4.0s。
-//   ⚠️ 别再往下调 num_predict，也别指望「不要思考，直接回答」压得住（实测反而让 think 变长）。
-const PROMPT =
-  '不要思考，直接回答。用两三句话说清图里的主体是什么、长相穿着、在做什么、什么风格；图上有文字就抄出来。';
+const CACHE_DIR_NAME = 'vision-cache';
+const CACHE_SCHEMA = 'vision-analysis-v4';
+const ANALYSIS_KIND = 'general';
+// 提示词/解析规则换代只改这里（同时改 sticker-tagger.js 的镜像常量；测试会校验两边一致）。
+export const VISION_PROMPT_REV = 'general-json-1';
+export const VISION_PROMPT = '不要思考，直接输出 JSON。用简体中文看这张图，只输出一个 JSON 对象，不要 markdown、不要解释：{"desc":"两三句话说清图里的主体是什么、长相穿着、在做什么、什么风格；图上有文字就抄出来","tags":["3-6 个中文短标签，从内容、情绪、用途概括，适合表情包检索；没有就留空数组"]}';
 const NUM_PREDICT = 4096;
-// 2026-11-07：默认 4k 上下文装不下聊天截图（ollama 报 400「exceeds the available context size」），
-// 以前吞成静默失败 → 她只说「收到一张图」。这里放大到 8k，仍超则再升到 16k 重试一次。
+// 2026-12-17 实测：qwen3-vl 的 ollama 模板关不掉思考，num_predict 给足才稳定出正文。
+// 2026-11-07：默认 4k 上下文装不下聊天截图，放大到 8k，仍超再升到 16k 重试一次。
 const CTX_TOKENS = 8192;
 const CTX_TOKENS_MAX = 16384;
+// 失败退避：1 分钟 → 5 分钟 → 15 分钟 → 1 小时 → 6 小时；连续失败 6 次后按 7 天处理，需要人工 force 刷新。
+const FAILURE_RETRY_MS = [60_000, 300_000, 900_000, 3_600_000, 6 * 3_600_000, 6 * 3_600_000];
+const FAILURE_LOCKOUT_MS = 7 * 24 * 3_600_000;
+const MAX_FAILURE_ATTEMPTS = 6;
 
 function cacheDir(dataRoot) {
-  const d = join(String(dataRoot || '.'), '.qqbot', 'vision-cache');
-  try { mkdirSync(d, { recursive: true }); } catch { /* 建不出来就用内存态（下面直接跳过缓存） */ }
+  const base = String(dataRoot || '').trim();
+  if (!base) return '';
+  const d = join(base, '.qqbot', CACHE_DIR_NAME);
+  try { mkdirSync(d, { recursive: true }); } catch { /* 建不出来就跳过缓存，不影响识图 */ }
   return d;
 }
 
-function cacheKey(ref, bytes, model = '', prompt = '') {
-  const h = createHash('sha1');
-  h.update('v3:'); // 提示词/模型换代时让旧缓存自然失效，避免继续用旧语言/旧质量的描述
-  // ⚠️ 2026-12-17：以前这里写死 'v3:' 就完事，结果改了 PROMPT、换了模型，key 不变 →
-  //    12/16 那批「只抄了招牌文字」「qwen2.5vl:3b 的旧描述」会一直命中到 30 天过期。
-  //    现在把 model + prompt 一起算进 key：改哪个都自动换代，不用手工改版本号。
-  h.update(String(model));
-  h.update(':');
-  h.update(createHash('sha1').update(String(prompt)).digest('hex').slice(0, 8));
-  h.update(':');
-  h.update(String(ref).slice(0, 200));
-  h.update(':');
-  h.update(String(bytes?.length || 0));
-  return h.digest('hex').slice(0, 20);
+function sha256Hex(input) {
+  return createHash('sha256').update(input).digest('hex');
 }
 
-function readCache(dataRoot, key, now = Date.now()) {
+export function contentHashOf(bytes) {
+  return sha256Hex(bytes);
+}
+
+/**
+ * 与 dist/features/sticker-tagger.js 的 analysisCacheKey 必须一致。
+ * endpoint 也纳入键：同一个模型名换到另一台/另一个视觉端点，结果不能互相冒充缓存。
+ */
+export function analysisCacheKey({ model, promptRev = VISION_PROMPT_REV, scope = 'local', contentHash, endpoint = '' }) {
+  return sha256Hex([CACHE_SCHEMA, ANALYSIS_KIND, String(model), String(promptRev), String(scope), String(endpoint || ''), String(contentHash)].join('|'));
+}
+
+/**
+ * 模型偶尔会以 HTTP 200 返回"抱歉，我无法识别这张图片"之类拒绝文本。
+ * 这类文本不是识图结果，绝不能写进 30 天成功缓存；否则同一张图会被永久钉在拒绝描述上。
+ */
+export function isVisionRefusal(text) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return false;
+  const s = raw.replace(/\s+/g, '');
+  if (s.length > 200) return false;
+  const zhHead = /^(?:很)?(?:抱歉|对不起|不好意思|遗憾)[，,。.!！:：\s]*(?:我)?(?:暂时)?(?:无法|不能|没法|看不到|看不清|不能查看|无法查看|无法识别|无法回答|无法处理|无法分析|不便)/;
+  const zhUnable = /^(?:我)?(?:暂时)?(?:无法|不能|没法)(?:查看|识别|看到|看清|读取|分析|处理|回答|理解).{0,24}(?:图片|图像|照片|画面|内容|请求|任务)/;
+  const zhIdentity = /^(?:作为(?:一个)?(?:AI|人工智能|语言模型|视觉模型)|我只是(?:一个)?(?:AI|人工智能|语言模型))/i;
+  const enHead = /^(?:i'?m sorry|i am sorry|sorry[,.!\s]|i (?:can(?:'t|not)|cannot|am unable|'m unable)|unable to (?:view|see|identify|analyze|process|help|assist)|as an ai\b|i don'?t (?:see|have the ability))/i;
+  const enTarget = /\b(?:cannot|can'?t|unable to|not able to)\b.{0,60}\b(?:image|picture|photo|content|request|assist|help|identify|analyze|view|see)\b/i;
+  return zhHead.test(s) || zhUnable.test(s) || zhIdentity.test(s) || enHead.test(raw) || enTarget.test(raw);
+}
+
+function successPath(dataRoot, key) { const d = cacheDir(dataRoot); return d ? join(d, `a-${key}.json`) : ''; }
+function failurePath(dataRoot, key) { const d = cacheDir(dataRoot); return d ? join(d, `f-${key}.json`) : ''; }
+
+function writeJsonAtomic(path, obj) {
+  if (!path) return;
+  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   try {
-    const p = join(cacheDir(dataRoot), key + '.json');
-    if (!existsSync(p)) return '';
+    writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+    renameSync(tmp, path);
+  } catch {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+export function readAnalysisEntry(dataRoot, key, now = Date.now()) {
+  const p = successPath(dataRoot, key);
+  if (!p) return null;
+  try {
+    if (!existsSync(p)) return null;
     const j = JSON.parse(readFileSync(p, 'utf8'));
-    if (!j || typeof j.text !== 'string') return '';
-    if (now - Number(j.ts || 0) > CACHE_TTL_MS) return '';
-    return j.text;
-  } catch { return ''; }
+    if (!j || j.v !== 4 || j.key !== key || typeof j.text !== 'string' || !j.text.trim()) return null;
+    if (now - Number(j.ts || 0) > CACHE_TTL_MS) return null;
+    return j;
+  } catch { return null; }
 }
 
-function writeCache(dataRoot, key, text, extra = {}) {
+export function readAnalysisFailure(dataRoot, key) {
+  const p = failurePath(dataRoot, key);
+  if (!p) return null;
   try {
-    writeFileSync(join(cacheDir(dataRoot), key + '.json'),
-      JSON.stringify({ ts: Date.now(), text, ...extra }), 'utf8');
-  } catch { /* 缓存写不进去不影响出结果 */ }
+    if (!existsSync(p)) return null;
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    return j && typeof j === 'object' ? j : null;
+  } catch { return null; }
+}
+
+function clearFailure(dataRoot, key) {
+  const p = failurePath(dataRoot, key);
+  if (!p) return;
+  try { unlinkSync(p); } catch { /* ignore */ }
+}
+
+function recordFailure(dataRoot, key, error, at, extra = {}) {
+  const prev = readAnalysisFailure(dataRoot, key);
+  let attempts = Math.min(MAX_FAILURE_ATTEMPTS, (Number(prev?.attempts) || 0) + 1);
+  // 距上次失败已超过一天：视作新一轮，不把旧的失败次数永远算在头上
+  if (prev && at - Number(prev.lastAt || 0) > 24 * 3600_000) attempts = 1;
+  const delay = attempts >= MAX_FAILURE_ATTEMPTS ? FAILURE_LOCKOUT_MS : FAILURE_RETRY_MS[Math.max(0, attempts - 1)];
+  const rec = {
+    v: 4, key, attempts, error: String(error || '识图失败').slice(0, 240),
+    lastAt: at, nextRetryAt: at + delay, ...extra,
+  };
+  writeJsonAtomic(failurePath(dataRoot, key), rec);
+  return rec;
+}
+
+/** 本地端点判断：回环 / RFC1918 / CGNAT(Tailscale) / ULA / link-local / localhost。 */
+export function isLocalVisionEndpoint(endpoint) {
+  try {
+    const u = new URL(String(endpoint || ''));
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host) return false;
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+    const family = isIP(host);
+    if (family === 4) {
+      const [a, b] = host.split('.').map(Number);
+      if (a === 127 || a === 10) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale 100.64.0.0/10
+      return false;
+    }
+    if (family === 6) {
+      const h = host.split('%')[0];
+      if (h === '::1') return true;
+      if (/^fe[89ab]/i.test(h)) return true;
+      if (/^f[cd]/i.test(h)) return true;
+      if (/^::ffff:(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/i.test(h)) return true;
+      return false;
+    }
+    return false;
+  } catch { return false; }
+}
+
+function remoteAllowed(opts = {}) {
+  return opts.allowRemote === true || process.env.QQBOT_VISION_ALLOW_REMOTE === '1';
+}
+
+/** 去掉思考段/```json 围栏后解析统一分析结果。解析失败时整段文本当描述（tags 为空）。 */
+export function parseAnalysis(raw) {
+  let text = String(raw || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<\/?think>/gi, '')
+    .trim();
+  if (!text) return { desc: '', tags: [] };
+  let obj = null;
+  const candidates = [text];
+  const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fence) candidates.push(fence[1].trim());
+  const i = text.indexOf('{'), k = text.lastIndexOf('}');
+  if (i >= 0 && k > i) candidates.push(text.slice(i, k + 1));
+  for (const c of candidates) {
+    try { const o = JSON.parse(c); if (o && typeof o === 'object' && !Array.isArray(o)) { obj = o; break; } } catch { /* next */ }
+  }
+  const cleanTags = (arr) => {
+    const out = []; const seen = new Set();
+    for (const t of (Array.isArray(arr) ? arr : [])) {
+      const c = String(t ?? '').replace(/^[0-9]+[.、]\s*/, '').trim().slice(0, 12);
+      if (c && !seen.has(c)) { seen.add(c); out.push(c); }
+      if (out.length >= 8) break;
+    }
+    return out;
+  };
+  if (obj) {
+    const desc = String(obj.desc ?? obj.description ?? obj['描述'] ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    const tags = cleanTags(obj.tags ?? obj['标签'] ?? []);
+    if (desc || tags.length) return { desc, tags };
+  }
+  return { desc: text.replace(/\s+/g, ' ').slice(0, 300), tags: [] };
+}
+
+function pickContent(j) {
+  return String(j?.message?.content || j?.response || '').trim();
+}
+
+// 同一 key 并发只允许一个模型请求（进程内）。旧代码里 00-vision 与 ac-image-see 可能同时进来。
+// 扩展钩子与打包插件分别加载，按运行环境共享在途任务，数据根和端点必须隔离。
+const inflight = globalThis[Symbol.for('qqbot-muu.vision.inflight.v4')] ??= new Map();
+
+/**
+ * 对已读入内存的图片字节做一次“通用视觉分析”（或命中缓存）。
+ * @returns {Promise<{ok:boolean,text?:string,tags?:string[],cached?:boolean,ms?:number,usage?:object,error?:string,retryAt?:number,backingOff?:boolean,key?:string,model?:string,contentHash?:string}>}
+ */
+export async function analyzeImageBytes(dataRoot, bytes, opts = {}) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  if (!buf.length) return { ok: false, error: '空图片' };
+  if (buf.length > MAX_BYTES) return { ok: false, error: `图太大 ${Math.round(buf.length / 1024)}KB` };
+  const model = String(opts.model || DEFAULT_MODEL);
+  const endpoint = String(opts.endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '');
+  const scope = String(opts.scope || 'local');
+  const timeoutMs = Math.max(3000, Number(opts.timeoutMs) || 90000);
+  if (!isLocalVisionEndpoint(endpoint) && !remoteAllowed(opts)) {
+    return { ok: false, error: '视觉端点不是本地地址；未授权不把图片发往远端（需显式设置 QQBOT_VISION_ALLOW_REMOTE=1 或 allowRemote）', denied: true };
+  }
+  const now = typeof opts.now === 'function' ? Number(opts.now()) || Date.now() : Date.now();
+  const contentHash = sha256Hex(buf);
+  const key = analysisCacheKey({ model, promptRev: VISION_PROMPT_REV, scope, contentHash, endpoint });
+
+  if (!opts.force) {
+    const hit = readAnalysisEntry(dataRoot, key, now);
+    if (hit) {
+      return { ok: true, text: hit.text, tags: Array.isArray(hit.tags) ? hit.tags : [], cached: true, ms: 0,
+        usage: hit.usage || null, key, model, contentHash };
+    }
+    const prevFail = readAnalysisFailure(dataRoot, key);
+    if (!opts.ignoreBackoff && prevFail && now < Number(prevFail.nextRetryAt || 0)) {
+      return { ok: false, backingOff: true, retryAt: Number(prevFail.nextRetryAt), attempts: Number(prevFail.attempts) || 0,
+        error: prevFail.error || '最近一次识图失败，退避中' };
+    }
+  }
+  const flight = JSON.stringify([dataRoot ? resolve(dataRoot) : null, endpoint, key]);
+  if (inflight.has(flight)) {
+    const shared = await inflight.get(flight);
+    if (!shared) return {ok:false,error:'并发打标未获得结果'};
+    if (shared.ok === false) return shared;
+    return { ...shared, ok:true, text:shared.text ?? shared.desc, key, cached:true, ms:0 };
+  }
+
+  const extSignal = opts.signal;
+  if (extSignal?.aborted) return { ok: false, error: '已取消', aborted: true };
+  const p = (async () => {
+    const started = Date.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    let cancelled = false;
+    const onAbort = () => { cancelled = true; try { ac.abort(); } catch { /* ignore */ } };
+    try { extSignal?.addEventListener?.('abort', onAbort, { once: true }); } catch { /* ignore */ }
+    let calls = 0;
+    let usage = { inTokens: 0, outTokens: 0, ms: 0, calls: 0 };
+    try {
+      const send = async (numCtx, prompt = VISION_PROMPT, numPredict = NUM_PREDICT) => {
+        calls += 1;
+        return fetch(endpoint + '/api/chat', {
+          redirect: 'error',
+          method: 'POST', signal: ac.signal, headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: 'user', content: prompt, images: [buf.toString('base64')] }],
+            stream: false,
+            // think:false 对 qwen3-vl 的模板无效（没有 enable_thinking），保留是为了别家的推理模型；qwen3-vl 靠 num_predict 兜底。
+            think: false,
+            format: 'json',
+            options: { num_predict: numPredict, temperature: 0.2, num_ctx: numCtx },
+          }),
+        });
+      };
+      const failIt = (error) => {
+        if (cancelled) return { ok: false, error: '已取消', aborted: true };
+        const rec = recordFailure(dataRoot, key, error, Date.now(), { model, promptRev: VISION_PROMPT_REV, scope, contentHash });
+        return { ok: false, error, retryAt: rec.nextRetryAt, attempts: rec.attempts };
+      };
+      let r;
+      try { r = await send(CTX_TOKENS); }
+      catch (e) { return failIt(e?.name === 'AbortError' ? `超时 ${Math.round(timeoutMs / 1000)}s` : (e?.message || String(e))); }
+      if (r.status === 400) {
+        const err = await r.text();
+        if (!/context size/i.test(err)) return failIt(`ollama HTTP 400 ${err.slice(0, 80)}`);
+        try { r = await send(CTX_TOKENS_MAX); }
+        catch (e) { return failIt(e?.name === 'AbortError' ? `超时 ${Math.round(timeoutMs / 1000)}s` : (e?.message || String(e))); }
+        if (!r.ok) return failIt(`ollama HTTP ${r.status}（大图仍超上下文）`);
+      } else if (!r.ok) {
+        return failIt('ollama HTTP ' + r.status);
+      }
+      let j = await r.json().catch(() => null);
+      const addUsage = (jj) => {
+        usage.inTokens += Number(jj?.prompt_eval_count) || 0;
+        usage.outTokens += Number(jj?.eval_count) || 0;
+      };
+      addUsage(j);
+      let raw = pickContent(j);
+      // 兜底：万一还是被思考段吃光（换模型/换图可能），用最简单的问法再要一次。
+      if (!raw && (j?.message?.thinking || j?.error)) {
+        try { const r2 = await send(CTX_TOKENS_MAX, '这张图里是什么？只输出 JSON：{"desc":"一句话说清主体，有文字就抄出来","tags":[]}', 1600); if (r2.ok) { j = await r2.json(); addUsage(j); raw = pickContent(j); } }
+        catch { /* 忽略兜底失败，按空结果处理 */ }
+      }
+      const parsed = parseAnalysis(raw);
+      if (!parsed.desc && !parsed.tags.length) return failIt('模型没说话或输出无法解析');
+      if (isVisionRefusal(parsed.desc)) return failIt('模型拒绝识图，不写入成功缓存');
+      usage.ms = Date.now() - started;
+      usage.calls = calls;
+      const entry = {
+        v: 4, key, contentHash, model, promptRev: VISION_PROMPT_REV, scope, analysis: ANALYSIS_KIND,
+        ts: Date.now(), text: parsed.desc, tags: parsed.tags, usage, bytes: buf.length,
+      };
+      writeJsonAtomic(successPath(dataRoot, key), entry);
+      clearFailure(dataRoot, key);
+      return { ok: true, text: parsed.desc, tags: parsed.tags, cached: false, ms: usage.ms, usage, key, model, contentHash };
+    } catch (e) {
+      if (cancelled) return { ok: false, error: '已取消', aborted: true };
+      const aborted = e?.name === 'AbortError';
+      return { ok: false, error: aborted ? `超时 ${Math.round(timeoutMs / 1000)}s` : (e?.message || String(e)) };
+    } finally {
+      clearTimeout(timer);
+      try { extSignal?.removeEventListener?.('abort', onAbort); } catch { /* ignore */ }
+    }
+  })().finally(() => { inflight.delete(flight); });
+  inflight.set(flight, p);
+  return p;
 }
 
 /** 把 ref 变成字节：本机路径 / file: / http(s) / data: 四种 */
@@ -114,71 +372,16 @@ export async function readRef(ref, { timeoutMs = 20000 } = {}) {
 }
 
 /**
- * 看图 → 一句话描述。
- * @returns {Promise<{ok:boolean,text?:string,ms?:number,cached?:boolean,error?:string}>}
+ * 看图 → 简述（命中统一分析缓存时零模型调用）。
+ * @returns {Promise<{ok:boolean,text?:string,tags?:string[],ms?:number,cached?:boolean,error?:string,usage?:object}>}
  */
 export async function describeImage(dataRoot, ref, opts = {}) {
-  const model = String(opts.model || DEFAULT_MODEL);
-  const endpoint = String(opts.endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '');
   const timeoutMs = Math.max(3000, Number(opts.timeoutMs) || 90000);
   const got = await readRef(ref, { timeoutMs: Math.min(timeoutMs, 20000) });
   if (!got.ok) return { ok: false, error: got.error };
-
-  const key = cacheKey(ref, got.bytes, model, PROMPT);
-  const hit = readCache(dataRoot, key);
-  if (hit) return { ok: true, text: hit, cached: true, ms: 0 };
-
-  const t0 = Date.now();
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    const send = (numCtx, prompt = PROMPT, numPredict = NUM_PREDICT) => fetch(endpoint + '/api/chat', {
-      method: 'POST',
-      signal: ac.signal,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: 'user', content: prompt, images: [got.bytes.toString('base64')] }],
-        stream: false,
-        // think:false 对 qwen3-vl **无效**（它的 ollama 模板只有 {{ .Prompt }}，没有 enable_thinking），
-        // 留着只是为了别家的推理模型（qwq/r1 等）能关思考；qwen3-vl 靠 num_predict 给足兜底。
-        // 2026-12-17 与 features/sticker-tagger.js 统一成同一套写法。
-        think: false,
-        options: { num_predict: numPredict, temperature: 0.2, num_ctx: numCtx },
-      }),
-    });
-    let r = await send(CTX_TOKENS);
-    // 大截图（1080p 聊天记录）会超上下文：ollama 明确报 400 + context size，此时升一档重试。
-    if (r.status === 400) {
-      const err = await r.text();
-      if (!/context size/i.test(err)) return { ok: false, error: `ollama HTTP 400 ${err.slice(0, 80)}` };
-      r = await send(CTX_TOKENS_MAX);
-      if (!r.ok) return { ok: false, error: `ollama HTTP ${r.status}（大图仍超上下文）` };
-    } else if (!r.ok) {
-      return { ok: false, error: 'ollama HTTP ' + r.status };
-    }
-    const pick = (j) => String(j?.message?.content || j?.response || '')
-      .replace(/<think>[\s\S]*?<\/think>/gi, '')
-      .replace(/<\/?think>/gi, '')
-      .replace(/\s+/g, ' ').trim().slice(0, 260);
-    let j = await r.json();
-    let text = pick(j);
-    // 兜底：万一还是被思考段吃光（换模型/换图可能），换最笨的问法再要一次。
-    // 条件放宽到「thinking 非空或有 error」——原来只认 thinking，模型直接回空时就漏过去了。
-    if (!text && (j?.message?.thinking || j?.error)) {
-      const r2 = await send(CTX_TOKENS_MAX, '这张图里是什么？一句话说清主体，有文字就抄出来。', 1600);
-      if (r2.ok) { j = await r2.json(); text = pick(j); }
-    }
-    if (!text) return { ok: false, error: '模型没说话' };
-    writeCache(dataRoot, key, text, { model, bytes: got.bytes.length });
-    // 2026-12-17：思考段长度波动很大（同一张图实测 think 267~845，耗时 2.7s~23s），
-    // 记一笔方便以后判断是不是又被思考吃光了（正常应 <500，接近 num_predict 就是异常）。
-    const thinkLen = String(j?.message?.thinking || '').length;
-    return { ok: true, text, ms: Date.now() - t0, thinkLen, slow: Date.now() - t0 > 15000 };
-  } catch (e) {
-    const aborted = e?.name === 'AbortError';
-    return { ok: false, error: aborted ? `超时 ${Math.round(timeoutMs / 1000)}s` : (e?.message || String(e)) };
-  } finally { clearTimeout(timer); }
+  const r = await analyzeImageBytes(dataRoot, got.bytes, { ...opts, timeoutMs });
+  if (!r.ok) return r;
+  return { ok: true, text: r.text, tags: r.tags, ms: r.cached ? 0 : r.ms, cached: !!r.cached, usage: r.usage || null, key: r.key };
 }
 
 /**

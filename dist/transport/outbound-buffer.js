@@ -8,6 +8,7 @@ import { softenOutbound } from '../features/style-layer.js';
 import { dataRootOf } from '../gateway/data-root.js';
 import { reviewFinalCopy, StreamingReviewBuffer } from '../features/outbound-review.js';
 import { mergedMessages,confirmReply,confirmBatch,receiptForBatch,validDelivery } from '../features/catchup.js';
+import { confirmPlatformDelivery, recordSendUncertain } from '../features/intent-delivery.js';
 /** 流式输出节流间隔(ms)：连续 chunk 累积后停顿该间隔才推送 */
 const STREAM_THROTTLE_MS = 200;
 /**
@@ -139,6 +140,7 @@ extHook) {
     // 非表情包图(URL/库外文件/音视频)不计；真实闸门(禁群/频率/预算/去重/活性)在 sender.sendMedia 单点。
     const perTurn = stickerPerTurnCtx(cwd);
     let turnStickerSent = 0;
+    let delivered = 0;
     for (const seg of segments) {
         if (seg.type === 'media') {
             const isStickerSeg = perTurn.isSticker(seg.kind, seg.source);
@@ -151,6 +153,7 @@ extHook) {
             const sourceOpt = src.kind === 'url' ? { url: src.url } : { localPath: src.path };
             try {
                 await bot.sendMedia(eff(), seg.kind, sourceOpt);
+                delivered++;
                 if (isStickerSeg)
                     turnStickerSent += 1;
             }
@@ -195,12 +198,14 @@ extHook) {
                     // Notices and tool progress can carry msgId but are not answers.
                     await bot.sendMarkdown({...tgt,[receiptForBatch]:()=>{}},chunk);
                 } else await bot.sendMarkdown(tgt, chunk);
+                delivered++;
                 onBlockSent?.(chunk, tgt);
                 if (ci < chunks.length - 1)
                     await new Promise((r) => setTimeout(r, 500));
             }
         }
     }
+    return delivered;
 }
 export class OutboundBuffer {
     record;
@@ -271,6 +276,10 @@ export class OutboundBuffer {
                     else if (t?.msgId && this.config?.appId && this.config.catchup?.enabled !== false)
                         confirmReply({dataRoot:dataRootOf(this.config),appId:this.config.appId,
                             scope:t.scope,peerId:t.targetId,id:t.msgId,mergedIds:t[mergedMessages],uncertain:!complete,logger:this.logger});
+                    try {
+                        if (complete) confirmPlatformDelivery({ dataRoot: this.config ? dataRootOf(this.config) : undefined, appId: this.config?.appId, target: this.record.replyTarget });
+                        else recordSendUncertain({ dataRoot: this.config ? dataRootOf(this.config) : undefined, appId: this.config?.appId, target: this.record.replyTarget, reason: 'stream_partial_unknown' });
+                    } catch { /* 台账失败不影响流式出站 */ }
                     return;
                 }
             }
@@ -295,12 +304,16 @@ export class OutboundBuffer {
                     this.logger.debug?.('im-qqbot: style 后处理失败(用原文): ' + (err instanceof Error ? err.message : String(err)));
                 }
             }
-            await sendRichOutbound(this.bot, this.record.replyTarget, body, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, { target: this.record.replyTarget, sender: this.bot, logger: this.logger, turnId: this.record.sessionKey, phase: 'send', delivery:this.delivery, dataRoot:this.config ? dataRootOf(this.config) : undefined });
+            const delivered = await sendRichOutbound(this.bot, this.record.replyTarget, body, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, { target: this.record.replyTarget, sender: this.bot, logger: this.logger, turnId: this.record.sessionKey, phase: 'send', delivery:this.delivery, dataRoot:this.config ? dataRootOf(this.config) : undefined });
             if(this.delivery && this.delivery.accepted)
                 confirmBatch({...this.delivery,uncertain:this.delivery.missing});
+            if (delivered > 0) {
+                try { confirmPlatformDelivery({ dataRoot: this.config ? dataRootOf(this.config) : undefined, appId: this.config?.appId, target: this.record.replyTarget }); } catch { /* ignore */ }
+            }
         }
         catch (err) {
             this.logger.error(`im-qqbot: flush failed: ${err instanceof Error ? err.message : String(err)}`);
+            try { recordSendUncertain({ dataRoot: this.config ? dataRootOf(this.config) : undefined, appId: this.config?.appId, target: this.record.replyTarget, reason: 'flush_failed_unknown' }); } catch { /* ignore */ }
         }
         finally {
             this.buffer = '';

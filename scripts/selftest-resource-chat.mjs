@@ -116,6 +116,19 @@ try {
   assert.match(replies[2],/1 → 2/)
   assert.match(replies[3],/2 → 1/)
   assert.equal(read().turnConcurrency,0)
+  const {prepareWork,finishWork}=await import('../dist/features/work-goals.js')
+  cfg.groupAdmin.owners=['owner','second']
+  const {work}=prepareWork(join(dir,'.qqbot'),cfg,{scope:'group',targetId:'g',msgId:'initial'},'guest',{kind:'action',text:'帮我检查公开代码'})
+  work.text='【阻碍】需要维护者同意'
+  assert.match(finishWork(work,{kind:'completed'}),/同意目标/)
+  for(const sender of ['guest','owner','second']) await send('<@!test> 同意目标 #'+work.id,sender,'group')
+  assert.match(replies[4],/仅限/)
+  assert.match(replies[5],/1\/2/)
+  assert.match(replies[6],/2\/2/)
+  await send('--help','guest')
+  assert.match(replies[7],/任务帮助/)
+  await send('维护者','guest')
+  assert.match(replies[8],/DSH 设置/)
   console.log('PASS: chat permissions, status, live FIFO, multi-account, env, persistence and write failures')
 } finally {
   binding.dispose()

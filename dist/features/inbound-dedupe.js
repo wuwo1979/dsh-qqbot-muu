@@ -64,9 +64,13 @@ export class InboundDedupe {
     logger;
     seen;
     dirty = 0;
+    scope = '';
     constructor(opts = {}) {
         this.logger = opts.logger;
         this.ttlMs = Math.max(0, Number(opts.ttlSec ?? 600)) * 1000;
+        // 多 Bot 可能共用一个 dataRoot：去重键必须带账号/实例命名空间，否则两个 Bot 收到
+        // 同一条群消息（同 messageId）时第二个会被当成重复丢掉。
+        this.scope = String(opts.appId ?? opts.scope ?? '').trim();
         this.file = opts.dataRoot ? join(String(opts.dataRoot), '.qqbot', 'inbound-dedupe.json') : '';
         this.seen = this.file ? readStore(this.file) : {};
         this.prune();
@@ -112,20 +116,23 @@ export class InboundDedupe {
             }
             return false;
         };
-        const dup = hitKey(id) || hitKey(fp);
+        const keyOf = (k) => (this.scope ? this.scope + '|' + k : k);
+        const idKey = id ? keyOf(id) : '';
+        const fpKey = fp ? keyOf(fp) : '';
+        const dup = hitKey(idKey) || hitKey(fpKey);
         if (dup) {
             // 任一键命中都续期另一个键，避免 120s 边缘的「一个过期、一个还在」漏放
-            if (id)
-                this.seen[id] = now;
-            if (fp)
-                this.seen[fp] = now;
+            if (idKey)
+                this.seen[idKey] = now;
+            if (fpKey)
+                this.seen[fpKey] = now;
             this.save();
             return true;
         }
-        if (id)
-            this.seen[id] = now;
-        if (fp)
-            this.seen[fp] = now;
+        if (idKey)
+            this.seen[idKey] = now;
+        if (fpKey)
+            this.seen[fpKey] = now;
         // 立即落盘：宁可每次多写 1ms，也不能"刚收到就重启"时窗口清零（那正是重连重复的成因）。
         // 写盘失败会降级成"内存里仍然有效"，不抛。
         this.save();
@@ -136,6 +143,13 @@ export class InboundDedupe {
             return;
         this.dirty = 0;
         try {
+            // 同一 dataRoot 多个 Bot 各持一份内存视图：写前并入磁盘上别的实例新增的条目，
+            // 避免后写的实例把先写实例的去重记录覆盖丢失。
+            const disk = readStore(this.file);
+            for (const [k, v] of Object.entries(disk)) {
+                if (typeof v !== 'number') continue;
+                if (typeof this.seen[k] !== 'number' || v > this.seen[k]) this.seen[k] = v;
+            }
             this.prune();
             mkdirSync(dirname(this.file), { recursive: true });
             writeFileSync(this.file, JSON.stringify(this.seen), 'utf8');

@@ -99,9 +99,17 @@ async function run(args = {}) {
       const limit = Math.max(5, Math.min(50, Number(args.limit || 20) || 20));
       const cl = await mod.commentList(root, pv.awemeId, { count: limit });
       if (!cl.ok) return { ok: false, code: cl.needLogin === true || ['not_logged_in','missing_credential'].includes(cl.reason) ? 'login_required' : (cl.reason || 'comments_read_failed'), msg: '没读到评论：' + String(cl.error || '未确认登录状态'), detail: cl };
-      const ledger = mod.replyList(root, { all: true })?.replies || [];
+      let accountKey = '';
+      try { const id = mod.accountIdentityOf(mod.loadCookie(root)); if (id && id.known && id.key) accountKey = String(id.key); } catch { /* 身份未知：只看无归属旧稿 */ }
+      const ledger = (mod.replyList(root, { all: true })?.replies || []).filter((x) => {
+        if (!x || String(x.awemeId) !== String(pv.awemeId)) return false;
+        // 切换账号/身份未知时不展示其他账号的回执或草稿，避免把旧账号的已发误当成当前账号已回。
+        return accountKey ? (!x.accountKey || x.accountKey === accountKey) : !x.accountKey;
+      });
+      // 按最终目标 cid 对齐：楼中楼草稿的 cid 存的是楼根，真正目标是 replyToReplyId，不能只比 cid 字段。
+      const targetOf = (x) => String(x.replyToReplyId || x.cid || '');
       const rows = (cl.comments || []).map((c) => {
-        const d = ledger.find((x) => x.awemeId === pv.awemeId && x.cid === c.cid);
+        const d = ledger.find((x) => targetOf(x) === String(c.cid));
         return { ...c, replyState: d?.status || 'not_replied', receipt: d?.status === 'sent' ? String(d.receipt || '') : '', draftId: d?.id || '' };
       });
       const lines = rows.map((c) => `[${c.cid}] ${c.nickname || '匿名'}：${c.text.replace(/\s+/g, ' ').slice(0, 90)}（回复数 ${c.replies}｜${c.replyState}）`);

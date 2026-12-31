@@ -64,9 +64,13 @@ export function scopeOfMessage(m) {
  */
 export function scopeOfTarget(t) {
   if (!t || typeof t !== 'object') return ''
+  const kindRaw = String(t.scope ?? t.scopeKind ?? t.chatType ?? '').trim()
+  // 已带平台命名空间的完整 scope（c2c:<id> / group:<id> / wechat-acct:... / xtc:c2c:<id>）原样保留，
+  // 不能被下面的 c2c:<peer> 回落抹掉平台前缀（否则小天才/多微信账号工具会写回 QQ 同数字 scope）。
+  if (/^(?:c2c|group|wechat|wechat-acct|xtc):/.test(kindRaw)) return kindRaw
   const peer = firstId(t.peerId, t.targetId, t.target_id, t.openid, t.id)
   if (!peer) return ''
-  const kind = String(t.scope ?? t.scopeKind ?? t.chatType ?? '').trim().toLowerCase()
+  const kind = kindRaw.toLowerCase()
   if (GROUP_KINDS.has(kind)) return 'group:' + peer
   if (C2C_KINDS.has(kind)) return 'c2c:' + peer
   // kind 缺失/不认识：有群字段才是群，否则按私聊（宁可少一个群，不把私聊写串）

@@ -207,6 +207,7 @@ const PRIVATE_CONFIGS = [
   'config/portrait-cards.json',
   'config/local-python.json',
   'config/models.registry.json',
+  'config/repo-root.json',
   'dshqqbot/.qqbot-extensions/voice-config.json',
   'dshqqbot/.qqbot-extensions/local-llm-config.json',
   'dshqqbot/.qqbot-extensions/memory-config.json',
@@ -225,14 +226,22 @@ for (const p of ['dshqqbot/.qqbot-extensions/voice-config.example.json',
 
 // ── 5) 可移植性：包里不许出现打包机的绝对路径（新用户没这个盘符）
 console.log('\n[P1-d] 可移植性：包里不许出现打包机绝对路径')
-const TEXT = /\.(json|mjs|js|md|py|yml|yaml|txt|bat|vbs|cmd|ts|css|html)$/i
-const MP = /[A-Za-z]:[\\/](?:qqbot|Users)[\\/]/
+const TEXT = /\.(json|mjs|js|cjs|md|py|yml|yaml|txt|bat|vbs|cmd|ps1|sh|ts|css|html)$/i
+// 任何非系统盘符路径都算打包机痕迹（ps1/cmd/bat 与配置/代码一视同仁）；系统自带位置与
+// 测试夹具里的合成盘符（fake / X: / proj 等）另行豁免，见下。
+const DRIVE_REF = /(?<![A-Za-z0-9_])[A-Z]:[\\/]/
+const DRIVE_ANY = /(?<![A-Za-z0-9_])[A-Z]:[\\/]+[^\s"'`<>|]+/
+const MACHINE_ROOT_PATH = /(?<![A-Za-z0-9_])[A-Z]:[\\/](?:qqbot|Ollama|Anaconda|Users[\\/][A-Za-z0-9])/i
+const SYSTEM_PATH = /(?<![A-Za-z0-9_])[A-Z]:[\\/]+(?:Windows|Program Files(?: \(x86\))?|ProgramData|hiberfil\.sys|pagefile\.sys)\b/i
+const SYNTHETIC_PATH = /(?<![A-Za-z0-9_])[A-Z]:[\\/]+(?:fake|fake-|definitely-not|test|fixture|proj|example|old\.|v[\\/]|X:)/i
+// 配置/启动脚本里只要出现盘符就算不可移植；代码/说明里的示例路径只硬拦真实机器根。
+const STRICT_PATH_EXT = /\.(ps1|cmd|bat|vbs|sh|json)$/i
 /** 这一行是不是"纯说明文字"（整行都在字符串/注释/文档里，改不动运行时）？
  *  ★ 2026-12-21 加固：原来的豁免正则扫**整行**，`r'F:/qqbot'` 写成默认参数、
  *    JSON 里写 "root": "F:/qqbot/.models" 都可能因为同行带个"示例""环境变量"字样被放过。
  *    现在只认三种**整行注释**（//…#、Python docstring 里的 *、#），
  *    剩下的只要出现盘符就算残留 —— 判据收紧，不是放宽。 */
-const isCommentLine = (l) => /^\s*(\/\/|\/\*|\*|#|--|REM\s|::)/i.test(l)
+const isCommentLine = (l) => /^\s*(\/\/|\/\*|\*|#|--|REM\s|::|')/i.test(l)
 /** 报错信息里该指哪一行：优先给"缺什么"，而不是把注释抄一遍 */
 const trim = (l) => l.trim().slice(0, 150)
 
@@ -253,15 +262,27 @@ for (const rel of all) {
   if (!TEXT.test(rel)) continue
   let body = ''
   try { body = readFileSync(join(pkgRoot, rel), 'utf8') } catch { continue }
+  if (/\.ps1$/i.test(rel)) body = body.replace(/<#[\s\S]*?#>/g, '')
   // 变更日志/说明文档里提到旧路径是**正常**的（那正是"已修掉"的记录），不参与可移植性判定
   if (/^(CHANGELOG|docs\/)/i.test(rel) || /\.md$/i.test(rel)) continue
   const exempt = PORTABLE_DATA_FILES.has(rel)
+  const isSelfTestFile = /^scripts\/selftest-/.test(rel)
   const bad = []
   for (const line of body.split('\n')) {
-    if (!MP.test(line)) continue
+    if (!DRIVE_REF.test(line)) continue
     machinePathSamples.push(rel)
     if (isCommentLine(line)) continue // 纯注释：讲历史/讲怎么改，不影响运行
     if (exempt) continue              // 数据文件：由 rebase 改挂（下面单独断言它真的被改挂）
+    if (SYSTEM_PATH.test(line) || SYNTHETIC_PATH.test(line)) continue
+    if (isSelfTestFile) continue      // 自测里的错误文案/夹具保留合成盘符
+    const pathMatch = STRICT_PATH_EXT.test(rel) ? DRIVE_ANY.exec(line) : MACHINE_ROOT_PATH.exec(line)
+    if (!pathMatch) continue
+    // JS 行尾注释里的旧路径示例不影响运行；真正的代码/字符串里的路径才拦截。
+    {
+      const idx = line.indexOf(pathMatch[0])
+      const c = line.lastIndexOf('//', idx)
+      if (c >= 0 && /\s/.test(line[c - 1] || '')) continue
+    }
     bad.push(trim(line))
   }
   if (bad.length) machinePaths.push(`${rel}: ${bad.slice(0, 2).join(' | ')}`)
@@ -305,11 +326,8 @@ console.log('\n[P1-d] strata profile 可移植（包里干净 + 运行时能还�
   for (const rel of strataFiles) {
     let body = ''
     try { body = readFileSync(join(pkgRoot, rel), 'utf8') } catch { continue }
-    // 只认「盘符 + Users + 真用户名」：<本机用户> 这种脱敏占位不算
-    const hits = [...body.matchAll(/[A-Za-z]:[\\/]+Users[\\/]+([A-Za-z0-9_.\-]+)/g)]
-      .filter((m) => /[A-Za-z0-9]/.test(m[1]))
-    if (hits.length) dirty.push(`${rel}: ${hits[0][0]}`)
-    if (/F:[\\/]+qqbot/i.test(body)) dirty.push(`${rel}: 含本机仓库盘符 F:/qqbot`)
+    // strata 配置里不应出现任何盘符路径（模型/分词器/日志一律走 <REPO>/<STRATA:*> 占位）。
+    if (DRIVE_REF.test(body)) dirty.push(`${rel}: 含打包机盘符路径`)
   }
   ok('[P1-d] strata profile 不带打包机用户名/盘符', dirty.length === 0, dirty.slice(0, 8).join('\n'))
 

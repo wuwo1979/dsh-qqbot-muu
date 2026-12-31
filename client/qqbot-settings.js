@@ -614,6 +614,10 @@ window.__ModuleLoader__.load({
         ],
       },
       {
+        id: 'work-roles', icon: '◎', kw: '维护者 主要维护者 微信 QQ 管理者 任务 审批 权限', title: '任务维护者与微信关联',
+        fields: [{ k:'custom-work-roles',t:'custom',label:'任务维护者',render:ctx=>h(WorkRoles,{key:ctx.ns||'main',ns:ctx.ns}) }],
+      },
+      {
         id: 'delegation', icon: '⑮', kw: '委托管理 预授权 运营者 授权 特别关心 身份 权限 委托 批准',
         title: '⑮ 委托管理（运营者预授权）',
         desc: '手工特别关心名单与委托名单分栏展示；网页不认定主人、不提供批准按钮，只形成待批准申请并展示最近脱敏审计。',
@@ -640,7 +644,7 @@ window.__ModuleLoader__.load({
     ]
 
     // 分区导航的短名(完整标题太长)
-    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', rotate: '⑩ 换档记忆', style: '⑪ 风格与梗', local: '⑫ 本地模型', features: '⑬ 模块中心', inject: '⑭ 注入/清理', delegation: '⑮ 委托管理', relreview: '⑯ 关系审查', catchup: '⑰ 待核对投递', guard: '⑱ 低配保护' }
+    var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', rotate: '⑩ 换档记忆', style: '⑪ 风格与梗', local: '⑫ 本地模型', features: '⑬ 模块中心', inject: '⑭ 注入/清理', 'work-roles': '任务维护者', delegation: '⑮ 委托管理', relreview: '⑯ 关系审查', catchup: '⑰ 待核对投递', guard: '⑱ 低配保护' }
 
     // ── 搜索（2026-10-10 主人定）：上栏=精确(字面)，下栏=模糊/语义 ───────────────
     // 语义侧**程序算**、零依赖、离线即时：字符 bigram ＋ IDF 加权余弦；
@@ -1340,6 +1344,118 @@ window.__ModuleLoader__.load({
         }, (d && d.log) ? d.log : '（还没有启动日志；插件重启后每次连接都会写一行）') : null)
     }
 
+    // ── MuU 主副机管理卡（架构纠偏）：区分主服务器/备用机/辅助设备、业务归属与真实证据 ──
+    // 禁止把正常备用、主动暂停、故障、链路异常、账号失效全部折叠成「未知」。
+    function HaStatusCard(props) {
+      var ns = (props && props.ns) || ''
+      var nsq = ns ? '?ns=' + encodeURIComponent(ns) : ''
+      var [d, setD] = useState(null)
+      var [err, setErr] = useState('')
+      var [haBusy, setHaBusy] = useState('')
+      var [haMsg, setHaMsg] = useState('')
+      function load() {
+        return fetch('/api/qqbot-settings/ha-status' + nsq, { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (j) { if (j && j.ok) { setD(j); setErr('') } else setErr((j && j.error) || '读取失败') })
+          .catch(function (e) { setErr(String((e && e.message) || e)) })
+      }
+      function act(action, label) {
+        if (haBusy) return
+        setHaBusy(action); setHaMsg('')
+        fetch('/api/qqbot-settings/ha/action', {
+          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ async:action==='camera',action: action, ns: ns }),
+        }).then(function (r) { return r.json().catch(function () { return null }) })
+          .then(async function(j){
+              if(!j)throw Error('请求结果未确认')
+              if(!j.pending||!j.id)return j
+              setHaMsg('拍照请求已受理，等待手机回传')
+              const until=Date.now()+45000
+              while(j.pending&&Date.now()<until){
+                await new Promise(resolve=>setTimeout(resolve,800))
+                const r=await fetch('/api/qqbot-settings/ha/action',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'camera-result',id:j.id,ns:ns})})
+                j=await r.json()
+              }
+              if(j.pending)throw Error('结果待核对，未重拍')
+              return j
+            })
+            .then(function (j) {
+            setHaMsg((j && (j.error || j.note || (j.out && ('完成：' + j.out.slice(-120))) || (j.ok ? '✓ ' + label + ' 已执行' : '执行失败'))) || '已执行')
+            setTimeout(load, 1200)
+          })
+          .catch(function (e) { setHaMsg('失败：' + ((e && e.message) || e)) })
+          .then(function () { setHaBusy('') })
+      }
+      var haButtons = [
+        ['status', '刷新状态'],
+        ['sync', '立即同步'],
+        [d && d.daemonPid ? 'daemon-stop' : 'daemon-start', d && d.daemonPid ? '停止守护' : '启动主副机守护'],
+        ['return', '恢复电脑主机'],
+        [d && d.pause && d.pause !== 'none' ? 'resume' : 'pause', d && d.pause && d.pause !== 'none' ? '恢复业务' : '暂停全部业务'],
+        ['reconnect', '重连 QQ'],
+        ['camera', '手机拍照'],
+        ['drill', '隔离演练'],
+      ]
+      useEffect(function () {
+        load()
+        var t = setInterval(load, 10000)
+        return function () { clearInterval(t) }
+      }, [ns])
+      var L = (d && d.labels) || {}
+      var gw = (d && d.gateway) || {}
+      var ph = d && d.phone
+      var rows = [
+        ['主服务器', L.primary || '电脑'],
+        ['主机自愈',d?.recoveryLabel||'未核验'],
+        ['副机协助恢复',d?.phone?.assistStatus||'未核验'],
+        ...((d?.nodes||[]).length ? d.nodes.map(n=>['副机 · '+n.label,n.role+' · QQ '+n.qq+' · 收信'+(n.receive?'通道就绪':'未确认')+' · 模型'+(n.model||'未知')+' · '+(n.observedAt?new Date(n.observedAt).toLocaleTimeString():'无新证据')]) : [['备用服务器',(L.standby||'手机')+' · 未核验']]),
+        ['辅助设备', L.auxiliary || 'TB132FU（可选）'],
+        ['当前业务节点', L.active || '—'],
+        ['主副机状态', L.state || d?.state || '读取中'],
+        ['暂停/恢复确认', (d?.command && d.command.last)
+          ? ((d.command.last.status === 'confirmed' ? '已确认（全局）' : '未确认：' + (d.command.last.reason || '等待副机 ACK')) +
+             ' · ' + (d.command.last.kind === 'pause' ? '暂停' : '恢复') +
+             (d.command.pending ? ' · 待重试' : ''))
+          : '无记录'],
+        ['QQ 网关', gw.label || '读取中'],
+        ['微信桥接', d?.wechat?.configured ? '本机桥已配置（端口 ' + d.wechat.port + '）' : '未配置/未验证'],
+        ['抖音评论 / 投稿', d?.douyin?.commentAuthorized ? '凭据文件存在（授权以平台回执为准）' : '未配置'],
+        ['主副机连接', ph ? (ph.phase === 'ready' ? '正常（手机 ' + ph.phase + '）' : '手机 ' + ph.phase) : (d?.phoneError ? '无法连接：' + d.phoneError : '检测中')],
+        ['同步延迟 / 待同步', (d?.syncLagMs === null || d?.syncLagMs === undefined ? '未同步' : (d.syncLagMs / 1000).toFixed(1) + ' 秒') + ' · 待同步 ' + ((d?.sync && d.sync.pending) || 0)],
+        ['最近归档核验',d?.sync?.archivePending?'失败，等待重试':d?.sync?.lastArchiveAt?new Date(d.sync.lastArchiveAt).toLocaleString():'暂无证据'],
+        ['待核对回执', (d?.recovery && d.recovery.pendingReview !== undefined) ? String(d.recovery.pendingReview) : '—'],
+        ['手机 DSH / 摄像头', ph ? ((ph.webReady ? 'DSH 运行' : 'DSH 未就绪') + ' · 摄像头 ' + (ph.cameraBusy ? '忙碌' : '待核验')) : '—'],
+        ['自动接管 / 自动交还', (L.autoTakeover || '未启用') + ' / ' + (L.autoHandback || '未启用')],
+      ]
+      var tone = d && (d.state === 'CONFLICT' || d.state === 'FENCED') ? 'danger' : (d && !gw.online ? 'warn' : 'success')
+      return h('div', { id: 'qqs-g-ha', style: { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radiusLg, padding: '10px 14px 12px', marginBottom: 12 } },
+        h(StatusBar, { tone: tone, action: { label: '刷新状态', onClick: function () { load() } } },
+          'MuU 主副机管理' + (d && d.labels && d.labels.pause ? ' · ' + d.labels.pause : '')),
+        err ? h('div', { style: { fontSize: 12, color: T.danger, margin: '6px 0' } }, '状态读取失败：' + err)
+          : h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(220px,1fr))', gap: '4px 16px', fontSize: 12, marginTop: 8 } },
+            rows.map(function (r, i) {
+              return h('div', { key: i, style: { display: 'flex', gap: 8, padding: '3px 0', borderBottom: '1px solid ' + T.borderLight } },
+                h('span', { style: { color: T.text3, minWidth: 96, flexShrink: 0 } }, r[0]),
+                h('span', { style: { color: T.text2, fontWeight: i === 4 || i === 5 ? 600 : 400 } }, String(r[1])))
+            })),
+        d && d.arbiter && d.arbiter.configured && !d.arbiter.reachable
+          ? h('div', { style: { fontSize: 11, color: T.warn || '#e8590c', marginTop: 8 } }, '独立仲裁不可达：自动接管受限，进入受控降级，仅允许有明确释放凭证的交接。')
+          : null,
+        d && d.arbiter && !d.arbiter.configured
+          ? h('div', { style: { fontSize: 11, color: T.text3, marginTop: 8 } }, '未配置独立仲裁（平板可选）：默认不启用无人值守自动接管；故障时必须核对释放凭证后交接。')
+          : null,
+        // 首页一键操作按钮（受控执行，禁止无凭证删锁或将手机设为常驻主机）
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10, paddingTop: 8, borderTop: '1px solid ' + T.borderLight } },
+          haButtons.map(function (b) {
+            return h(SButton, {
+              key: b[0] + b[1], variant: b[0] === 'return' ? 'primary' : 'ghost', size: 'sm',
+              disabled: !!haBusy,
+              onClick: function () { act(b[0], b[1]) },
+            }, haBusy === b[0] ? '执行中…' : b[1])
+          })),
+        haMsg ? h('div', { style: { fontSize: 11, color: T.text2, marginTop: 6, wordBreak: 'break-all' } }, haMsg) : null)
+    }
+
     // ── 身份核对卡（2026-12-01）──────────────────────────────────────────────
     // 「同一个人的记忆被拆成好几份」是这次记忆错乱的实测原因：
     //   早期私聊用 QQ 号当 scope、后来是 openid、微信桥又是 wxid —— 三份记忆互不相认。
@@ -1625,7 +1741,8 @@ window.__ModuleLoader__.load({
         },
       }, chips)
 
-      // ── 顶部「连接状态」卡片（2026-12-01）：在线/离线 + 原因 + IP 白名单 + 一键自愈 ──
+      // ── 顶部「MuU 主副机管理」+「连接状态」卡片 ──
+      var haCard = h(HaStatusCard, { ns: _acctNs || '' })
       var connCard = h('div', { style: { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radiusLg, padding: '10px 14px 12px', marginBottom: 12 } },
         h(ConnectionCard, { ns: _acctNs || '' }))
       // ── 身份核对卡（默认收起，点「开始核对」才跑）──
@@ -1635,6 +1752,7 @@ window.__ModuleLoader__.load({
         h('h2', { style: { margin: '0 0 6px' } }, 'QQ 机器人设置'),
         h('p', { style: { fontSize: 12, color: T.text3, margin: '0 0 10px' } }, '改完点「保存」立刻生效(不用重启)。上面是连接状态；「模块总闸」和「模型中心」点标题栏展开；下面才是逐项细则。只提交你改过的字段——没碰的项不会被动。'),
         chipsBar,
+        haCard,
         connCard,
         auditCard,
         switchCard,
@@ -2828,6 +2946,108 @@ window.__ModuleLoader__.load({
           msg ? h('span', { style: { fontSize: T.fsSm, color: T.success } }, msg) : null))
     }
 
+    function workRequest(ns, view, body) {
+      var url = '/api/qqbot-settings/work?ns=' + encodeURIComponent(ns || 'im-qqbot') + '&view=' + view
+      return fetch(url, body ? { method:'POST', headers:{'content-type':'application/json','x-qqbot-work':'roles'}, body:JSON.stringify(body) } : {})
+        .then(r => r.json()).then(d => { if(!d.ok) throw Error(d.error || '读取失败'); return d })
+    }
+    var workRow = {display:'flex',alignItems:'center',gap:10,flexWrap:'wrap'}
+    var workHint = {fontSize:12,color:T.text2,lineHeight:1.7}
+    function WorkRoles(props) {
+      var [data,setData]=useState(null), [message,setMessage]=useState(''), [busy,setBusy]=useState(false)
+      var [id,setId]=useState(''), [review,setReview]=useState(false)
+      function request(body) {
+        setBusy(true); setMessage('')
+        workRequest(props.ns,'roles',body).then(d=>{
+          setData(d); setReview(false)
+          if(body) setMessage('已保存，本账号的新名单立即生效。')
+        }).catch(e=>setMessage(e.message)).finally(()=>setBusy(false))
+      }
+      useEffect(()=>{request()},[props.ns])
+      function edit(qq,patch) {
+        setData({...data, people:data.people.map(p=>p.qq===qq?{...p,...patch}:p)})
+      }
+      function add() {
+        var qq=id.trim()
+        if(!/^[a-f0-9]{32}$/i.test(qq)) return setMessage('请填写 32 位 QQ OpenID')
+        if(data.people.some(p=>p.qq===qq)) edit(qq,{selected:true})
+        else setData({...data,people:data.people.concat({qq,selected:true})})
+        setId('');setMessage('')
+      }
+      var members=data?data.people.filter(p=>p.selected):[]
+      function save() {
+        request({action:'saveRoles',version:data.version,primary:data.primary,
+          members:members.map(p=>({qq:p.qq,sync:!!p.linked,pin:p.pin}))})
+      }
+      return h('div',{style:{...boxStyle,fontSize:13}},
+        h('div',{style:workRow},h('strong',null,'任务维护者'),h(SButton,{onClick:()=>request(),disabled:busy},'重新读取')),
+        h('p',{style:workHint},'主要维护者可私聊增删成员。每个目标需全员确认，至少两人。更改名单会使旧确认失效。仅管理普通目标，不授予敏感工具权限。'),
+        message?h('p',{role:'status'},message):null,
+        !data?null:h('div',null,
+          !data.version?h('p',{style:{color:T.primary}},'首次设置请核对原名单并指定主要维护者。微信同步需单独勾选。'):null,
+          !review?h('div',null,
+            data.people.map(p=>h('div',{key:p.qq,style:{...workRow,padding:'9px 0',borderTop:'1px solid '+T.border}},
+              h('label',{style:{flex:'1 1 190px',overflowWrap:'anywhere'}},
+                h('input',{type:'checkbox',checked:p.selected,disabled:p.qq===data.primary || busy,onChange:e=>edit(p.qq,{selected:e.target.checked})}),
+                ' ',p.name || 'QQ 用户',' · …',p.qq.slice(-6),
+                h('details',{style:workHint},h('summary',null,'核对账号'),p.qq)),
+              h('label',null,h('input',{type:'radio',name:'work-primary',disabled:busy,checked:data.primary===p.qq,
+                onChange:()=>setData({...data,primary:p.qq,people:data.people.map(x=>x.qq===p.qq?{...x,selected:true}:x)})}),' 主要维护者'),
+              h('label',null,h('input',{type:'checkbox',checked:!!p.linked,disabled:busy||!p.selected||!p.wx,onChange:e=>edit(p.qq,{linked:e.target.checked})}),
+                ' ',p.wx?'同步微信 '+p.wx:'暂无唯一微信配对',p.changed?' · 配对已变化':''))),
+            h('div',{style:workRow},
+              h('input',{style:{...wideStyle,maxWidth:'90%'},placeholder:'输入 QQ OpenID',value:id,onChange:e=>setId(e.target.value)}),
+              h(SButton,{onClick:add,disabled:busy},'加入名单'),
+              h(SButton,{variant:'primary',disabled:busy||!data.primary,onClick:()=>setReview(true)},'核对并保存')))
+          :h('div',null,
+            h('p',null,'即将替换本账号的任务维护者名单，未选中的成员会失去权限。'),
+            members.map(p=>h('div',{key:p.qq,style:{...workHint,overflowWrap:'anywhere'}},p.qq===data.primary?'主要维护者 · ':'维护者 · ',p.name,' ',p.qq,p.linked?' + 微信 '+p.wx:' · 仅 QQ')),
+            h('div',{style:workRow},h(SButton,{onClick:()=>setReview(false),disabled:busy},'返回修改'),h(SButton,{variant:'primary',onClick:save,disabled:busy},'确认保存'))),
+          h('details',{style:{...workHint,marginTop:10}},h('summary',null,'变更记录与指令'),
+            h('p',null,'私聊发送 --help 查看说明。主要维护者可发送「维护者 添加 OpenID」或「维护者 移除 OpenID」。'),
+            data.history.slice().reverse().map((x,i)=>h('div',{key:i},new Date(x.at).toLocaleString(),' · ',x.by,' · 主维护者 ',x.primary,' · ',x.members.join('、'))))))
+    }
+    function GoalPanel(props) {
+      var [goals,setGoals]=useState([]), [next,setNext]=useState(null), [err,setErr]=useState(''), [busy,setBusy]=useState(false)
+      var [filter,setFilter]=useState('all'), [query,setQuery]=useState('')
+      function load(cursor) {
+        setBusy(true);setErr('')
+        workRequest(props.ns,'list'+(cursor?'&before='+cursor:'')).then(d=>{
+          setGoals(old=>cursor?old.concat(d.goals):d.goals);setNext(d.next)
+        }).catch(e=>setErr(e.message)).finally(()=>setBusy(false))
+      }
+      useEffect(()=>{load()},[props.ns])
+      var visible=goals.filter(g=>(filter==='all'||(filter==='approval'?!!g.consent:g.state===filter)) &&
+        [g.id,g.text,g.actor,g.peer,g.jobId,...g.tasks.map(t=>t.name)].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+      return h('section',{style:{...boxStyle,marginTop:0,fontSize:13}},
+        h('div',{style:workRow},h('strong',{style:{fontSize:15}},'目标与执行记录'),
+          h('select',{style:inputStyle,value:filter,onChange:e=>setFilter(e.target.value)},
+            Object.entries({all:'全部状态',approval:'待确认记录',pending:'待执行',running:'执行中',waiting:'等待',completed:'完成',failed:'失败',cancelled:'已取消'}).map(([k,t])=>h('option',{key:k,value:k},t))),
+          h('input',{style:{...wideStyle,maxWidth:'86%'},placeholder:'搜索已加载的目标、任务编号或尾号',value:query,onChange:e=>setQuery(e.target.value)}),
+          h(SButton,{onClick:()=>load(),disabled:busy},busy?'读取中…':'刷新')),
+        h('p',{style:workHint},'展开目标查看步骤、审批和结果。原发起人可在 QQ 发送 --help，或用「继续目标 #编号」「取消目标 #编号」。'),
+        err?h('div',{role:'alert'},err):null,
+        !busy&&!err&&!visible.length?h('p',{style:workHint},goals.length?'没有符合条件的目标。':'暂无目标。普通聊天不会创建任务。'):null,
+        h('div',{style:{maxHeight:430,overflowY:'auto'}},visible.map(g=>{
+          var c=g.consent
+          return h('details',{key:g.id,style:{padding:'10px 0',borderTop:'1px solid '+T.border,overflowWrap:'anywhere'}},
+            h('summary',{style:{cursor:'pointer',lineHeight:1.7}},
+              h('strong',{style:{color:g.state==='failed'?T.danger:g.state==='completed'?T.success:T.primary}},g.label),
+              '　',g.text.slice(0,72),g.text.length>72?'…':'',
+              h('div',{style:workHint},'#',g.id,' · ',g.scope==='group'?'QQ群':'QQ 私聊',g.peer,' · 发起人 ',g.actor,' · ',new Date(g.updated).toLocaleString(),
+                c?(c.active?' · 已确认 '+c.count+'/'+c.total:' · 确认失效'):'',g.jobId?' · 任务 '+g.jobId:'')),
+            h('div',{style:{...workHint,padding:'8px 12px',whiteSpace:'pre-wrap',background:T.cardHi}},
+              h('strong',null,'目标与验收'),h('div',null,g.text),h('div',null,g.accept),
+              h('strong',null,'关联任务与工具'),
+              g.jobId?h('div',null,g.jobId,' · ',g.schedule?(g.schedule.enabled?'已启用':'已停用')+' · 已触发 '+g.schedule.fired+' 次'+(g.schedule.next?' · 下次 '+new Date(g.schedule.next).toLocaleString():''):'未找到对应任务'):null,
+              g.tasks.length?g.tasks.map((t,i)=>h('div',{key:i},t.at?new Date(t.at).toLocaleString()+' · ':'',t.name,' · ',t.status,t.receipt?' · 回执 '+t.receipt:'')):h('div',null,'尚无执行步骤'),
+              h('strong',null,'审批记录'),c?h('div',null,'截止 ',new Date(c.until).toLocaleString()):null,
+              g.audit.length?g.audit.map((a,i)=>h('div',{key:i},new Date(a.at).toLocaleString(),' · ',a.source,' ',a.actor,' · ',a.action)):h('div',null,'无记录'),
+              h('strong',null,'执行结果'),h('div',null,g.note||g.label),g.result?h('div',null,g.result):null))
+        })),
+        next?h(SButton,{disabled:busy,onClick:()=>load(next)},'加载更早的目标'):null)
+    }
+
     function TimersPage(props) {
       // 多账号: 定时任务按当前账号 schedDir(={cwd}/.qqbot)
       var _tmSD = props && props.acct && props.acct.schedDir ? String(props.acct.schedDir) : ''
@@ -3025,6 +3245,7 @@ window.__ModuleLoader__.load({
           }),
           msg ? h('p', { style: { fontSize: T.fsSm, color: T.success } }, msg) : null))
       return h('div', { style: { width: '100%', color: 'var(--qqs-text,#1f2329)' } },
+        h(GoalPanel, { ns: props.acct && props.acct.ns }),
         h('div', { style: { display: 'flex', gap: 14, alignItems: 'flex-start', flexWrap: 'wrap' } }, leftCol, rightCol),
         props && props.close ? h('button', { className: 'qqs-btn', onClick: props.close, style: { float: 'right', marginTop: 6 } }, '完成') : null)
     }
@@ -4170,7 +4391,7 @@ try { ensureDockCss10() } catch (e) {}
         //   巡检更久，以前 20s 一刀切 → 面板超时报「失败：?」，服务端其实已发出（实锤）
         var ac2 = (typeof AbortController !== 'undefined') ? new AbortController() : null
         var tm2 = ac2 ? setTimeout(function () { try { ac2.abort() } catch (eT2) {} }, timeoutMs || 20000) : null
-        return fetch('/api/qqbot-settings/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), signal: ac2 ? ac2.signal : undefined })
+        return fetch(String(path || '').charAt(0) === '/' ? String(path) : '/api/qqbot-settings/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), signal: ac2 ? ac2.signal : undefined })
           .then(function (r) { if (tm2) clearTimeout(tm2); return r.json().catch(function () { return null }) })
           .catch(function () { if (tm2) clearTimeout(tm2); return null })
       }
@@ -4214,7 +4435,7 @@ try { ensureDockCss10() } catch (e) {}
       scheduleVersionPoll()
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
-      var state = { ns: '', pluginVersion: '', needRestart: false, runningVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', tgSyncErr: '', tgDirty: false, hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
+      var state = { ns: '', pluginVersion: '', needRestart: false, runningVersion: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], dirAccounts: [], dirObjects: [], dirRevision: '', dirLoadedAt: 0, dirErr: '', chatPlatform: 'all', chatAccount: 'all', chatKind: 'all', chatTarget: null, rosterPlatform: 'all', rosterAccount: 'all', joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', tgSyncErr: '', tgDirty: false, hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
       // 🗂 自定义目标分组(仿 QQ 分组): 2026-09-12 起**host 持久化**({dataRoot}/.qqbot/target-groups.json),
       // localStorage 只当秒开缓存 —— 这样 **AI 与主人共用同一份分组**(agent 侧 broadcast_send 可直接写分组名群发),
       // 顺带修掉"换个浏览器分组就没了"的老毛病。
@@ -8957,7 +9178,7 @@ dyQueueLoad()
         }).catch(function () { var h8 = panel ? panel.querySelector('#dk-out-hint') : null; if (h8) h8.textContent = '保存失败: 读取异常' })
       }
       function refreshAll() {
-        loadGroups(); loadC2cs()
+        loadGroups(); loadC2cs(); loadChannelDirectory()
       }
       // v39：版本请求带序号 + 面板生命周期；旧响应/关闭后响应不得回写。
       var VERSION_POLL_MS = 30000
@@ -8981,6 +9202,7 @@ dyQueueLoad()
           state.installedVersion = d.installed ? String(d.installed) : ''
           state.runningVersion = d.running ? String(d.running) : ''
           state.installUnknown = d.installedUnknown === true || d.installExists === false
+          state.developer = !!d.developer
           state.needRestart = !!d.needRestart
           state.versionInSync = d.inSync !== false
           state.versionSummary = d.summary ? String(d.summary) : ''
@@ -9010,6 +9232,259 @@ dyQueueLoad()
           state.versionFailedAt = Date.now()
           if (open) paintHead()
           return null
+        })
+      }
+      // ── 🌐 跨渠道统一会话目录（QQ / 微信 / 小天才）──
+      // 唯一数据源是 /api/qqbot-settings/memory-panel?directoryOnly=1 返回的 channel-directory；
+      // 未安装可选渠道插件时目录只有 QQ，常用界面保持原样，不依赖插件存在。
+      function platformText(p) {
+        return p === 'qq' ? 'QQ' : p === 'wechat' ? '微信' : p === 'xtc' ? '小天才' : p === 'unknown' ? '来源未知' : (p === 'global' ? '共享' : String(p || ''))
+      }
+      function scopeOfKind(kind) { return kind === 'group' ? 'group' : 'c2c' }
+      function kindOfScope(scope) { return scope === 'group' ? 'group' : 'person' }
+      function qqDirAccount() {
+        var a = (state.dirAccounts || []).filter(function (x) { return x && x.platform === 'qq' })[0]
+        return a ? { platform: 'qq', id: a.id, label: a.label || 'QQ', online: a.online !== false } : { platform: 'qq', id: 'qq:current', label: 'QQ', online: true }
+      }
+      function dirAccountById(platform, id) {
+        return (state.dirAccounts || []).filter(function (a) { return a && a.platform === platform && a.id === id })[0] || null
+      }
+      function applyDirectoryData(dir) {
+        if (!dir || dir.ok === false) return false
+        state.dirAccounts = Array.isArray(dir.accounts) ? dir.accounts : []
+        state.dirObjects = Array.isArray(dir.objects) ? dir.objects : []
+        state.dirRevision = String(dir.revision || '')
+        state.dirLoadedAt = Date.now()
+        state.dirErr = ''
+        return true
+      }
+      function loadChannelDirectory() {
+        var gen = viewGenNow()
+        return api('memory-panel', 'directoryOnly=1', 12000).then(function (d) {
+          if (stale(gen)) return null
+          if (d && d.directory && applyDirectoryData(d.directory)) {
+            // 当前外部目标如果被新快照移除，清掉旧选择，避免继续往不存在对象发送
+            if (state.chatTarget && state.chatTarget.platform !== 'qq' && !findUnifiedRowByKey(state.chatTarget.key)) state.chatTarget = null
+          } else {
+            if (!state.dirLoadedAt) state.dirErr = (d && (d.error || d.msg)) || '渠道目录读取失败'
+            state.dirLoadedAt = Date.now()
+          }
+          if (state.tab === 'chat' || state.tab === 'roster') paintBody()
+          return d && d.directory
+        }).catch(function () {
+          if (stale(gen)) return null
+          if (!state.dirLoadedAt) state.dirErr = '渠道目录读取失败'
+          state.dirLoadedAt = Date.now()
+          return null
+        })
+      }
+      function unifiedAllRows() {
+        var rows = []
+        var seen = {}
+        var qa = qqDirAccount()
+        var qobj = {}
+        ;(state.dirObjects || []).forEach(function (o) { if (o && o.platform === 'qq') qobj[o.kind + ':' + o.rawId] = o })
+        function pushRow(r) {
+          var k = r.platform + '|' + r.accountId + '|' + r.kind + '|' + r.rawId
+          if (seen[k]) return
+          seen[k] = 1
+          rows.push(r)
+        }
+        ;(state.groups || []).forEach(function (g) {
+          var o = qobj['group:' + g.gid]
+          pushRow({
+            key: 'group:' + g.gid, platform: 'qq', accountId: qa.id, accountLabel: qa.label,
+            kind: 'group', scope: 'group', rawId: g.gid, id: g.gid, name: g.name || '',
+            lastSeen: Number(g.lastAt) || 0, count: 0, priority: !!(o && o.priority),
+            priorityExplicit: !!(o && o.priorityExplicit), canManage: true, historical: false, broadcast: true, source: 'qq'
+          })
+        })
+        ;(state.c2cs || []).forEach(function (c) {
+          var o = qobj['person:' + c.id]
+          pushRow({
+            key: 'c2c:' + c.id, platform: 'qq', accountId: qa.id, accountLabel: qa.label,
+            kind: 'person', scope: 'c2c', rawId: c.id, id: c.id, name: c.name || '',
+            lastSeen: Number(c.lastSeen) || 0, count: Number(c.count) || 0, priority: !!(o && o.priority),
+            priorityExplicit: !!(o && o.priorityExplicit), canManage: true, historical: false, broadcast: true, source: 'qq'
+          })
+        })
+        ;(state.dirObjects || []).forEach(function (o) {
+          if (!o || !o.platform || o.platform === 'qq' || o.platform === 'global' || o.platform === 'unknown') return
+          var act = o.activity || {}
+          pushRow({
+            key: 'dir:' + (o.key || (o.platform + ':' + o.accountId + ':' + o.kind + ':' + o.rawId)),
+            platform: o.platform, accountId: o.accountId, accountLabel: o.accountLabel || o.accountId || platformText(o.platform),
+            kind: o.kind === 'group' ? 'group' : 'person', scope: scopeOfKind(o.kind),
+            rawId: o.rawId, id: o.rawId, name: o.name || '',
+            lastSeen: Number(act.lastAt) || 0, count: Number(act.messages) || 0,
+            priority: !!o.priority, priorityExplicit: !!o.priorityExplicit, canManage: !!o.canManage,
+            historical: !!o.historical || o.pluginState === 'historical', broadcast: false,
+            source: o.source || 'directory', dirObj: o, relation: o.relation || '', warning: o.warning || ''
+          })
+        })
+        return rows
+      }
+      function findUnifiedRowByKey(key) {
+        if (!key) return null
+        var rows = unifiedAllRows()
+        for (var i = 0; i < rows.length; i++) if (rows[i].key === key) return rows[i]
+        return null
+      }
+      function findUnifiedRowByTarget(t) {
+        if (!t) return null
+        var rows = unifiedAllRows()
+        for (var i = 0; i < rows.length; i++) {
+          var r = rows[i]
+          if (r.platform === t.platform && r.accountId === t.accountId && r.kind === t.kind && r.rawId === t.rawId) return r
+        }
+        return null
+      }
+      function accountOptionsFor(platform, includeAll) {
+        var out = []
+        var seen = {}
+        function add(a) {
+          if (!a) return
+          var k = a.platform + '|' + a.id
+          if (seen[k]) return
+          seen[k] = 1
+          out.push({ platform: a.platform, id: a.id, label: a.label || a.id, online: a.online !== false, state: a.state || '' })
+        }
+        if (!platform || platform === 'all' || platform === 'qq') add(qqDirAccount())
+        ;(state.dirAccounts || []).forEach(function (a) {
+          if (!a) return
+          if (platform && platform !== 'all' && a.platform !== platform) return
+          add(a)
+        })
+        ;(state.dirObjects || []).forEach(function (o) {
+          if (!o || !o.accountId) return
+          if (platform && platform !== 'all' && o.platform !== platform) return
+          var known = (state.dirAccounts || []).some(function (a) { return a && a.platform === o.platform && a.id === o.accountId })
+          if (!known) add({ platform: o.platform, id: o.accountId, label: o.accountLabel || o.accountId, online: o.pluginState === 'active', state: o.pluginState })
+        })
+        return out
+      }
+      function filterUnifiedRows(rows, platform, account, scope, q) {
+        var qq = String(q || '').trim().toLowerCase()
+        return rows.filter(function (r) {
+          if (platform && platform !== 'all' && r.platform !== platform) return false
+          if (account && account !== 'all' && r.accountId !== account) return false
+          if (scope && scope !== 'all' && r.scope !== scope) return false
+          if (!qq) return true
+          return String(r.name || '').toLowerCase().indexOf(qq) >= 0
+            || String(r.rawId || '').toLowerCase().indexOf(qq) >= 0
+            || String(r.accountLabel || '').toLowerCase().indexOf(qq) >= 0
+            || platformText(r.platform).toLowerCase().indexOf(qq) >= 0
+        })
+      }
+      function rowToChatTarget(r) {
+        if (!r) return null
+        return {
+          key: r.key, platform: r.platform, accountId: r.accountId, accountLabel: r.accountLabel,
+          kind: r.kind, scope: scopeOfKind(r.kind), rawId: r.rawId, id: r.rawId, name: r.name || '',
+          canManage: r.canManage !== false, historical: !!r.historical, priority: !!r.priority,
+          dirObj: r.dirObj || null, accountLegacy: r.accountId === 'wechat-legacy'
+        }
+      }
+      function sameChatTarget(a, b) {
+        return !!(a && b && a.platform === b.platform && a.accountId === b.accountId && a.kind === b.kind && String(a.rawId) === String(b.rawId))
+      }
+      function knownPlatforms() {
+        var set = { qq: 1 }
+        ;(state.dirAccounts || []).forEach(function (a) { if (a && a.platform) set[a.platform] = 1 })
+        ;(state.dirObjects || []).forEach(function (o) { if (o && o.platform && o.platform !== 'global' && o.platform !== 'unknown') set[o.platform] = 1 })
+        return ['qq', 'wechat', 'xtc'].filter(function (p) { return set[p] })
+      }
+      function platformFilterHtml(id, cur) {
+        var ps = knownPlatforms()
+        if (ps.indexOf(cur) < 0) cur = 'all'
+        return '<select class="qqs-sel" id="' + id + '" title="按平台筛选" style="min-width:96px">'
+          + '<option value="all"' + (cur === 'all' ? ' selected' : '') + '>全部平台</option>'
+          + ps.map(function (p) { return '<option value="' + esc(p) + '"' + (cur === p ? ' selected' : '') + '>' + esc(platformText(p)) + '</option>' }).join('')
+          + '</select>'
+      }
+      function accountFilterHtml(id, platform, cur) {
+        var accs = accountOptionsFor(platform || 'all', true)
+        if (!cur || cur === 'all' || !accs.some(function (a) { return a.platform + '|' + a.id === cur })) cur = 'all'
+        return '<select class="qqs-sel" id="' + id + '" title="按账号筛选" style="min-width:140px">'
+          + '<option value="all"' + (cur === 'all' ? ' selected' : '') + '>全部账号</option>'
+          + accs.map(function (a) {
+            var v = a.platform + '|' + a.id
+            var tail = a.online ? '' : (a.state === 'historical' ? '·历史' : '·离线')
+            return '<option value="' + esc(v) + '"' + (cur === v ? ' selected' : '') + '>' + esc(platformText(a.platform) + ' · ' + (a.label || a.id) + tail) + '</option>'
+          }).join('')
+          + '</select>'
+      }
+      function selectedAccountId(cur) {
+        if (!cur || cur === 'all' || String(cur).indexOf('|') < 0) return 'all'
+        return String(cur).split('|').slice(1).join('|')
+      }
+      function chatTargetRows() {
+        var k = state.chatKind === 'person' ? 'c2c' : (state.chatKind === 'group' ? 'group' : 'all')
+        return filterUnifiedRows(unifiedAllRows(), state.chatPlatform, state.chatAccount === 'all' ? 'all' : selectedAccountId(state.chatAccount), k, state.targetQ)
+      }
+      function currentChatTarget() {
+        if (state.chatTarget && state.chatTarget.platform !== 'qq') {
+          var ext = findUnifiedRowByTarget(state.chatTarget)
+          return ext ? rowToChatTarget(ext) : state.chatTarget
+        }
+        var scope = state.sendScope === 'c2c' ? 'c2c' : 'group'
+        var id = scope === 'c2c' ? state.sendTo : state.gid
+        if (!id) return null
+        var row = findUnifiedRowByKey((scope === 'c2c' ? 'c2c:' : 'group:') + id)
+        if (row) return rowToChatTarget(row)
+        var qa = qqDirAccount()
+        return { key: (scope === 'c2c' ? 'c2c:' : 'group:') + id, platform: 'qq', accountId: qa.id, accountLabel: qa.label, kind: kindOfScope(scope), scope: scope, rawId: String(id), id: String(id), name: scope === 'c2c' ? (c2cSelName() || state.sendName || '') : (groupSelName() || ''), canManage: true, historical: false }
+      }
+      function chatTargetOptionsHtml() {
+        var rows = chatTargetRows()
+        var curT = currentChatTarget()
+        var curKey = curT ? curT.key : ''
+        var found = false
+        var opts = rows.map(function (r) {
+          var selected = r.key === curKey
+          if (selected) found = true
+          var icon = r.kind === 'group' ? '👥' : '👤'
+          var flags = (r.priority ? ' ⭐' : '') + (r.historical || r.canManage === false ? ' 🔒历史' : '')
+          var label = '[' + platformText(r.platform) + '·' + (r.accountLabel || r.accountId) + '] ' + icon + ' ' + (r.name || String(r.rawId).slice(-8)) + flags
+          return '<option value="' + esc(r.key) + '"' + (selected ? ' selected' : '') + '>' + esc(label) + '</option>'
+        }).join('')
+        return '<option value=""' + (!found ? ' selected' : '') + '>请选择会话（QQ / 微信 / 小天才）</option>' + opts
+      }
+      function rowByKeyOrNull(key) {
+        var rows = unifiedAllRows()
+        for (var i = 0; i < rows.length; i++) if (rows[i].key === key) return rows[i]
+        return null
+      }
+      function selectChatTargetByKey(key) {
+        var row = rowByKeyOrNull(key)
+        if (!row) { state.chatTarget = null; return }
+        state.chatTarget = rowToChatTarget(row)
+        // QQ 目标同时回填旧状态，群发/成员/特别关心等 QQ 功能继续沿用原逻辑
+        if (row.platform === 'qq') {
+          state.sendScope = row.kind === 'group' ? 'group' : 'c2c'
+          if (row.kind === 'group') { state.gid = row.rawId; state.sendName = '' } else { state.sendTo = row.rawId; state.sendName = row.name || '' }
+        }
+        state.chatItems = []; state.chatErr = ''; state.chatMore = false; state.chatOldest = 0; state.chatNewest = 0
+        state._chatReq = (state._chatReq || 0) + 1
+        loadChat(true)
+        syncCare()
+      }
+      function toggleDirectoryCare(row, on) {
+        if (!row || row.platform === 'qq' || !row.canManage) return
+        state.dirCareBusy = true
+        apiPost('/api/qqbot-settings/memory-panel', {
+          action: 'directory-care', platform: row.platform, accountId: row.accountId, kind: row.kind,
+          rawId: row.rawId, on: !!on, revision: state.dirRevision
+        }, 12000).then(function (d) {
+          state.dirCareBusy = false
+          if (d && d.ok && d.directory) applyDirectoryData(d.directory)
+          else state.msg = '修改特别关心失败：' + ((d && (d.error || d.msg)) || '未知错误')
+          if (state.tab === 'chat' || state.tab === 'roster' || state.tab === 'memory') paintBody()
+          if (state.tab === 'chat') { syncCare(); if (state.memPanel === null) {} }
+        }).catch(function () {
+          state.dirCareBusy = false
+          state.msg = '修改特别关心失败：网络错误'
+          paintBody()
         })
       }
       function loadGroups() {
@@ -9114,11 +9589,16 @@ dyQueueLoad()
         try { var d = new Date(ts); var mm = d.getMonth() + 1; var hh = d.getHours() < 10 ? '0' + d.getHours() : d.getHours(); var mi = d.getMinutes() < 10 ? '0' + d.getMinutes() : d.getMinutes(); return mm + '/' + d.getDate() + ' ' + hh + ':' + mi } catch (e) { return '' }
       }
       function rosterSelN() { var n = 0; for (var k in state.rosterSel) { if (state.rosterSel[k]) n++ } return n }
+      function unifiedRosterRows() {
+        var acc = state.rosterAccount === 'all' ? 'all' : selectedAccountId(state.rosterAccount)
+        var rows = filterUnifiedRows(unifiedAllRows(), state.rosterPlatform, acc, state.rosterScope, state.rosterQ)
+        return rows.sort(function (a, b) { return (b.lastSeen || 0) - (a.lastSeen || 0) })
+      }
       function renderRosterList() {
         if (!panel || !open) return
         var box = panel.querySelector('#dk-roster-list')
         if (!box) return
-        var rows = rosterRows()
+        var rows = (state.tab === 'send') ? rosterRows() : unifiedRosterRows()
         // 🗂 分组筛选(仅"选目标"页生效): 选中某分组 → 只列该组成员(2026-09-10)
         if (state.tab === 'send' && state.tgCur) {
           var curG = (state.tgGroups || []).filter(function (g2) { return g2 && g2.id === state.tgCur })[0]
@@ -9134,8 +9614,21 @@ dyQueueLoad()
         var html = ''
         rows.forEach(function (r) {
           var on = !!state.rosterSel[r.key]
-          var tail = r.id.length > 10 ? '…' + r.id.slice(-6) : r.id
+          var tail = String(r.rawId || r.id || '').length > 10 ? '…' + String(r.rawId || r.id).slice(-6) : String(r.rawId || r.id || '')
           var nm = r.name || '(未知名)'
+          var isQQ = r.platform === 'qq'
+          var pBadge = '<span style="font-size:10px;padding:0 5px;border-radius:6px;background:#eef2ff;color:#3b5bdb;flex:none">' + esc(platformText(r.platform)) + '·' + esc(r.accountLabel || r.accountId || '') + '</span>'
+          if (!isQQ) {
+            var canManage = r.canManage !== false && !r.historical
+            html += '<div class="dk-item" style="background:' + (r.priority ? '#fff7e6' : 'transparent') + '">'
+              + pBadge
+              + '<span style="flex:1;min-width:0;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap"><b>' + esc(nm) + '</b>'
+              + '<span style="color:#aaa;font-size:11px">' + (r.kind === 'group' ? '👥 群' : '👤 私聊') + ' · ' + esc(tail) + (r.historical ? ' · 🔒历史只读' : '') + '</span></span>'
+              + (canManage ? '<button class="dk-btn" style="font-size:11px" data-roster-open="' + esc(r.key) + '">打开聊天</button>' : '')
+              + (r.canManage ? '<button class="dk-btn" style="font-size:11px" data-roster-care="' + esc(r.key) + '" title="统一特别关心（按渠道账号隔离）">' + (r.priority ? '★ 已关心' : '☆ 关心') + '</button>' : '')
+              + '<span style="color:#9aa0a8;font-size:11px;flex:none">' + fmtRosterTime(r.lastSeen) + '</span></div>'
+            return
+          }
           html += '<label class="dk-item" style="cursor:pointer;background:' + (on ? '#f1ecff' : 'transparent') + '">'
             + '<input type="checkbox" data-rkey="' + r.key + '"' + (on ? ' checked' : '') + ' style="accent-color:#7c6cf0;flex:none">'
             + '<span style="flex:1;min-width:0;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap"><b>' + esc(nm) + '</b>'
@@ -9155,6 +9648,16 @@ dyQueueLoad()
         if (!panel) return
         var qEl = panel.querySelector('#dk-roster-q')
         if (qEl) qEl.oninput = function (e) { state.rosterQ = e.target.value; renderRosterList() }
+        var rp = panel.querySelector('#dk-roster-platform')
+        if (rp) rp.onchange = function (e) { state.rosterPlatform = e.target.value || 'all'; state.rosterAccount = 'all'; paintBody() }
+        var ra = panel.querySelector('#dk-roster-account')
+        if (ra) ra.onchange = function (e) {
+          var v = e.target.value || 'all'
+          state.rosterAccount = v
+          // 全部平台下直接选具体账号时同时锁定所属平台，避免同 ID 的其他平台账号对象串入
+          if (v && v !== 'all' && v.indexOf('|') >= 0) state.rosterPlatform = v.split('|')[0] || state.rosterPlatform
+          paintBody()
+        }
         var scopes = panel.querySelectorAll('input[name="dk-rscope"]')
         scopes.forEach(function (r) { r.onchange = function () { state.rosterScope = r.value; renderRosterList() } })
         var ref = panel.querySelector('#dk-roster-refresh')
@@ -9176,6 +9679,28 @@ dyQueueLoad()
         }
         var box = panel.querySelector('#dk-roster-list')
         if (box) box.onclick = function (e) {
+          var act = e.target && e.target.closest ? e.target.closest('[data-roster-open],[data-roster-care]') : null
+          if (act) {
+            var k = act.getAttribute('data-roster-open') || act.getAttribute('data-roster-care')
+            var row = rowByKeyOrNull(k)
+            if (row && act.hasAttribute('data-roster-open')) {
+              state.chatPlatform = row.platform
+              state.chatAccount = row.platform + '|' + row.accountId
+              state.chatKind = row.kind === 'group' ? 'group' : 'person'
+              state.targetQ = ''
+              state.tab = 'chat'
+              state.chatTarget = rowToChatTarget(row)
+              if (row.platform === 'qq') {
+                state.sendScope = row.kind === 'group' ? 'group' : 'c2c'
+                if (row.kind === 'group') state.gid = row.rawId
+                else { state.sendTo = row.rawId; state.sendName = row.name || '' }
+              }
+              paintBody()
+              loadChat(true)
+              return
+            }
+            if (row && act.hasAttribute('data-roster-care')) { toggleDirectoryCare(row, !row.priority); return }
+          }
           var cb = e.target
           while (cb && cb !== box && !(cb.tagName === 'INPUT' && cb.type === 'checkbox')) cb = cb.parentNode
           if (!cb || cb === box) return
@@ -9871,6 +10396,7 @@ dyQueueLoad()
         if (state.installUnknown) {
           return '运行 v' + esc(run || '?') + ' · 安装目标未知（查不到有效安装副本）' + degradedNote + staleNote
         }
+        if (state.developer && state.versionContentChanged && !state.needRestart) return '开发模式 · v' + esc(run) + ' · 本地代码已变化' + degradedNote + staleNote
         if (state.needRestart) {
           if (state.versionContentChanged && run && inst && run === inst) return '⚠ 已安装 v' + esc(inst) + ' 内容已更新，仍运行 v' + esc(run) + '，需重启' + degradedNote + staleNote
           return '⚠ 已安装 v' + esc(inst || '?') + '，运行 v' + esc(run || '?') + '，需重启' + degradedNote + staleNote
@@ -9932,6 +10458,14 @@ dyQueueLoad()
         state.wantPeer = null
         state.msg = ''
         state.rosterSel = {}
+        // 统一会话筛选/当前目标：切 QQ 账号不能把旧账号的会话选择带到新账号
+        state.chatTarget = null
+        state.chatPlatform = 'all'
+        state.chatAccount = 'all'
+        state.rosterPlatform = 'all'
+        state.rosterAccount = 'all'
+        state.targetQ = ''
+        try { if (state.memDir) { state.memDir.platform = ''; state.memDir.account = ''; state.memDir.view = 'all' } } catch (eMD) {}
         // 群/私聊/成员列表：不清就会把上一个账号的群名、对象 id 显示在新账号页面上
         state.groups = []
         state.c2cs = []
@@ -9958,13 +10492,16 @@ dyQueueLoad()
       function applyTargetFilter(panel, state) {
         var q = String(state.targetQ || '').trim().toLowerCase()
         var scope = state.sendScope
-        var sel = scope === 'c2c' ? panel.querySelector('#dk-c2c') : panel.querySelector('#dk-gid')
+        // 统一聊天页目标是跨渠道下拉；旧选目标页仍使用 QQ 专用的 dk-c2c / dk-gid。
+        var unified = panel.querySelector('#dk-chat-target')
+        var sel = unified || (scope === 'c2c' ? panel.querySelector('#dk-c2c') : panel.querySelector('#dk-gid'))
         if (!sel) return
-        var selVal = scope === 'c2c' ? state.sendTo : state.gid
+        var selVal = sel.value || (scope === 'c2c' ? state.sendTo : state.gid)
         var opts = sel.querySelectorAll('option')
         var shown = 0, total = 0
         for (var i = 0; i < opts.length; i++) {
           var o = opts[i]
+          if (o.value === '' && opts.length > 1) { o.hidden = false; continue }
           total++
           var keep = !q || o.textContent.toLowerCase().indexOf(q) >= 0 || o.value === selVal
           o.hidden = !keep
@@ -10099,6 +10636,12 @@ dyQueueLoad()
         if (s.indexOf('group:') === 0) return '群聊'
         return '会话'
       }
+      function maskMemRawId(s) {
+        s = String(s || '')
+        if (!s) return ''
+        if (s.length <= 8) return s.slice(0, 2) + '…' + s.slice(-2)
+        return s.slice(0, 4) + '…' + s.slice(-4)
+      }
       function bondPhase(a, t) {
         var v = (Number(a) || 0) * 0.6 + (Number(t) || 0) * 0.4
         if (v >= 80) return '很亲近'
@@ -10131,6 +10674,93 @@ dyQueueLoad()
         } catch (eMB) {
           return '<div class="dk-empty">记忆页渲染出错：' + esc(String((eMB && eMB.message) || eMB)) + '（把这句话发给主人就能定位）</div>'
         }
+      }
+      // ── 🧭 跨渠道统一管理（只在数据来自真实目录投影时出现；旧后端无此字段就不画，兼容旧实例）──
+      function memDirCards(d, dir, fd) {
+        var cards = (dir.cards || []).filter(function (c) {
+          if (fd.platform && c.platform !== fd.platform) return false
+          if (fd.account && (c.accountId !== fd.account || c.platform !== fd.platform)) return false
+          return true
+        })
+        if (!cards.length) return '<div class="dk-empty" style="font-size:11px">当前筛选下没有印象/事实记录。没有卡的联系人仍在上面的列表里，可以单独查看。</div>'
+        return cards.map(function (c) {
+          return '<div class="dk-row" style="align-items:flex-start;flex-direction:column;gap:3px;padding:6px 0;border-bottom:1px dashed #eee">'
+            + '<div style="font-size:11px;font-weight:600">[' + esc(c.platformLabel || c.platform) + ' · ' + esc(c.accountLabel || '') + '] ' + esc(c.name || '未命名') + ' <span style="color:#999;font-weight:400">' + esc(c.kindLabel || '') + ' · ' + esc(c.source || '') + (c.linked ? '' : ' · 未绑定对象') + '</span>'
+            + (c.editable ? ' <button type="button" class="dk-btn" data-mem-dir-card-edit="1" data-scope="' + esc(c.scope || '') + '" data-key="' + esc(c.key || '') + '" data-text="' + esc(c.text || '') + '" style="font-size:10px;padding:1px 7px;height:22px">✏ 编辑</button>' : '')
+            + '</div>'
+            + (c.rawId ? '<div style="font-size:10px;color:#999;word-break:break-all">ID: ' + esc(maskMemRawId(c.rawId)) + '</div>' : '')
+            + '<div style="font-size:11px;color:#555;line-height:1.55;white-space:pre-wrap">' + esc(String(c.text || '').slice(0, 500)) + '</div>'
+            + (!c.linked ? '<div style="font-size:10px;color:#b54708">来源作用域无法唯一确认到某个原始 ID，只作为共享/未归属画像展示，不强行挂到同名联系人。</div>' : '')
+            + (c.warning ? '<div style="font-size:10px;color:#b54708">' + esc(c.warning) + '</div>' : '')
+            + '</div>'
+        }).join('')
+      }
+      function memDirHtml(d) {
+        var dir = d && d.directory
+        if (!dir || !dir.ok) return ''
+        var fd = state.memDir || (state.memDir = { platform: '', account: '', view: 'all' })
+        var objs = Array.isArray(dir.objects) ? dir.objects : []
+        var cards = Array.isArray(dir.cards) ? dir.cards : []
+        var accounts = Array.isArray(dir.accounts) ? dir.accounts : []
+        var sum = dir.summary || {}
+        var chip = function (field, val, label, on, platform) {
+          return '<button type="button" class="dk-btn" data-mem-dir-set="' + esc(field) + '" data-mem-dir-val="' + esc(val) + '"' + (platform ? ' data-mem-dir-platform="' + esc(platform) + '"' : '') + ' style="font-size:10px;padding:1px 7px;height:22px;' + (on ? 'font-weight:700;border-color:#7c5cff;background:#f3f0ff;color:#5f3dc4' : '') + '">' + esc(label) + '</button>'
+        }
+        var hd = '<div style="font-size:11px;color:#666;line-height:1.6;margin:2px 0 5px">按 <b>平台 → 账号 → 对象类型 → 原始 ID</b> 分开管理；同一联系人/同名群不会跨平台合并。改动「特别关心」只写当前平台账号的偏好，不改消息库，也不删除历史。</div>'
+        hd += '<div class="dk-row" style="gap:4px;flex-wrap:wrap;margin:3px 0">'
+          + chip('platform', '', '全部平台', !fd.platform)
+          + ['qq', 'wechat', 'xtc', 'global', 'unknown'].filter(function (p) { return p === 'qq' || accounts.some(function (a) { return a.platform === p }) || objs.some(function (o) { return o.platform === p }) || cards.some(function (c) { return c.platform === p }) }).map(function (p) {
+            var label = p === 'qq' ? 'QQ' : p === 'wechat' ? '微信' : p === 'xtc' ? '小天才' : p === 'global' ? '共享画像' : '来源未知'
+            return chip('platform', p, label, fd.platform === p)
+          }).join('') + '</div>'
+        var accs = accounts.filter(function (a) { return !fd.platform || a.platform === fd.platform })
+        if (fd.account && !accs.some(function (a) { return a.id === fd.account })) fd.account = ''
+        if (accs.length > 1 || fd.platform) {
+          hd += '<div class="dk-row" style="gap:4px;flex-wrap:wrap;margin:3px 0">' + chip('account', '', '全部账号', !fd.account)
+            + accs.map(function (a) { return chip('account', a.id, (a.platformLabel || a.platform) + ' · ' + (a.label || a.id), fd.account === a.id, a.platform) }).join('') + '</div>'
+        }
+        // 渠道当前状态/能力：在线快照、历史离线、群列表到底完不完整，都在这里直说。
+        hd += '<div style="font-size:10px;color:#777;line-height:1.6;margin:3px 0 5px">' + accounts.map(function (a) {
+          var st = a.online ? '当前在线' : (a.status === 'stale' || a.status === 'unavailable' || a.status === 'superseded' ? '快照过期/身份暂不可用（证据未知）' : (a.status === 'historical' || a.status === 'unknown' ? '仅历史数据' : String(a.status || '状态未知')))
+          var cap = a.platform === 'qq' ? '群列表来源：' + (a.capabilities && a.capabilities.groupListReason || 'QQ 群注册表')
+            : a.platform === 'wechat' ? ((a.capabilities && a.capabilities.completeGroupList ? '群列表完整：' : '群列表受限：') + (a.capabilities && a.capabilities.groupListReason || ''))
+            : (a.capabilities && a.capabilities.groupListReason || '')
+          return '<div>[' + esc(a.platformLabel || a.platform) + ' · ' + esc(a.label || a.id) + '] ' + esc(st) + (cap ? ' · ' + esc(cap) : '') + '</div>'
+        }).join('') + '</div>'
+        var filtered = objs.filter(function (o) {
+          if (fd.platform && o.platform !== fd.platform) return false
+          if (fd.account && (o.accountId !== fd.account || o.platform !== fd.platform)) return false
+          return true
+        })
+        var views = [['all', '总览', filtered], ['contacts', '联系人', filtered.filter(function (o) { return o.kind === 'person' })], ['groups', '群聊', filtered.filter(function (o) { return o.kind === 'group' })], ['sessions', '现有会话', filtered.filter(function (o) { return o.activity && o.activity.messages > 0 })], ['cards', '印象/事实', null], ['care', '特别关心', filtered.filter(function (o) { return o.priority === true })]]
+        var cur = views.filter(function (v) { return v[0] === fd.view })[0] || views[0]
+        hd += '<div class="dk-row" style="gap:4px;flex-wrap:wrap;margin:5px 0 3px">' + views.map(function (v) {
+          var n = v[0] === 'cards' ? cards.filter(function (c) { return (!fd.platform || c.platform === fd.platform) && (!fd.account || (c.accountId === fd.account && c.platform === fd.platform)) }).length : (v[2] || []).length
+          return '<button type="button" class="dk-btn" data-mem-dir-set="view" data-mem-dir-val="' + v[0] + '" style="font-size:10px;padding:1px 7px;height:22px;' + (fd.view === cur[0] ? 'font-weight:700;border-color:#7c5cff;background:#f3f0ff;color:#5f3dc4' : '') + '">' + v[1] + ' ' + n + '</button>'
+        }).join('') + '</div>'
+        if (cur[0] === 'cards') {
+          hd += memDirCards(d, dir, fd)
+        } else if (!cur[2].length) {
+          hd += '<div class="dk-empty" style="font-size:11px">当前筛选下没有对象。' + (cur[0] === 'care' ? '可切到「联系人/群聊」点「设为特别关心」。' : '') + '</div>'
+        } else {
+          hd += cur[2].map(function (o) {
+            var ps = o.pluginState === 'active' ? '当前' : ((o.pluginState === 'stale' || o.pluginState === 'unavailable' || o.pluginState === 'superseded') ? '快照过期/身份暂不可用（证据未知，仅最后已知）' : (o.pluginState === 'historical' ? '历史数据（当前实例未加载）' : '来源未知'))
+            var act = o.activity || {}
+            var care = o.priority === true
+            var can = o.canManage === true
+            var btn = can
+              ? '<button type="button" class="dk-btn" data-mem-dir-care="1" data-platform="' + esc(o.platform) + '" data-account-id="' + esc(o.accountId) + '" data-kind="' + esc(o.kind) + '" data-raw-id="' + esc(o.rawId) + '" data-on="' + (care ? '0' : '1') + '" data-name="' + esc(o.name) + '" style="font-size:10px;padding:1px 7px;height:22px;flex:none">' + (care ? '★ 已特别关心（点此取消）' : '☆ 设为特别关心') + '</button>'
+              : '<span style="font-size:10px;color:#b54708;flex:none">来源未确认，仅展示不绑定</span>'
+            return '<div class="dk-row" style="align-items:flex-start;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px dashed #eee">'
+              + '<div style="min-width:0;flex:1">'
+              + '<div style="font-size:12px;font-weight:600">[' + esc(o.platformLabel || o.platform) + ' · ' + esc(o.accountLabel || '') + '] ' + esc(o.kindLabel || o.kind) + ' · ' + esc(o.name || '未命名') + (care ? ' <span style="color:#e67700">★</span>' : '') + '</div>'
+              + '<div style="font-size:10px;color:#888;word-break:break-all">ID: ' + esc(maskMemRawId(o.rawId)) + ' · ' + esc(ps) + '</div>'
+              + '<div style="font-size:10px;color:#777;line-height:1.55">来源：' + esc((o.sources || [o.source]).join(' + ')) + ' · 会话 ' + (Number(act.messages) || 0) + ' 条' + (act.lastAt ? ' · 最近 ' + esc(fmtMemAgo(act.lastAt)) : '') + ' · 印象/事实 ' + (o.hasImpression ? '有' : '暂无') + (o.prioritySource ? ' · 特别关心来自 ' + esc(o.prioritySource) : '') + '</div>'
+              + (o.warning ? '<div style="font-size:10px;color:#b54708;margin-top:2px">' + esc(o.warning) + '</div>' : '')
+              + '</div>' + btn + '</div>'
+          }).join('')
+        }
+        return '<details class="q-sec" open><summary>🧭 跨渠道统一管理 <span class="q-note">平台/账号隔离 · 改动即时写回对应渠道偏好</span></summary><div style="margin-top:7px">' + hd + '</div></details>'
       }
       function renderMemoryPanelInner() {
         if (state.memBusy && !state.memPanel) return '<div class="dk-empty">正在读取数据库记忆…</div>'
@@ -10165,6 +10795,9 @@ dyQueueLoad()
           + memChip('历史切片', (d.digest || []).length, '#1c7ed6')
           + '</div>'
         h += '<div class="q-hint" style="margin:0 0 6px">共 ' + ((d.stats.scopes || []).length) + ' 个会话；点标题可展开/收起；这里看的是数据库里真实存下的内容，不是模型临时编的。</div>'
+
+        // 🧭 跨渠道统一管理（真实目录投影；老后端没有 directory 字段时此函数返回空串）
+        try { h += memDirHtml(d) } catch (eDir) { h += '<div class="q-hint" style="color:#b54708">跨渠道目录渲染失败：' + esc(String((eDir && eDir.message) || eDir)) + '</div>' }
 
         // 分身状态
         var ag = d.agent || {}
@@ -10504,6 +11137,58 @@ dyQueueLoad()
           }
         } catch (eFB) {}
         if (!panel) return
+        if (!panel._memDirBound) {
+          panel._memDirBound = true
+          panel.addEventListener('click', function (ev) {
+            var el = ev.target && ev.target.closest ? ev.target.closest('[data-mem-dir-set],[data-mem-dir-care],[data-mem-dir-card-edit]') : null
+            if (!el || el.disabled || state.tab !== 'memory') return
+            ev.preventDefault()
+            if (el.hasAttribute('data-mem-dir-set')) {
+              var field = el.getAttribute('data-mem-dir-set')
+              if (!state.memDir) state.memDir = { platform: '', account: '', view: 'all' }
+              state.memDir[field] = el.getAttribute('data-mem-dir-val') || ''
+              if (field === 'platform') state.memDir.account = ''
+              if (field === 'account' && state.memDir.account && el.hasAttribute('data-mem-dir-platform')) {
+                state.memDir.platform = el.getAttribute('data-mem-dir-platform')
+              }
+              paintBody()
+              return
+            }
+            var d = state.memPanel && state.memPanel.directory
+            if (!d || state.memDirBusy) return
+            if (el.hasAttribute('data-mem-dir-card-edit')) {
+              var scope = el.getAttribute('data-scope') || '', key = el.getAttribute('data-key') || ''
+              var nextText = window.prompt('编辑这张印象卡的内容（只改对应平台/账号的卡，不动其他账号与历史消息）：', el.getAttribute('data-text') || '')
+              if (nextText === null || !String(nextText).trim()) return
+              state.memDirBusy = true
+              memPost({ action: 'directory-card-save', scope: scope, key: key, text: String(nextText), revision: d.revision }).then(function (r) {
+                state.memDirBusy = false
+                if (r && r.ok && r.directory) {
+                  if (state.memPanel) state.memPanel.directory = r.directory
+                } else {
+                  window.alert('印象卡保存失败：' + ((r && r.error) || '接口没有返回'))
+                }
+                paintBody()
+              })
+              return
+            }
+            var platform = el.getAttribute('data-platform'), accountId = el.getAttribute('data-account-id')
+            var kind = el.getAttribute('data-kind'), rawId = el.getAttribute('data-raw-id')
+            var on = el.getAttribute('data-on') === '1', name = el.getAttribute('data-name') || rawId
+            var label = (platform === 'qq' ? 'QQ' : platform === 'wechat' ? '微信' : platform === 'xtc' ? '小天才' : platform) + ' · ' + name + '（' + (kind === 'group' ? '群聊' : '联系人') + '）'
+            if (!window.confirm('只对当前平台/账号「' + label + '」' + (on ? '设为特别关心' : '取消特别关心') + '？\n只改对应渠道的偏好；会影响该渠道的记忆/回复策略，不影响其他平台，不删历史消息。')) return
+            state.memDirBusy = true
+            memPost({ action: 'directory-care', platform: platform, accountId: accountId, kind: kind, rawId: rawId, on: on, revision: d.revision }).then(function (r) {
+              state.memDirBusy = false
+              if (r && r.ok && r.directory) {
+                if (state.memPanel) state.memPanel.directory = r.directory
+              } else {
+                window.alert('设置没生效：' + ((r && r.error) || '接口没有返回'))
+              }
+              paintBody()
+            })
+          })
+        }
         var btn = panel.querySelector('#dk-mem-refresh')
         if (btn) btn.onclick = function () { loadMemoryPanel(true) }
         var imp = panel.querySelector('#dk-imp-go')
@@ -10793,6 +11478,7 @@ dyQueueLoad()
       var DOCK_TABS = [
         // 2026-11-29 合并（主人要求）：📇 群组管理 + 💠 联系方式 → 一个「群组与联络」；
         //   🎚 模块 → 并入「⚙ 会话设置」。浮窗标签从 10 个减到 7 个，关掉的模块不再留空壳。
+        { key: 'ha', label: '🛡 主副机' },
         { key: 'roster', label: '📇 群组与联络' },
         { key: 'chat', label: '💬 聊天' },
         { key: 'games', label: '🐋 陪伴' },
@@ -10802,6 +11488,89 @@ dyQueueLoad()
         { key: 'video', label: '🎬 创作台' },
         { key: 'llm', label: '🖥 本地模型' },
       ]
+      // ── 浮窗首页「🛡 主副机」一键操作（与设置页 HaStatusCard 共用 /ha-status 与 /ha/action）──
+      function haDockCardHtml() {
+        var d = state.ha || {}
+        var L = d.labels || {}
+        var gw = d.gateway || {}
+        var msg = state.haMsg || ''
+        var acts = [
+          ['status', '刷新状态'], ['sync', '立即同步'],
+          [d.daemonPid ? 'daemon-stop' : 'daemon-start', d.daemonPid ? '停止守护' : '启动守护'],
+          ['return', '恢复电脑主机'],
+          [d.pause && d.pause !== 'none' ? 'resume' : 'pause', d.pause && d.pause !== 'none' ? '恢复业务' : '暂停全部业务'],
+          ['reconnect', '重连 QQ'], ['camera', '手机拍照'],
+        ]
+        return '<div id="dk-ha-wrap" style="background:#fff;border:1px solid #e5e9f0;border-radius:12px;padding:12px 14px;margin-bottom:10px;box-shadow:0 2px 10px rgba(30,40,80,.05)">'
+          + '<div style="font-weight:700;font-size:14px;margin-bottom:6px">🛡 MuU 主副机一键操作</div>'
+          + '<div style="font-size:12px;line-height:1.7;color:#555">'
+          + '主服务器：<b>' + esc(L.primary || '电脑') + '</b> · 备用服务器：<b>' + esc(L.standby || 'X21A') + '</b> · 辅助：<b>' + esc(L.auxiliary || 'TB132FU') + '</b><br>'
+          + '主机自愈 '+esc(d.recoveryLabel||'未核验')+' · 副机协助 '+esc(d.phone?.assistStatus||'未核验')+'<br>'
+          + (d.nodes||[]).map(function(n){return '副机 '+esc(n.label)+' · '+esc(n.role)+' · QQ '+esc(n.qq)+' · 收信'+(n.receive?'通道就绪':'未确认')+' · 模型'+esc(n.model||'未知')+'<br>'}).join('')
+          + '当前业务节点：<b>' + esc(L.active || '—') + '</b> · 状态：<b>' + esc(L.state || d.state || '读取中') + '</b><br>'
+          + '暂停/恢复确认：' + esc((d.command && d.command.last) ? ((d.command.last.status === 'confirmed' ? '已确认（全局）' : '未确认：' + (d.command.last.reason || '等待副机 ACK')) + ' · ' + (d.command.last.kind === 'pause' ? '暂停' : '恢复') + (d.command.pending ? ' · 待重试' : '')) : '无记录') + '<br>'
+          + 'QQ 网关：' + esc(gw.label || '读取中') + '<br>'
+          + '主副机连接：' + esc(d.phone ? ('正常（' + d.phone.phase + '）') : (d.phoneError ? ('不可达：' + d.phoneError) : '检测中'))
+          + ' · 同步延迟：' + esc(d.syncLagMs === null || d.syncLagMs === undefined ? '未同步' : (d.syncLagMs / 1000).toFixed(1) + ' 秒')
+          + ' · 待同步：' + esc((d.sync && d.sync.pending) || 0) + ' · 待核对回执：' + esc((d.recovery && d.recovery.pendingReview) || 0) + '<br>'
+          + '自动接管：' + esc(L.autoTakeover || '未启用') + ' · 自动交还：' + esc(L.autoHandback || '未启用')
+          + (d.arbiter && !d.arbiter.configured ? '<br><span style="color:#e8590c">未配置独立仲裁：进入受控降级，仅允许有释放凭证的交接。</span>' : '')
+          + '</div>'
+          + '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">'
+          + acts.map(function (a) {
+            return '<button type="button" class="qqs-btn" data-ha-action="' + esc(a[0]) + '" style="border:1px solid #d7dce5;background:#f7f9fc;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer">' + esc(a[1]) + '</button>'
+          }).join('')
+          + '</div>'
+          + (msg ? '<div style="font-size:11px;color:#555;margin-top:6px;word-break:break-all">' + esc(msg) + '</div>' : '')
+          + '</div>'
+      }
+      function loadHaDock() {
+        return fetch('/api/qqbot-settings/ha-status', { credentials: 'same-origin' })
+          .then(function (r) { return r.json() })
+          .then(function (j) {
+            if (!j || !j.ok) return
+            state.ha = j
+            var w = panel && panel.querySelector('#dk-ha-wrap')
+            if (w && state.tab === 'ha') w.outerHTML = haDockCardHtml()
+          }).catch(function () { /* 只读刷新失败保留旧内容 */ })
+      }
+      var haDockBound = false
+      function bindHaDock() {
+        if (haDockBound || !panel) return
+        haDockBound = true
+        setInterval(function () { if (state.tab === 'ha' && open) loadHaDock() }, 10000)
+        panel.addEventListener('click', function (ev) {
+          var btn = ev.target && ev.target.closest && ev.target.closest('[data-ha-action]')
+          if (!btn) return
+          var act = btn.getAttribute('data-ha-action')
+          if (!act) return
+          ev.preventDefault(); ev.stopPropagation()
+          state.haMsg = '执行中：' + act + '…'
+          var w = panel.querySelector('#dk-ha-wrap'); if (w) w.outerHTML = haDockCardHtml()
+          fetch('/api/qqbot-settings/ha/action', {
+            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ async:act==='camera',action: act, ns: state.ns || '' }),
+          }).then(function (r) { return r.json().catch(function () { return null }) })
+            .then(async function(j){
+              if(!j)throw Error('请求结果未确认')
+              if(!j.pending||!j.id)return j
+              state.haMsg='拍照请求已受理，等待手机回传';loadHaDock()
+              const until=Date.now()+45000
+              while(j.pending&&Date.now()<until){
+                await new Promise(resolve=>setTimeout(resolve,800))
+                const r=await fetch('/api/qqbot-settings/ha/action',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'camera-result',id:j.id,ns:state.ns || ''})})
+                j=await r.json()
+              }
+              if(j.pending)throw Error('结果待核对，未重拍')
+              return j
+            })
+            .then(function (j) {
+              state.haMsg = (j && (j.error || j.note || (j.out && ('完成：' + j.out.slice(-120))) || (j.ok ? '✓ 已执行 ' + act : '执行失败'))) || '已执行'
+              return loadHaDock()
+            }).catch(function (e) { state.haMsg = '失败：' + ((e && e.message) || e); return loadHaDock() })
+        })
+      }
+
       var dockHidden = {}
       var moduleOn = {}          // moduleId -> 是否开启（浮窗内部卡片级显隐用：桌宠/小游戏/面试官）
       // ★ U2-GROUP 2026-12-20：这两个也**不能全局共用一个键**。
@@ -11036,16 +11805,21 @@ dyQueueLoad()
             + '<button class="dk-btn ok" id="dk-pick-goto">📢 去广播 →</button></div>'
           body += '<div class="dk-list" id="dk-roster-list"></div>'
         } else if (state.tab === 'chat') {
-          body += '<div class="dk-row">目标类型: '
-            + '<label style="display:inline-flex;align-items:center;gap:4px"><input type="radio" name="dk-scope" value="group"' + (state.sendScope !== 'c2c' ? ' checked' : '') + '> 群聊</label> '
-            + '<label style="display:inline-flex;align-items:center;gap:4px"><input type="radio" name="dk-scope" value="c2c"' + (state.sendScope === 'c2c' ? ' checked' : '') + '> 私聊</label></div>'
+          // 🌐 统一会话管理：QQ / 微信 / 小天才共用同一个目标选择器，按平台、账号、类型筛选
+          body += '<div class="dk-row" style="gap:6px;flex-wrap:wrap">'
+            + platformFilterHtml('dk-chat-platform', state.chatPlatform)
+            + accountFilterHtml('dk-chat-account', state.chatPlatform, state.chatAccount)
+            + '<select class="qqs-sel" id="dk-chat-kind" title="按会话类型筛选" style="min-width:96px">'
+            + '<option value="all"' + (state.chatKind === 'all' ? ' selected' : '') + '>全部会话</option>'
+            + '<option value="group"' + (state.chatKind === 'group' ? ' selected' : '') + '>👥 群聊</option>'
+            + '<option value="person"' + (state.chatKind === 'person' ? ' selected' : '') + '>👤 私聊</option>'
+            + '</select></div>'
           body += '<div class="dk-row" style="margin:2px 0 4px">'
-            + '<input class="qqs-txt" id="dk-target-search" placeholder="' + (state.sendScope === 'c2c' ? '🔍 搜私聊对象(昵称/ID)…' : '🔍 搜群(备注/昵称/ID)…') + '" value="' + esc(state.targetQ || '') + '" style="width:100%;box-sizing:border-box;font-size:12px;padding:4px 8px">'
+            + '<input class="qqs-txt" id="dk-target-search" placeholder="🔍 搜昵称/群名/ID/账号（微信、QQ、小天才都在这）" value="' + esc(state.targetQ || '') + '" style="flex:1;box-sizing:border-box;font-size:12px;padding:4px 8px">'
             + '<span class="dk-msg" id="dk-target-count"></span></div>'
-          var chatTargetSel = state.sendScope === 'c2c'
-            ? '<select class="qqs-sel" id="dk-c2c" style="min-width:220px">' + (c2cOpts || '<option value="">暂无私聊对象</option>') + '</select>'
-            : groupSelHtml
-          body += '<div class="dk-row" id="dk-target-row">' + chatTargetSel + '</div>'
+          body += '<div class="dk-row" id="dk-target-row">'
+            + '<select class="qqs-sel" id="dk-chat-target" style="min-width:260px;max-width:100%">' + chatTargetOptionsHtml() + '</select>'
+            + '<span class="dk-msg" id="dk-chat-dir-state" style="font-size:11px">' + (state.dirErr ? esc(state.dirErr) : '') + '</span></div>'
           body += '<div class="dk-chat-wrap">'
             + '<div class="dk-chat-head">'
             + '<button class="dk-btn ok" id="dk-chat-refresh">🔄 刷新</button>'
@@ -11053,7 +11827,7 @@ dyQueueLoad()
             + (modOn('interview',false)?'<button class="dk-btn" id="dk-chat-face" title="打开面对面闲聊">面对面</button>':'')
             + '<button class="dk-btn" id="dk-chat-grouptier" disabled>读取权限…</button>'
             + '<button class="dk-btn" id="dk-care-list">⭐ 群 / 人</button>'
-            + '<span class="dk-msg" id="dk-chat-status" style="flex:1">QQ 会话记录(注入/系统文本已滤)</span>'
+            + '<span class="dk-msg" id="dk-chat-status" style="flex:1">已接入渠道会话记录</span>'
             + '</div>'
             + '<div id="dk-care-info" style="max-height:120px;overflow:auto;flex:none;font-size:12px;line-height:1.8" aria-live="polite"></div>'
             + '<div class="dk-chat-box" id="dk-chat-box"></div>'
@@ -11104,9 +11878,15 @@ dyQueueLoad()
           } else {
             body += hammerAutoRecallHtml()
           }
+        } else if (state.tab === 'ha') {
+          body += haDockCardHtml()
         } else if (state.tab === 'roster') {
           body += groupSubTabsHtml()
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:2px 0">📇 会话台账:机器人聊过的对象</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:2px 0">📇 群组与联络（QQ / 微信 / 小天才）</div>'
+          body += '<div class="dk-row" style="gap:6px;flex-wrap:wrap">'
+            + platformFilterHtml('dk-roster-platform', state.rosterPlatform)
+            + accountFilterHtml('dk-roster-account', state.rosterPlatform, state.rosterAccount)
+            + '<span class="dk-msg" style="font-size:11px;color:#888">QQ 行可勾选群发；微信/小天才行点卡片「打开聊天」进入对应渠道会话</span></div>'
           body += '<div class="dk-row"><span class="dk-msg" style="flex:1;line-height:1.5">👤 = 私聊过的人(有 c2c 会话,可直接发消息) · 👥 = 群(群成员≠私聊对象: 群里见过≠能私聊,只能群内@)</span></div>'
           body += '<div style="border:1px solid #e2d9ff;border-radius:8px;padding:6px 8px;margin:2px 0 6px;background:#faf8ff">'
             + '<div class="dk-row" style="margin:0"><b style="font-size:13px">🎯 群组管理器(M2)</b>'
@@ -11628,6 +12408,7 @@ dyQueueLoad()
         bindPanelDrag()
         if (state.tab === 'send') applyTargetFilter(panel, state)
         if (state.tab === 'out') { try { bindContact() } catch (eC3) { console.warn('[qqbot] bindContact', eC3 && eC3.message) } }
+        if (state.tab === 'ha') { try { bindHaDock(); loadHaDock() } catch (eHA) { console.warn('[qqbot] bindHaDock', eHA && eHA.message) } }
         if (state.tab === 'roster') { try { bindContact() } catch (eC4) { console.warn('[qqbot] bindContact', eC4 && eC4.message) } }
         if (state.tab === 'chat') renderChatList()
         try { if (state.tab === 'chat') b.classList.add('dk-b-chat'); else b.classList.remove('dk-b-chat') } catch (eC2) {}
@@ -11934,8 +12715,47 @@ dyQueueLoad()
           if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBody(); loadChat(true) }
           else paintBody()
         }
+        // 统一会话选择器 + 平台/账号/类型筛选
+        var cp = panel.querySelector('#dk-chat-platform')
+        if (cp) cp.onchange = function (e) {
+          state.chatPlatform = e.target.value || 'all'; state.chatAccount = 'all'
+          if (state.chatTarget && state.chatPlatform !== 'all' && state.chatTarget.platform !== state.chatPlatform) state.chatTarget = null
+          paintBody()
+        }
+        var ca = panel.querySelector('#dk-chat-account')
+        if (ca) ca.onchange = function (e) {
+          var v = e.target.value || 'all'
+          state.chatAccount = v
+          // 全部平台下直接选具体账号时同时锁定所属平台，避免同 ID 的其他平台账号对象串入
+          if (v && v !== 'all' && v.indexOf('|') >= 0) state.chatPlatform = v.split('|')[0] || state.chatPlatform
+          if (state.chatTarget && state.chatAccount !== 'all') {
+            var aid = selectedAccountId(state.chatAccount)
+            if (state.chatTarget.platform + '|' + state.chatTarget.accountId !== state.chatAccount) state.chatTarget = null
+          }
+          paintBody()
+        }
+        var ck = panel.querySelector('#dk-chat-kind')
+        if (ck) ck.onchange = function (e) {
+          state.chatKind = e.target.value || 'all'
+          paintBody()
+        }
+        var ct = panel.querySelector('#dk-chat-target')
+        if (ct) ct.onchange = function (e) {
+          state.msg = ''
+          if (!e.target.value) { state.chatTarget = null; state.chatItems = []; state.chatErr = ''; renderChatList(); renderChatInput(); syncCare(); return }
+          selectChatTargetByKey(e.target.value)
+        }
         var srch = panel.querySelector('#dk-target-search')
-        if (srch) srch.oninput = function (e) { state.targetQ = e.target.value; applyTargetFilter(panel, state) }
+        if (srch) srch.oninput = function (e) {
+          state.targetQ = e.target.value
+          if (state.tab === 'chat' && panel.querySelector('#dk-chat-target')) {
+            var sel = panel.querySelector('#dk-chat-target')
+            sel.innerHTML = chatTargetOptionsHtml()
+            var rows = chatTargetRows()
+            var cnt = panel.querySelector('#dk-target-count')
+            if (cnt) cnt.textContent = String(state.targetQ || '').trim() ? ('匹配 ' + rows.length + ' 个会话') : ''
+          } else applyTargetFilter(panel, state)
+        }
         var txt = panel.querySelector('#dk-text')
         if (txt) { txt.oninput = function (e) { state.sendText = e.target.value; var n = panel.querySelector('.dk-msg'); if (n) n.textContent = '已输 ' + state.sendText.length + '/2000' } }
         var ins = panel.querySelector('#dk-insctx')
@@ -11953,7 +12773,7 @@ dyQueueLoad()
         if(goCompanion) goCompanion.onclick=function(){state.tab='games';paintBody()}
         var goFace=panel.querySelector('#dk-chat-face')
         if(goFace) goFace.onclick=function(){openCompanionPage('/api/qqbot-settings/interview/face','qqbot-face','width=1000,height=780')}
-        if (crf) crf.onclick = function () { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; loadChat(true) }
+        if (crf) crf.onclick = function () { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; loadChannelDirectory().then(function () { loadChat(true) }) }
         if (panel.querySelector('#dk-care-list')) {
           panel.querySelector('#dk-care-list').onclick = function () {
             state.careOpen = !state.careOpen
@@ -11963,7 +12783,16 @@ dyQueueLoad()
             panel._careBound = true
             panel.addEventListener('click', function (ev) {
               var el = ev.target.closest('[data-chat-star],[data-care-remove],#dk-chat-grouptier,#dk-care-refresh')
-              if (!el || el.disabled || state.tab !== 'chat' || state.careRequest) return
+              if (!el || el.disabled || state.tab !== 'chat') return
+              var curSel = currentChatTarget()
+              if (el.id === 'dk-chat-grouptier' && curSel && curSel.platform !== 'qq') {
+                ev.preventDefault()
+                var drow = findUnifiedRowByTarget(curSel) || rowByKeyOrNull(curSel.key)
+                if (!drow || !drow.canManage) { state.msg = '该对象的来源账号已过期或仅历史展示，无法修改特别关心'; return }
+                if (window.confirm('微信/小天才 · ' + (drow.priority ? '移出' : '加入') + '特别关心 · ' + (drow.name || String(drow.rawId).slice(-6)) + '（' + platformText(drow.platform) + '·' + (drow.accountLabel || drow.accountId) + '）？')) toggleDirectoryCare(drow, !drow.priority)
+                return
+              }
+              if (state.careRequest) return
               ev.preventDefault()
               if (el.id === 'dk-care-refresh' || !state.careData) { requestCare(); return }
               var kind = el.getAttribute('data-kind')
@@ -12399,12 +13228,18 @@ dyQueueLoad()
       }
       // ── 💬 聊天视图: 数据拉取 / QQ 风格气泡渲染 / 顶部滚动分页 ──
       function chatPeerReady() {
+        if (typeof currentChatTarget === 'function') { var t = currentChatTarget(); return !!(t && t.rawId) }
         return state.sendScope === 'c2c' ? !!state.sendTo : !!state.gid
       }
       function chatPeerName() {
-        return state.sendScope === 'c2c'
-          ? ('私聊「' + (c2cSelName()) + '」')
-          : ('群「' + (groupSelName()) + '」')
+        var t = currentChatTarget()
+        if (!t) return state.sendScope === 'c2c' ? '私聊「(未选)」' : '群「(未选群)」'
+        if (t.platform === 'qq') {
+          return state.sendScope === 'c2c'
+            ? ('私聊「' + (c2cSelName()) + '」')
+            : ('群「' + (groupSelName()) + '」')
+        }
+        return platformText(t.platform) + (t.kind === 'group' ? '群' : '私聊') + '「' + (t.name || String(t.rawId).slice(-8)) + '」（' + (t.accountLabel || t.accountId) + '）' + (t.historical ? ' · 历史只读' : '')
       }
       // 剥 Markdown 语法(移植自 gal-view transcript.mjs, 保留正文)让气泡像 QQ 纯文本
       function mdPlain(t) {
@@ -12439,8 +13274,9 @@ dyQueueLoad()
       // reset=true 拉最新一页(清空重载); reset=false 用 chatOldest 加载更早并保持视口
       function loadChat(reset) {
         if (!state.ns) { renderChatList(); return }
-        if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatErr = '先选一个群/私聊目标'; renderChatList(); return }
+        if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatErr = '先选一个会话目标（QQ / 微信 / 小天才）'; renderChatList(); return }
         if (state.chatBusy) return
+        var target = currentChatTarget()
         var req = (state._chatReq || 0) + 1
         state._chatReq = req
         var mode = reset ? 'chat' : 'more'
@@ -12450,6 +13286,35 @@ dyQueueLoad()
         var keep = 0
         if (box && mode === 'more') keep = box.scrollHeight - box.scrollTop
         renderChatList(mode === 'more' ? keep : null) // 加载更早时别把视口拉回底部
+        // 微信/小天才：走各自渠道插件的只读历史接口，绝不调用 QQ 的 chat/history
+        if (target && target.platform !== 'qq') {
+          state.chatMore = false
+          var apiUrl = target.platform === 'wechat'
+            ? ('/api/wechat-muu/history?convId=' + encodeURIComponent(target.rawId) + '&limit=80')
+            : ('/api/xtc-muu/history?convId=' + encodeURIComponent(target.rawId) + '&limit=80')
+          fetch(apiUrl, { cache: 'no-store' }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (d) {
+            if (req !== state._chatReq) return
+            state.chatBusy = ''
+            if (!d || !d.ok) { state.chatErr = (d && (d.error || d.msg)) || (platformText(target.platform) + '插件未连接或未启用'); renderChatList(); return }
+            var raw = Array.isArray(d.messages) ? d.messages : []
+            state.chatItems = raw.map(function (x) {
+              return {
+                seq: 0, time: Number(x.t || x.time || x.ts || x.at || 0), dir: x.dir === 'out' ? 'out' : 'in',
+                sender: x.who || x.sender || '', text: String(x.text || x.body || ''), sid: '',
+                images: Array.isArray(x.images) ? x.images : undefined, tag: x.tag || ''
+              }
+            }).filter(function (it) { return (typeof it.text === 'string' && it.text) || (Array.isArray(it.images) && it.images.length) })
+            state.chatErr = ''
+            state.chatMore = false
+            renderChatList(null)
+          }).catch(function () {
+            if (req !== state._chatReq) return
+            state.chatBusy = ''
+            state.chatErr = platformText(target.platform) + '历史读取失败（插件可能未启动）'
+            renderChatList()
+          })
+          return
+        }
         var peerId = state.sendScope === 'c2c' ? state.sendTo : state.gid
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope + '&peerId=' + encodeURIComponent(peerId) + '&limit=80'
         if (mode === 'more' && state.chatOldest > 0) q += '&beforeSeq=' + state.chatOldest
@@ -12577,6 +13442,22 @@ dyQueueLoad()
         if (!panel) return
         var btn=panel.querySelector('#dk-chat-grouptier'), box=panel.querySelector('#dk-care-info')
         if (!btn || !box) return
+        var curT=currentChatTarget()
+        if (curT && curT.platform !== 'qq') {
+          var erow=findUnifiedRowByTarget(curT) || rowByKeyOrNull(curT.key)
+          var eon=!!(erow && erow.priority)
+          var ecm=!!(erow && erow.canManage && !erow.historical)
+          btn.disabled=!ecm || !!state.dirCareBusy
+          btn.setAttribute('data-kind',erow?erow.kind:'person')
+          btn.setAttribute('data-care-id',erow?erow.rawId:curT.rawId)
+          btn.setAttribute('data-name',erow?(erow.name||''):(curT.name||''))
+          btn.textContent=!ecm?(erow&&erow.historical?'🔒 历史归档':'来源不可用'):((eon?'★ 已特别关心':'☆ 特别关心')+(erow&&erow.kind==='group'?' · 群':' · 人'))
+          btn.style.color=eon?'#e8590c':''
+          var pn=(state.dirObjects||[]).filter(function(o){return o && o.platform!=='qq' && o.priority}).length
+          var cl=panel.querySelector('#dk-care-list'); if (cl) cl.textContent='⭐ 已关心 '+pn+'（微信/小天才）'
+          box.innerHTML='<span>'+esc(platformText(curT.platform)+' · '+(erow&&erow.accountLabel||curT.accountLabel||''))+' · '+(erow&&erow.historical?'历史归档仅展示，发送与修改已禁用':(ecm?'特别关心按该渠道账号独立保存':'该账号快照已过期，仅展示'))+'</span>'
+          return
+        }
         var group=state.sendScope!=='c2c', id=String((group?state.gid:state.sendTo)||'')
         var d=state.careNs===state.ns && !state.careRequest && state.careData
         var on=d && d.tiers[group?'priority':'priorityPeople'].indexOf(id)>=0
@@ -12608,11 +13489,16 @@ dyQueueLoad()
           var rawWho = String(it.sender || '')
           // 私聊台账（msg-history/db）里对方昵称常被写成 openid 或占位词「群友」，
           // 直接显示会变成「群友」或 32 位 id；私聊里统一回落到当前选中的对端名。
+          var ctar = currentChatTarget()
+          var extPeer = !!(ctar && ctar.platform !== 'qq')
+          var peerFallback = extPeer ? (ctar.name || String(ctar.rawId).slice(-8)) : c2cSelName()
           var who = isOut
             ? '我'
-            : (state.sendScope === 'c2c'
-              ? ((!rawWho || rawWho === '群友' || rawWho === '对方' || /^[0-9A-Fa-f]{32}$/.test(rawWho)) ? c2cSelName() : rawWho)
-              : (rawWho || '群友'))
+            : (extPeer
+              ? (rawWho || peerFallback)
+              : (state.sendScope === 'c2c'
+                ? ((!rawWho || rawWho === '群友' || rawWho === '对方' || /^[0-9A-Fa-f]{32}$/.test(rawWho)) ? c2cSelName() : rawWho)
+                : (rawWho || '群友')))
           var ava = isOut ? '🐳' : chatAvaOf(who)
           var meta = '<span>' + esc(who) + '</span>'
             // [qqbot-mod] tier-v2：这条是谁说的 → 一键加/取消「特别关心」
@@ -13008,12 +13894,26 @@ dyQueueLoad()
       function makeChatBatch(parts) {
         var scope = state.sendScope === 'c2c' ? 'c2c' : 'group'
         var peerId = scope === 'c2c' ? state.sendTo : state.gid
+        var target = typeof currentChatTarget === 'function' ? currentChatTarget() : null
+        var ext = !!(target && target.platform !== 'qq')
+        var platform = ext ? target.platform : 'qq'
+        var kind = ext ? (target.kind === 'group' ? 'group' : 'person') : (scope === 'c2c' ? 'person' : 'group')
+        var rawId = ext ? String(target.rawId || '') : String(peerId || '')
+        var qa = (state.dirAccounts || []).filter(function (a) { return a && a.platform === 'qq' })[0] || { id: 'qq:current', label: 'QQ' }
         return {
           rev: ++chatBatchRev,
           ns: String(state.ns || ''),
-          scope: scope,
-          peerId: String(peerId || ''),
-          sendName: chatTargetNameOf(scope, peerId),
+          platform: platform,
+          accountId: ext ? String(target.accountId || '') : qa.id,
+          accountLabel: ext ? String(target.accountLabel || target.accountId || '') : qa.label,
+          kind: kind,
+          rawId: rawId,
+          targetKey: ext ? String(target.key || '') : ((scope === 'c2c' ? 'c2c:' : 'group:') + rawId),
+          scope: kind === 'group' ? 'group' : 'c2c',
+          peerId: String(rawId),
+          sendName: ext ? (target.name || chatTargetNameOf(scope, peerId)) : chatTargetNameOf(scope, peerId),
+          canManage: ext ? (target.canManage !== false && !target.historical) : true,
+          historical: ext ? !!target.historical : false,
           insertContext: state.chatIns === true,
           medias: (parts.medias || []).map(function (x) { return { kind: x.kind, src: x.src } }),
           texts: (parts.texts || []).slice(),
@@ -13022,7 +13922,12 @@ dyQueueLoad()
       }
       // 批次还属于当前界面吗？用于最后刷新/清空兜底（不影响往哪发）
       function chatBatchStillShown(b) {
-        return state.ns === b.ns && state.sendScope === b.scope &&
+        if (state.ns !== b.ns) return false
+        if (b.platform && b.platform !== 'qq') {
+          var t = currentChatTarget()
+          return !!(t && sameChatTarget(t, b))
+        }
+        return state.sendScope === b.scope &&
           (b.scope === 'c2c' ? state.sendTo : state.gid) === b.peerId
       }
       // 只有"草稿还是提交时那份"才允许清空；用户已经改了就不许动他的字。
@@ -13088,6 +13993,10 @@ dyQueueLoad()
       // 不再把剩下的丢给"当前界面"的目标；已发出去的部分如实汇报。
       function chatRunBatch(b) {
         if (state.chatBusy) return
+        if (b.platform && b.platform !== 'qq' && !b.canManage) {
+          flashStatus((b.historical ? '该会话属于历史归档，仅可查看，不能发送' : '该账号来源已过期或不可用，不能发送'), 9000)
+          return
+        }
         state.chatBusy = 'send'
         var total = b.medias.length + (b.texts.filter(function (x) { return String(x || '').trim() }).length ? 1 : 0)
         var doneCount = 0
@@ -13115,6 +14024,10 @@ dyQueueLoad()
           flashStatus('发给 ' + where + ' 失败：' + head + res.msg + '（输入已保留，可改后重发）', 9000)
         }
         var stepMedia = function (i) {
+          if (b.platform && b.platform !== 'qq') {
+            if (b.medias.length) { finish({ ok: false, msg: platformText(b.platform) + '会话面板暂不支持媒体消息，请改发文字' }); return }
+            stepText(); return
+          }
           if (i >= b.medias.length) { stepText(); return }
           var m = b.medias[i]
           setSending(true, '发送中 ' + (i + 1) + '/' + total)
@@ -13131,7 +14044,14 @@ dyQueueLoad()
           if (!txt) { finish({ ok: true }); return }
           setSending(true, '发送中…')
           setChatStatus('正在发文字 → ' + (b.sendName || b.peerId) + '…')
-          chatPostStep(b, b.scope === 'c2c' ? 'chat/send' : 'group/send', chatTextBody(b, txt)).then(function (r) {
+          var url = b.scope === 'c2c' ? 'chat/send' : 'group/send'
+          var body = chatTextBody(b, txt)
+          if (b.platform && b.platform !== 'qq') {
+            // 微信/小天才走各自渠道插件的发送接口，绝不复用 QQ chat/send 或 group/send
+            if (b.platform === 'wechat') { url = '/api/wechat-muu/send'; body = { convId: b.rawId, text: txt } }
+            else if (b.platform === 'xtc') { url = '/api/xtc-muu/send'; body = { to: b.rawId, text: txt } }
+          }
+          chatPostStep(b, url, body).then(function (r) {
             if (!r.ok) { finish(r); return }
             doneCount++
             finish({ ok: true })
@@ -13144,7 +14064,20 @@ dyQueueLoad()
       function chatSend(kindArg) {
         if (state.chatBusy) { setChatStatus('正在发送中, 请稍候…'); return }
         if (!state.ns) { setChatStatus('先选账号实例(头部下拉)'); return }
-        if (!chatPeerReady()) { setChatStatus('先选一个群/私聊目标'); return }
+        if (!chatPeerReady()) { setChatStatus('先选一个会话目标（QQ / 微信 / 小天才）'); return }
+        var curTarget = typeof currentChatTarget === 'function' ? currentChatTarget() : null
+        if (curTarget && curTarget.platform !== 'qq') {
+          if (curTarget.historical || curTarget.canManage === false) {
+            setChatStatus(curTarget.historical ? '该会话属于历史归档，仅可查看，不能发送' : '该账号来源不可用，不能发送')
+            return
+          }
+          var tExt = (state.chatText || '').trim()
+          if (!tExt) { setChatStatus('先输入内容'); return }
+          var blkExt = chatSplitBbcode(tExt)
+          if (blkExt.medias.length) { setChatStatus(platformText(curTarget.platform) + '会话面板暂不支持媒体消息，请改发文字'); return }
+          chatRunBatch(makeChatBatch({ medias: [], texts: [tExt] }))
+          return
+        }
         var t = (state.chatText || '').trim()
         if (!t) { setChatStatus('先输入内容, 或用 📷插图/📎文件 加入媒体'); return }
         var blk = chatSplitBbcode(t)
@@ -13514,16 +14447,30 @@ dyQueueLoad()
       useEffect(function () { if (tab === 'market' && !market && !loadingMarket) loadMarket() }, [tab])
       var _filter = useState(''), filter = _filter[0], setFilter = _filter[1]
       var _tog = useState(false), toggling = _tog[0], setToggling = _tog[1]
-      // ── QQ bot 在线状态胶囊（2026-10-31 主人要求：浮窗对应窗口里直接看 QQ 在没在线）──
-      // 数据源 /pet-status：gateway bootstrap 事件驱动落盘的 bot-status.json（准确，非猜日志）
+      // ── QQ / 主副机在线状态胶囊：优先 /ha-status，回退 /pet-status；明确区分离线、备用接管、暂停与证据不足 ──
       var _on = useState(null), botOnline = _on[0], setBotOnline = _on[1]
+      var _ha = useState(null), haPill = _ha[0], setHaPill = _ha[1]
       useEffect(function () {
         var dead = false
         function poll() {
-          fetch('/api/qqbot-settings/pet-status', { credentials: 'same-origin' })
+          fetch('/api/qqbot-settings/ha-status', { credentials: 'same-origin' })
             .then(function (r) { return r.json() })
-            .then(function (j) { if (!dead) setBotOnline(j && j.ok ? !!j.online : null) })
-            .catch(function () { if (!dead) setBotOnline(null) })
+            .then(function (j) {
+              if (dead) return
+              if (j && j.ok && j.gateway) {
+                setBotOnline(!!j.gateway.online)
+                setHaPill((j.gateway.label || '') + (j.labels && j.labels.state ? ' · ' + j.labels.state : '') + ((j.nodes||[]).map(n=>' · '+n.label+' '+n.role).join('')||' · 副机未核验'))
+              } else {
+                return fetch('/api/qqbot-settings/pet-status', { credentials: 'same-origin' })
+                  .then(function (r2) { return r2.json() })
+                  .then(function (j2) {
+                    if (dead) return
+                    setBotOnline(j2 && j2.ok ? !!j2.online : null)
+                    setHaPill(j2 && j2.ok ? (j2.online ? '🟢 QQ 在线' : (j2.stale ? '🔴 QQ 事件状态陈旧' : '🔴 QQ 离线')) : '状态接口暂不可达')
+                  })
+              }
+            })
+            .catch(function () { if (!dead) { setBotOnline(null); setHaPill('状态接口暂不可达（请查看主副机管理卡）') } })
         }
         poll()
         var t = setInterval(poll, 10000)
@@ -13746,7 +14693,7 @@ dyQueueLoad()
         h('div', { style: S.head },
           h('div', null,
             h('div', { style: S.title }, 'QQ 机器人扩展',
-              h('span', { title: 'QQ 机器人 websocket 在线状态（10 秒自动刷新）', style: { fontSize: 12, fontWeight: 600, marginLeft: 10, padding: '2px 10px', borderRadius: 99, verticalAlign: '2px', whiteSpace: 'nowrap', color: botOnline === null ? '#889' : (botOnline ? '#2b8a3e' : '#c92a2a'), background: botOnline === null ? '#f1f3f5' : (botOnline ? '#ebfbee' : '#fff5f5'), border: '1px solid ' + (botOnline === null ? '#dee2e6' : (botOnline ? '#b2f2bb' : '#ffc9c9')) } }, botOnline === null ? '⚪ QQ 未知' : (botOnline ? '🟢 QQ 在线' : '🔴 QQ 离线'))),
+              h('span', { title: 'QQ 网关与主副机状态（10 秒自动刷新）', style: { fontSize: 12, fontWeight: 600, marginLeft: 10, padding: '2px 10px', borderRadius: 99, verticalAlign: '2px', whiteSpace: 'nowrap', color: botOnline === null ? '#889' : (botOnline ? '#2b8a3e' : '#c92a2a'), background: botOnline === null ? '#f1f3f5' : (botOnline ? '#ebfbee' : '#fff5f5'), border: '1px solid ' + (botOnline === null ? '#dee2e6' : (botOnline ? '#b2f2bb' : '#ffc9c9')) } }, haPill || (botOnline === null ? '读取主副机状态…' : (botOnline ? '🟢 QQ 在线' : '🔴 QQ 离线')))),
             h('div', { style: S.sub }, '当前工作区已装的扩展；放独立目录的扩展包也能在这里看到')),
           h('button', { style: S.btn, onClick: function () { setTick(tick + 1) } }, loading ? '刷新中…' : '刷新')),
 

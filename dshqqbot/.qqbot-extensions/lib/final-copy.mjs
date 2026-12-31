@@ -35,11 +35,13 @@ export function reviewFinalCopy(text, ctx = {}) {
       after = SAFE_HURTFUL_REPLY;
     }
     const rel = reviewRelationships(after, disabledRulesOf(ctx));
-    after = rel.text || '……';
+    if (!rel.text || !rel.text.trim())
+      return { text: '（暂时无法完成回复，请稍后再试）', changed: true, rules: rel.rules || [], blocked: true, degraded: true };
+    after = rel.text;
     rules = rel.rules || [];
   } catch {
-    // 审查异常安全降级：不把未审原文放行。
-    return { text: '……', changed: true, rules: [], blocked: true, degraded: true };
+    // 审查异常安全降级：不把未审原文放行，也不伪装成「……」正常回复。
+    return { text: '（暂时无法完成回复，请稍后再试）', changed: true, rules: [], blocked: true, degraded: true };
   }
   if (after !== before) {
     try {

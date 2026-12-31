@@ -42,6 +42,7 @@ import { chat as llmChat, health as llmHealth, loadConfig as loadLlmConfig } fro
 import { observeTrait, replay as hippoReplay } from './memory-hippo.mjs';
 import { loadBedrock } from './bedrock.mjs';
 import { personalIds } from './personal-ids.mjs';
+import { identityKeyFor } from './person-link.mjs';
 
 // 回放巩固的节流计数（进程内；重启清零不影响正确性，只是可能早/晚一轮）
 const replayCounter = new Map();
@@ -481,6 +482,17 @@ export async function runTurnAgent({
     rows = rows.filter((r) => !isNoise(r));
     if (rows.length < 2) return { ok: false, reason: 'no-chat', ms: Date.now() - started };
 
+    // 2026-12-30 跨渠道隔离：按本次会话的平台决定“个人层”的存储位置和身份键。
+    //   · QQ：沿用 __global__ / 裸 id（旧卡兼容）；
+    //   · 独立小天才（xtc: scope）：只写自己的 scope，人物键 xtc:c2c:<id>，不碰 QQ 全局卡；
+    //   · 显式绑定同人（XTC 行落到 canonical c2c:<personId>）：按绑定后的 person id 共享。
+    const srcList = rows.map((r) => String(r.src || '').toLowerCase()).filter(Boolean);
+    const runPlatform = sc.startsWith('xtc:') || (srcList.length && srcList.every((x) => x.startsWith('xtc')))
+      ? 'xtc' : (sc.startsWith('wechat') ? 'wechat' : 'qq');
+    const personalScope = (runPlatform === 'xtc' && sc.startsWith('xtc:')) ? sc : GLOBAL_SCOPE;
+    const sharedQqIdentity = runPlatform !== 'xtc' || !sc.startsWith('xtc:');
+    const subjectOf = (raw) => identityKeyFor(root, runPlatform, raw);
+
     const lastTs = Math.max(...rows.map((r) => Number(r.ts) || 0));
     // 溯源锚点：这批事实是从哪条最新消息里提炼的（面板点一下能回看原话）
     const lastMsgId = String([...rows].reverse().find((r) => r && r.msgId)?.msgId || '').slice(0, 96);
@@ -523,12 +535,13 @@ export async function runTurnAgent({
     } catch { prevMood = '' }
     if (profileOn) {
       try {
-        knownCards = (getPersona(root, GLOBAL_SCOPE) || [])
+        const wantedKeys = new Set();
+        for (const [n, rawSid] of participants) {
+          wantedKeys.add(canonCardKey('card:' + (rawSid ? subjectOf(rawSid) : n)));
+        }
+        knownCards = (getPersona(root, personalScope) || [])
           .filter((p) => String(p.ckey || '').startsWith('card:'))
-          .filter((p) => {
-            const v = String(p.cvalue || '');
-            return [...participants.keys()].some((n) => v.includes(n));
-          })
+          .filter((p) => wantedKeys.has(String(p.ckey || '')))
           .slice(0, 6)
           .map((p) => clean(p.cvalue, 80));
       } catch { knownCards = []; }
@@ -605,7 +618,8 @@ export async function runTurnAgent({
           || ([...rows].reverse().find((r) => r.dir !== 'out' && String(r.sender || '').trim() === name) || {}).senderId
           || '';
         // 别名折叠：同一个人被写成 card:stelle / card:Stelle 的，统一到真实 openid 那张卡上
-        const key = canonCardKey('card:' + (sid || name));
+        const subject = sid ? subjectOf(sid) : name;
+        const key = canonCardKey('card:' + subject);
         // 没有真名（c2c 缺昵称）时别写卡，否则会把“爸爸/妈妈”的好卡覆盖成“对方：…”
         if (!name || name === '对方' || name === '群友' || name === '未知') continue;
         if (isSelfName(name)) continue;
@@ -616,7 +630,7 @@ export async function runTurnAgent({
         const needRel = Boolean(rel) && Boolean(mark) && !card.includes(mark);
         const value = name + '：' + (needRel ? rel : '') + card;
         try {
-          const old = (getPersona(root, GLOBAL_SCOPE) || []).find((p) => p.ckey === key);
+          const old = (getPersona(root, personalScope) || []).find((p) => p.ckey === key);
           // [qqbot-mod] card-refresh 2026-10-27：高维卡（digest 汇总，weight>=3）不再永久只读 ——
           //   原先这里直接 continue，主人的卡 10-25 之后就再也不更新（用户实测反馈）。
           //   现在：同样受稳定窗约束（窗口外允许合并更新），写入时 weight 保持原档不降级。
@@ -625,7 +639,7 @@ export async function runTurnAgent({
           if (old && norm(old.cvalue) === norm(value)) continue;
           // 家庭卡权重下限：妈妈 4 > 爸爸/妹妹/小蓝 3（2026-11-10 主人要求：对妈妈的好感比爸爸略高）
           const famWeight = FAMILY_SEED.find(([k]) => k === key)?.[3] || 0;
-          const res = setPersona(root, GLOBAL_SCOPE, { ckey: key, cvalue: value, weight: Math.max(2, famWeight, Number(old && old.weight) || 0) });
+          const res = setPersona(root, personalScope, { ckey: key, cvalue: value, weight: Math.max(2, famWeight, Number(old && old.weight) || 0) });
           if (res && res.ok) cards.push({ name, key, text: value });
         } catch { /* 单卡失败跳过 */ }
       }
@@ -650,7 +664,7 @@ export async function runTurnAgent({
         const note = clean(parsed.relation.note, 24);
         const delta = Number(parsed.relation.delta) || 0;
         if (name && participants.has(name) && (delta !== 0 || note)) {
-          const sid = participants.get(name);
+          const sid = subjectOf(participants.get(name));
           const before = getBond(root, sc, { senderId: sid, senderName: name });
           const res = bumpBond(root, sc, { senderId: sid, senderName: name }, { delta, note });
           if (res && res.ok) {
@@ -681,7 +695,10 @@ export async function runTurnAgent({
         const name = String(latest && latest.sender || '').trim();
         const sid = participants.get(name) || '';
         if (sid) {
-          const tScope = /^[\w-]+$/.test(sid) ? 'person:qq:' + sid : '';
+          const subject = subjectOf(sid);
+          const tScope = sharedQqIdentity
+            ? (/^[\w-]+$/.test(subject) ? 'person:qq:' + subject : '')
+            : ('person:' + subject);
           if (tScope) {
             for (const [k, v] of Object.entries(parsed.traits)) {
               const r2 = observeTrait(root, tScope, {

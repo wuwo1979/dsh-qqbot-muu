@@ -41,6 +41,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { captureLoadedBuild, inspectProfileInstall } from './dist/shared/version-build.js';
+import { workPanel } from './dist/features/work-goals.js';
 import { getStickerStore } from 'dsh-qqbot-muu/sticker-store';
 import { getScheduleStore } from 'dsh-qqbot-muu/schedule-store';
 import { careSnapshot } from 'dsh-qqbot-muu/care-dock';
@@ -57,6 +58,7 @@ export const name = 'qqbot-settings';
  *   即便进程还跑着 0.1.30 的代码，这里也会显示 0.1.33（"假升级"）。
  *   运行中版本由该模块**被加载那一刻**记下的 LOADED_VERSION 提供，两者分开报。
  */
+import { owningProfile, developerCheckout } from './dist/shared/version-build.js';
 const __loadedModuleDir = dirname(fileURLToPath(import.meta.url));
 function readPluginVersion() {
   try { return String(JSON.parse(readFileSync(join(__loadedModuleDir, 'package.json'), 'utf8')).version || 'unknown'); }
@@ -226,6 +228,8 @@ function resolveProfileRoot() {
     if (v) { try { if (existsSync(join(v, 'cordis.patch.yml'))) return v; } catch { /* 下一个 */ } }
   }
   const here = dirname(fileURLToPath(import.meta.url));
+  const owner = owningProfile(here);
+  if (owner) return owner;
   const byLocation = resolve(here, '..', '..', '..');
   try {
     if (existsSync(join(byLocation, 'cordis.patch.yml'))) return byLocation;
@@ -827,6 +831,8 @@ export function apply(ctx) {
       const evidence = collectVersionEvidence(inst);
       const mod = await import('./dist/shared/version-info.js');
       const info = mod.buildVersionInfo({
+        updateMode: process.env.QQBOT_UPDATE_MODE,
+        sourceCheckout: developerCheckout(__loadedModuleDir, PROFILE_ROOT),
         running,
         runningBuild: LOADED_BUILD,
         disk,
@@ -1685,7 +1691,9 @@ export function apply(ctx) {
       const bot = nsBot(__qqNsOf(req))
       const root = resolveMemoryRoot(bot)
       const dy = await __qqExtImport(root, join('.qqbot-extensions', 'lib', 'platforms', 'douyin.mjs'))
-      return writeJson(res, 200, dy.replyList(root))
+      const account = dy.accountIdentityOf(dy.loadCookie(root))
+      const replies = account?.known ? dy.replyList(root,{all:true}).replies.filter(r=>r.accountKey===account.key).slice(0,200) : []
+      return writeJson(res, 200, {ok:true,replies})
     } catch (e) {
       return writeJson(res, 200, { ok: false, error: '读待审回复失败：' + String((e && e.message) || e) })
     }
@@ -1710,7 +1718,10 @@ export function apply(ctx) {
         return writeJson(res, 200, r)
       }
       if (act === 'update') {
-        if (body.status === 'sent' || body.status === 'unwritten') return writeJson(res, 200, { ok: false, code: 'receipt_required', error: '不能手工标已发/未发；只有平台 cid 回执或明确未出网的发送结果才能更新状态' })
+        if (body.status != null) return writeJson(res, 200, { ok: false, code: 'receipt_required', error: '不能手工标已发/未发；只有平台 cid 回执或明确未出网的发送结果才能更新状态' })
+        const account = dy.accountIdentityOf(dy.loadCookie(root))
+        if (!account?.known || !dy.replyList(root,{all:true}).replies.some(r=>r.id===body.id && r.accountKey===account.key && r.source==='manual-queue' && r.status==='pending' && !r.attemptedAt))
+          return writeJson(res, 200, {ok:false,code:'not_editable'})
         return writeJson(res, 200, dy.replyUpdate(root, { id: String(body.id || ''), text: body.text, status: body.status }))
       }
       return writeJson(res, 200, { ok: false, error: '未知动作：' + (act || '（空）') })
@@ -2547,6 +2558,21 @@ export function apply(ctx) {
   });
 
 
+  route(ctx, ['GET','POST'], '/api/qqbot-settings/work', async (req,res) => {
+    const u=new URL(req.url || '/', 'http://x');
+    const bot=nsBot(NSQ(u));
+    if(!bot?.cwd || !bot.appId) return writeJson(res,400,{error:'请先选择已配置的机器人账号'});
+    res.setHeader?.('Cache-Control','no-store');
+    const write=req.method==='POST';
+    if(write && (req.headers['x-qqbot-work']!=='roles' || !req.headers.origin ||
+        !/^application\/json\b/i.test(req.headers['content-type']||''))) return writeJson(res,403,{error:'请从本机设置页提交'});
+    const body=write?await readJsonBody(req):{action:u.searchParams.get('view')==='roles'?'roles':'list',before:Number(u.searchParams.get('before'))||undefined};
+    if(write && body?.action!=='saveRoles') return writeJson(res,400,{error:'不支持的操作'});
+    try {
+      const data=workPanel(join(bot.cwd,'.qqbot'),{...bot.cfg,appId:bot.appId},body);
+      return writeJson(res,200,{ok:true,...data});
+    } catch(e) { return writeJson(res,400,{error:write?e.message:'无法读取目标记录'}); }
+  });
   route(ctx, ['GET', 'POST'], '/api/qqbot-settings/timers', async (req, res) => {
     // POST = 旧版客户端统一 action: body {id, schedDir?, enabled?} —— enabled 存在=开关, 缺省=删除
     if (req.method === 'POST') {
@@ -3740,6 +3766,9 @@ function editPrompt(id){
   // 真实仓库根：安装副本里 __repoRoot() 会落在包目录上，而 scripts/、data/net 只在真仓库，
   // 所以优先读同步脚本写的 config/repo-root.json 指针（见 scripts/sync-plugin-copies.mjs）。
   function repoRootOf() {
+    // 显式指定根目录（隔离测试/多部署）优先：绝不回落到真实生产仓库执行脚本或读取配对凭据。
+    const forced = String(process.env.QQBOT_ROOT || process.env.QQBOT_REPO_ROOT || '').trim();
+    if (forced) return forced;
     try {
       const j = JSON.parse(String(readFileSync(join(__repoRoot(), 'config', 'repo-root.json'), 'utf8')));
       if (j && j.root && existsSync(join(String(j.root), 'scripts', 'qq-whitelist.py'))) return String(j.root);
@@ -3783,6 +3812,163 @@ function editPrompt(id){
       ip, appliedIp: applied, ipOk: !!ip && (!applied || applied === ip),
       log,
     });
+  });
+  // ── 主副机统一状态（架构纠偏）：区分主服务器/备用机、业务归属、网关证据与同步进度 ──
+  // 数据源：{dataRoot}/.qqbot/ha-state.json + gateway-heartbeat.json + bot-status.json，
+  // 并通过真仓库的 scripts/dsh-ha.mjs 只读核对手机端与仲裁。任何异常都返回明确的
+  // 本地状态与原因，不允许笼统折叠成「未知」。
+  let _haCache = { at: 0, data: null };
+  async function loadHaStatus(dr) {
+    const { loadHaState, describeStatus } = await import(pathToFileURL(join(__repoRoot(), 'dist', 'features', 'ha-authority.js')).href);
+    const st = loadHaState(dr);
+    const readJson = (p) => { try { return JSON.parse(String(readFileSync(p, 'utf8'))); } catch { return null; } };
+    const ev = readJson(join(dr, '.qqbot', 'bot-status.json'));
+    const hb = readJson(join(dr, '.qqbot', 'gateway-heartbeat.json'));
+    const cmdRec = readJson(join(dr, '.qqbot', 'ha-command.json'));
+    const hbAge = hb ? Date.now() - (Date.parse(hb.at) || 0) : Infinity;
+    const evAge = ev ? Date.now() - (Date.parse(ev.at) || 0) : Infinity;
+    const evidenceLevel = hb && hbAge >= 0 && hbAge <= 15000 ? 'heartbeat' : (ev && evAge >= 0 && evAge <= 5 * 60 * 1000 ? 'event-only' : 'stale-event');
+    const online = evidenceLevel === 'heartbeat' ? !!hb.online : (evidenceLevel === 'event-only' ? !!ev.online : false);
+    const base = describeStatus(st, {
+      gateway: { online, label:evidenceLevel==='heartbeat'?(online?'在线':'离线'):evidenceLevel==='event-only'?'仅有连接事件，心跳待核实':'心跳过期或缺失', evidenceLevel, why: ev?.why || '', at: hb?.at || ev?.at || '', ageMs: Math.min(hbAge, evAge) },
+      daemonPid: haDaemonAlive(),
+      command: cmdRec ? { pending: cmdRec.pending || null, last: cmdRec.last || null, confirmed: cmdRec.last?.status === 'confirmed' } : null,
+    });
+    delete base.appId;
+    if (join(dr,'.')!==join(repoRootOf(),'dshqqbot'))return {...base,phoneError:'该数据目录未配对'};
+    if (Date.now() - _haCache.at < 5000 && _haCache.data) return { ...base, ..._haCache.data };
+    let remote = null;
+    try {
+      const mod = await import(pathToFileURL(join(repoRootOf(), 'scripts', 'dsh-ha.mjs')).href);
+      const full = await Promise.race([
+        mod.haStatus({ remote: true }),
+        new Promise((_, fail) => setTimeout(() => fail(new Error('远端状态超时')), 3500)),
+      ]);
+      remote = {
+        recoveryLabel: full.recoveryCoord?.stoppedByUser ? '维护停止' : !full.recoveryCoord?.configured ? '未启用' :
+          (full.recoveryCoord.active ? (full.recoveryCoord.active.expired?'执行权过期':'恢复中') :
+           ({succeeded:'上次成功',failed:'上次失败',expired:'上次超时'}[full.recoveryCoord.lastOp?.status] || '待命')) +
+          (full.recoveryCoord.assistEnabled ? ' · 协助授权有效' : ' · 协助未授权'),
+        nodes:full.nodes, syncLagMs:full.syncLagMs, wechat:full.wechat, phone: full.phone, phoneError: full.phoneError, arbiter: full.arbiter,
+        pair: full.pair, recovery: full.recovery, business: full.business,
+        autoTakeoverReady: full.autoTakeoverReady, autoHandbackReady: full.autoHandbackReady,
+      };
+      _haCache = { at: Date.now(), data: remote };
+    } catch (e) {
+      remote = { phoneError: e instanceof Error ? e.message : String(e) };
+    }
+    return { ...base, ...remote };
+  }
+  route(ctx, 'GET', '/api/qqbot-settings/ha-status', async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x');
+    const dr = botDataRootOf(u.searchParams.get('ns') || '');
+    try { writeJson(res, 200, { ok: true, ...(await loadHaStatus(dr)) }); }
+    catch (e) { writeJson(res, 200, { ok: true, degraded: true, error: String(e?.message ?? e) }); }
+  });
+  // ── 首页一键操作：全部走受控脚本，禁止无凭证删锁或让手机常驻主业务 ──
+  const HA_ROOT = () => repoRootOf();
+  const HA_PID_FILE = () => join(HA_ROOT(), 'secrets', 'muu-pc', 'ha-daemon.pid');
+  function haDaemonAlive() {
+    try {
+      const pid = Number(String(readFileSync(HA_PID_FILE(), 'utf8')).trim());
+      if (!Number.isSafeInteger(pid) || pid <= 1) return 0;
+      process.kill(pid, 0);
+      return pid;
+    } catch { return 0; }
+  }
+  function runHaNode(script, args = [], timeoutMs = 90000) {
+    const root = HA_ROOT();
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [join(root, 'scripts', script), ...args],
+        { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '', err = '', done = false;
+      const timer = setTimeout(() => { if (!done) { done = true; try { child.kill('SIGKILL'); } catch {} reject(new Error('执行超时')); } }, timeoutMs);
+      child.stdout.on('data', (b) => { out += b; if (out.length > 65536) out = out.slice(-65536); });
+      child.stderr.on('data', (b) => { err += b; if (err.length > 16384) err = err.slice(-16384); });
+      child.on('error', (e) => { if (!done) { done = true; clearTimeout(timer); reject(e); } });
+      child.on('close', (code) => {
+        if (done) return;
+        done = true; clearTimeout(timer);
+        resolve({ ok: code === 0, code, out: String(out).trim().slice(-4000), err: String(err).trim().slice(-1000) });
+      });
+    });
+  }
+  route(ctx, 'POST', '/api/qqbot-settings/ha/action', async (req, res) => {
+    const body = await readJsonBody(req) || {};
+    const action = String(body.action || '');
+    const root = HA_ROOT();
+    const dr = botDataRootOf(String(body.ns || ''));
+    const allowed = ['status', 'sync', 'daemon-start', 'daemon-stop', 'reconnect', 'pause', 'resume', 'return', 'camera', 'camera-result', 'drill'];
+    if (!allowed.includes(action)) return writeJson(res, 400, { ok: false, error: '不支持的操作：' + action });
+    try {
+      if (action === 'status') return writeJson(res, 200, { ok: true, ...(await loadHaStatus(dr)) });
+      if (action === 'sync') return writeJson(res, 200, { ok: true, ...(await runHaNode('dsh-ha.mjs', ['sync'], 120000)) });
+      if (action === 'drill') return writeJson(res, 200, { ok: true, ...(await runHaNode('selftest-dsh-ha.mjs', [], 60000)) });
+      if (action === 'camera'||action === 'camera-result') {
+        if(join(dr,'.')!==join(root,'dshqqbot'))return writeJson(res,403,{ok:false,error:'该数据目录未配对'});
+        const {captureDevicePhoto}=await import(pathToFileURL(join(root,'scripts','dsh-ha.mjs')).href);
+        if(action==='camera'&&!body.async)return writeJson(res,200,await captureDevicePhoto());
+        if(action==='camera-result'&&!body.id)return writeJson(res,400,{ok:false,error:'缺少任务编号'});
+        const {cameraJob}=await import(pathToFileURL(join(root,'scripts','ha-nodes.mjs')).href);
+        const task=cameraJob(String(body.ns||''),action==='camera-result'?body.id:null,captureDevicePhoto);
+        return writeJson(res,task.pending?202:200,task);
+      }
+      if (action === 'return') {
+        const marker = join(dr, '.dsh-pair-required');
+        if (!existsSync(marker)) return writeJson(res, 200, { ok: true, note: '电脑已持有正式 QQ 业务，无需交还' });
+        return writeJson(res, 200, { ok: true, ...(await runHaNode('x21a.mjs', ['return'], 150000)) });
+      }
+      if (action === 'reconnect') return writeJson(res, 200, { ok: writeReconnectRequest(dr), note: '已请求 QQ 网关重连（约 5 秒内生效）' });
+      if (action === 'daemon-start') {
+        const alive = haDaemonAlive();
+        if (alive) return writeJson(res, 200, { ok: true, pid: alive, note: '主副机守护已在运行' });
+        mkdirSync(join(root, 'logs'), { recursive: true });
+        const logFd = openSync(join(root, 'logs', 'dsh-ha.log'), 'a');
+        const child = spawn(process.execPath, [join(root, 'scripts', 'dsh-ha-service.mjs')],
+          { cwd: root, windowsHide: true, detached: true, stdio: ['ignore', logFd, logFd], env: process.env });
+        child.unref();
+        try { closeSync(logFd); } catch {}
+        for(let i=0;i<25 && !haDaemonAlive();i++) await new Promise(r=>setTimeout(r,100));
+        const pid=haDaemonAlive();
+        if(!pid) throw Error('未确认守护启动，请查看主副机日志');
+        return writeJson(res, 200, { ok: true, pid, note: '守护进程已启动，双工状态以心跳为准' });
+      }
+      if (action === 'daemon-stop') {
+        const stopped = await runHaNode('dsh-ha.mjs',['daemon-stop']);
+        if (!stopped.ok) throw Error('未确认守护身份或维护状态，请检查主副机日志');
+        return writeJson(res, 200, { ok:true, note:'已请求当前守护退出，自动恢复保持停止' });
+      }
+      if (action === 'pause' || action === 'resume') {
+        const { loadHaState, saveHaState, transition } = await import(pathToFileURL(join(__repoRoot(), 'dist', 'features', 'ha-authority.js')).href);
+        try {
+          const { controlCommand } = await import(pathToFileURL(join(root, 'scripts', 'dsh-ha.mjs')).href);
+          const result = await controlCommand({ action, dataRoot: dr });
+          return writeJson(res, 200, result);
+        } catch (e) {
+          // 连控制模块都不可用时绝不虚假报成功：暂停只声明本机已暂停，恢复保持暂停。
+          if (action === 'pause') {
+            const st = loadHaState(dr);
+            const next = transition(st, 'PAUSE_ALL', { pause: 'pause-all', reason: '主副机首页暂停全部业务' });
+            saveHaState(dr, next);
+            return writeJson(res, 200, {
+              ok: false, confirmed: false, global: false, action: 'pause', state: next.state, pause: next.pause,
+              owner: next.owner, epoch: next.epoch, local: { state: next.state, pause: next.pause, paused: true },
+              remote: { confirmed: false, reason: 'control-module-unavailable' }, reason: 'control-module-unavailable',
+              note: '本机已暂停，副机未确认，不承诺全部已停（' + String(e?.message ?? e).slice(0, 120) + '）',
+            });
+          }
+          const st = loadHaState(dr);
+          return writeJson(res, 200, {
+            ok: false, confirmed: false, global: false, action: 'resume', state: st.state, pause: st.pause,
+            owner: st.owner, epoch: st.epoch, local: { state: st.state, pause: st.pause, paused: st.pause !== 'none' },
+            remote: { confirmed: false, reason: 'control-module-unavailable' }, reason: 'control-module-unavailable',
+            note: '副机未确认恢复，本机保持当前状态，不宣称已恢复持权（' + String(e?.message ?? e).slice(0, 120) + '）',
+          });
+        }
+      }
+    } catch (e) {
+      return writeJson(res, 200, { ok: false, error: String(e?.message ?? e) });
+    }
   });
   // 「立即重连」：不阻塞，写一个请求文件，bootstrap 每 5 秒看一眼就重连
   route(ctx, 'POST', '/api/qqbot-settings/connection/reconnect', async (req, res) => {
@@ -4135,7 +4321,7 @@ function editPrompt(id){
     const bot = nsBot(ns);
     if (!bot) return null;
     const mod = await import('./dist/api/group-admin.js');
-    return { bot, client: mod.createGroupAdmin({ appId: bot.appId, appSecret: bot.appSecret }) };
+    return { bot, client: mod.createGroupAdmin({ dataRoot:resolveMemoryRoot(bot), appId: bot.appId, appSecret: bot.appSecret }) };
   }
   /** 已判定「群不存在」的 gid → 判定时刻（死群退避用，24h TTL；内存即可，重启重探一次） */
   const DEAD_GROUP_CACHE = new Map();
@@ -10129,11 +10315,25 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       // 工具注册表归 SessionManager，只能借 middleware-setup 登记在 globalThis 的 reloader
       try {
         const reg = globalThis.__qqbotReloaders;
-        const fn = reg instanceof Map ? (reg.get(dataRoot) || [...reg.values()][0]) : undefined;
-        if (typeof fn === 'function') {
-          const summary = await fn();
-          reloaded.tools = '已重载';
-          reloaded.toolsSummary = String(summary || '').slice(0, 300);
+        const entries = reg instanceof Map ? [...reg.entries()] : [];
+        const flatten = (v) => (Array.isArray(v) ? v : (typeof v === 'function' ? [v] : [])).filter((x) => typeof x === 'function');
+        // 多 Bot 可能共用同一 dataRoot：全部都要重载，不能只调最后一个/第一个。
+        let fns = [...new Set(entries.filter(([k]) => String(k) === String(dataRoot)).flatMap(([, v]) => flatten(v)))];
+        if (!fns.length) fns = [...new Set(entries.flatMap(([, v]) => flatten(v)))];
+        if (fns.length) {
+          const summaries = [];
+          let okCount = 0;
+          for (const fn of fns) {
+            try {
+              const summary = await fn();
+              okCount += 1;
+              summaries.push(String(summary || '').slice(0, 180));
+            } catch (e) {
+              summaries.push('失败: ' + String((e && e.message) || e).slice(0, 120));
+            }
+          }
+          reloaded.tools = okCount === fns.length ? `已重载 ${okCount} 个实例` : `部分重载 ${okCount}/${fns.length} 个实例`;
+          reloaded.toolsSummary = summaries.join(' | ').slice(0, 300);
         } else {
           reloaded.tools = '需 /tools-reload（没找到 reloader）';
         }

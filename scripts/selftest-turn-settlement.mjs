@@ -37,7 +37,7 @@ try {
       },
     }
     const rec = { sessionKey: 'async-reject', turnActive: false }
-    const opts = { agent, record: rec, key: 'async-reject', windowMs: 0, makeMessage: (x) => x, dedupeMs: 0 }
+    const opts = { agent, record: rec, key: 'async-reject', windowMs: 0, taskId: 'goal-async-reject', makeMessage: (x) => x, dedupeMs: 0 }
     assert.equal(queueFollowup({ ...opts, text: '不会丢的消息' }), 'queued')
     assert.equal(queueFollowup({ ...opts, text: '同时到达的第二条' }), 'queued')
     const draining = flushQueuedFollowup('async-reject')

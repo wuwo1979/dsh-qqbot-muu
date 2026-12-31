@@ -1,11 +1,12 @@
 // v40 回归：内容构建标识（不依赖大小/mtime）、安装目标解析（pnpm 链接/缺失/回退/同版本热更）
 // 全部在临时目录对实际函数建立行为断言；不修改生产 profile。
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, copyFileSync, readdirSync, statSync, existsSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, copyFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import {
   computeBuildManifest, verifyShippedManifest, captureLoadedBuild, readDirBuildInfo,
-  inspectProfileInstall, hookBuildId, MANIFEST_FILE, COMMENT_HOOK_FILES, COMMENT_HOOK_PREFIX,
+  inspectProfileInstall, hookBuildId, developerCheckout, RUNTIME_COVERAGE,
+  MANIFEST_FILE, COMMENT_HOOK_FILES, COMMENT_HOOK_PREFIX,
 } from '../dist/shared/version-build.js'
 import { buildVersionInfo } from '../dist/shared/version-info.js'
 import { run as runCommentHook, activePatrolTasks } from '../dshqqbot/.qqbot-extensions/hooks/comment-watch.mjs'
@@ -29,6 +30,12 @@ const FIXTURE_FILES = {
   'dshqqbot/.qqbot-extensions/lib/comment-watch.mjs': 'export const lib = "lib-v1"\n',
   'dshqqbot/.qqbot-extensions/lib/platforms/douyin.mjs': 'export const dy = "dy-v1"\n',
   'dshqqbot/.qqbot-extensions/lib/platforms/pacing.mjs': 'export const pacing = "pacing-v1"\n',
+  'dshqqbot/.qqbot-extensions/inbound/00-vision.mjs': 'export const vision = "in-v1"\n',
+  'dshqqbot/.qqbot-extensions/tools/fixture-tool.mjs': 'export const tool = "tool-v1"\n',
+  'dshqqbot/.qqbot-extensions/commands/fixture-cmd.mjs': 'export const cmd = "cmd-v1"\n',
+  'dshqqbot/.qqbot-extensions/live/index.mjs': 'export const live = "live-v1"\n',
+  'dshqqbot/.qqbot-extensions/outbound/fixture-out.mjs': 'export const out = "out-v1"\n',
+  'dshqqbot/.qqbot-extensions/botplay/fixture-bp.mjs': 'export const bp = "bp-v1"\n',
   'dshqqbot/.qqbot-extensions/lib/draw-core.mjs.bak-1219-qwenneg': 'backup\n',
   'dshqqbot/.qqbot-extensions/lib/.pet-form.json': '{"local":true}\n',
   'dshqqbot/.qqbot-extensions/hooks/comment-watch.mjs.orig': 'backup\n',
@@ -101,6 +108,22 @@ console.log('[1] 内容标识：同内容复制 / 触碰时间 / 等长改写 / 
   sameLengthEdit(a, 'dshqqbot/.qqbot-extensions/lib/platforms/douyin.mjs', 'dy-v1', 'dy-v2')
   const mExt = computeBuildManifest(a)
   ok('等长改写评论扩展依赖：commentHook/extensions 变化', mExt.components.commentHook !== mCli.components.commentHook && mExt.components.extensions !== mCli.components.extensions && mExt.buildId !== mCli.buildId, mExt.components.commentHook)
+  ok('运行时覆盖声明包含 inbound/tools/commands/live/outbound/botplay',
+    ['inbound','tools','commands','live','outbound','botplay'].every((d) => RUNTIME_COVERAGE.extensions.some((g) => g.includes('/' + d + '/'))), RUNTIME_COVERAGE.extensions)
+  for (const [rel, from, to, label] of [
+    ['dshqqbot/.qqbot-extensions/inbound/00-vision.mjs', 'in-v1', 'in-v2', 'inbound'],
+    ['dshqqbot/.qqbot-extensions/tools/fixture-tool.mjs', 'tool-v1', 'tool-v2', 'tools'],
+    ['dshqqbot/.qqbot-extensions/commands/fixture-cmd.mjs', 'cmd-v1', 'cmd-v2', 'commands'],
+    ['dshqqbot/.qqbot-extensions/live/index.mjs', 'live-v1', 'live-v2', 'live'],
+    ['dshqqbot/.qqbot-extensions/outbound/fixture-out.mjs', 'out-v1', 'out-v2', 'outbound'],
+    ['dshqqbot/.qqbot-extensions/botplay/fixture-bp.mjs', 'bp-v1', 'bp-v2', 'botplay'],
+  ]) {
+    const before = computeBuildManifest(a)
+    sameLengthEdit(a, rel, from, to)
+    const afterEdit = computeBuildManifest(a)
+    ok(`等长改写 ${label} 运行入口：extensions 与 buildId 变化`,
+      afterEdit.components.extensions !== before.components.extensions && afterEdit.buildId !== before.buildId, { before: before.buildId, after: afterEdit.buildId })
+  }
 
   // 打包清单校验：写清单后 ok；改内容未重生成清单则校验失败
   const dirC = makeFixture()
@@ -146,7 +169,7 @@ console.log('[2] 安装目标解析：node_modules / local-plugins 区分、pnpm
   const mB = writeManifest(targetB)
   try { if (linked) unlinkSync(link) } catch { /* ignore */ }
   if (!linked) { try { rmSync(link, { recursive: true, force: true }) } catch {} }
-  try { symlinkSync(targetB, link, 'junction') } catch { /* ignore */ }
+  try { symlinkSync(targetB, link, 'junction') } catch { cpSync(targetB, link, {recursive:true}) }
   if (linked) {
     const snapB = inspectProfileInstall(profile)
     ok('pnpm 链接切换后立即读到新目标内容标识', snapB.installTarget.buildId === mB.buildId && snapB.installTarget.buildId !== mA.buildId, { a: mA.buildId, b: mB.buildId, got: snapB.installTarget.buildId })
@@ -212,6 +235,41 @@ console.log('[2] 安装目标解析：node_modules / local-plugins 区分、pnpm
     loadedAtMs: 5000, generation: 5,
   })
   ok('组件证据未知/前端未验证：degraded=true 并给出降级原因', degradedInfo.degraded === true && degradedInfo.uncertain.includes('core-unknown') && degradedInfo.uncertain.includes('commentHook-unknown') && degradedInfo.uncertain.includes('client'), degradedInfo.uncertain)
+
+  // developerCheckout：源码 checkout / local-plugins 真实链接才算开发副本；物理 pnpm 副本不算。
+  {
+    const src = makeFixture()
+    mkdirSync(join(src, '.git'), { recursive: true })
+    mkdirSync(join(src, 'scripts'), { recursive: true })
+    writeFileSync(join(src, 'scripts', 'build-version-manifest.mjs'), '// fixture\n')
+    const emptyProfile = tempDir('qq-v40-prof-empty-')
+    writeFileSync(join(emptyProfile, 'package.json'), JSON.stringify({ name: 'p', version: '1.0.0' }))
+    ok('developerCheckout：真实源码 checkout 返回 true（非安装副本）', developerCheckout(src, emptyProfile) === true)
+
+    const devProfile = tempDir('qq-v40-prof-dev-')
+    writeFileSync(join(devProfile, 'package.json'), JSON.stringify({
+      name: 'p', version: '1.0.0', dependencies: { 'dsh-qqbot-muu': 'file:./local-plugins/dsh-qqbot-muu' },
+    }))
+    const localSource = join(devProfile, 'local-plugins', 'dsh-qqbot-muu')
+    mkdirSync(join(localSource, '.git'), { recursive: true })
+    mkdirSync(join(localSource, 'scripts'), { recursive: true })
+    writeFileSync(join(localSource, 'package.json'), JSON.stringify({ name: 'dsh-qqbot-muu', version: '0.1.38' }))
+    writeFileSync(join(localSource, 'scripts', 'build-version-manifest.mjs'), '// fixture\n')
+
+    const physical = join(devProfile, 'node_modules', '.pnpm', 'dsh-qqbot-muu@file+local', 'node_modules', 'dsh-qqbot-muu')
+    mkdirSync(join(physical, '.git'), { recursive: true })
+    mkdirSync(join(physical, 'scripts'), { recursive: true })
+    writeFileSync(join(physical, 'package.json'), JSON.stringify({ name: 'dsh-qqbot-muu', version: '0.1.38' }))
+    writeFileSync(join(physical, 'scripts', 'build-version-manifest.mjs'), '// fixture\n')
+    mkdirSync(join(devProfile, 'node_modules'), { recursive: true })
+    const link = join(devProfile, 'node_modules', 'dsh-qqbot-muu')
+    let linked = true
+    try { symlinkSync(physical, link, 'junction') } catch { linked = false; cpSync(physical, link, { recursive: true }) }
+    ok('developerCheckout：物理 pnpm 副本即使带 .git/scripts 也不算开发源码（需提示重启）',
+      developerCheckout(physical, devProfile) === false && (linked ? developerCheckout(link, devProfile) === false : true), { linked })
+    if (linked) ok('developerCheckout：node_modules 真正指向 local-plugins 源码时才返回 true',
+      (() => { try { unlinkSync(link); } catch {} ; try { symlinkSync(localSource, link, 'junction'); } catch { return true } ; return developerCheckout(link, devProfile) === true })())
+  }
 }
 
 console.log('[3] 客户端标题：安装未知/证据待确认降级提示（真实 loadVersion/paintHead 提取）')

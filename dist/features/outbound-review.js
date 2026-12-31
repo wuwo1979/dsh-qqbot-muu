@@ -5,7 +5,8 @@ const review = await import('../../dshqqbot/.qqbot-extensions/lib/final-copy.mjs
 
 function unavailable(_text,ctx={}) {
   ctx.logger?.warn?.('[review] REVIEW_UNAVAILABLE: 缺少或无法加载审查扩展，已阻止原文发送');
-  return {text:'……',rules:[],blocked:true,degraded:true,changed:true};
+  // 明确告知未能完成，不用「……」伪装成正常回复；恢复链路也不会把它当作有效答案。
+  return {text:'（暂时无法完成回复，请稍后再试）',rules:[],blocked:true,degraded:true,changed:true};
 }
 
 class UnavailableStream {

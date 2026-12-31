@@ -137,7 +137,7 @@ export async function download(url, destPath, maxBytes = MAX_DOWNLOAD_BYTES) {
     const reader = resp.body?.getReader();
     let bytes = 0, file;
     try {
-        mkdirSync(join(destPath, '..'), { recursive: true });
+        mkdirSync(join(destPath, '..'), { recursive: true, mode: 0o700 });
         file = await open(tmpPath, 'wx', 0o600);
         // 每次只保留一个分块。等磁盘写完再读下一块，避免整文件缓存和拼接时的双份分配。
         while (reader) {
@@ -198,7 +198,7 @@ export async function downloadFileAttachments(attachments, cwd, messageId, logge
             continue;
         }
         if (!dirReady) {
-            mkdirSync(dir, { recursive: true });
+            mkdirSync(dir, { recursive: true, mode: 0o700 });
             dirReady = true;
         }
         const remaining = Math.min(MAX_DOWNLOAD_BYTES, MAX_MESSAGE_TOTAL_BYTES - totalBytes);

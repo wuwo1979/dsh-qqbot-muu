@@ -1,3 +1,4 @@
+import {assertCanSend} from './ha-authority.js';
 /**
  * broadcast.ts — 群发任务队列(M3, 2026-09-10 新增, 设计见 参考文档/群组管理_设计稿_20260909.md §3.3)
  *
@@ -288,6 +289,7 @@ const advancingTasks = new Set();
  * 返回任务当前状态。
  */
 export async function advanceTask(dataRoot, taskId, client, opts) {
+    assertCanSend({dataRoot,node:process.env.DSH_HA_NODE||'pc',appId:client?.opts?.appId});
     if (advancingTasks.has(taskId)) {
         // 重入只是回一份当前快照，库坏了就当查不到，别把锁外的异常带出去
         return getTask(dataRoot, taskId);
@@ -310,6 +312,24 @@ async function advanceTaskInner(dataRoot, taskId, client, opts) {
         return t;
     if (t.state === 'draft')
         return t; // 未确认不推进
+    // T2-2：若上次进程在"意图已落盘、回执未落盘"间退出，重启后不得盲目重发；转 unknown 待人工核对。
+    {
+        let changed = false;
+        for (const tg of t.targets) {
+            if (targetResult(t, tg)) continue;
+            const k = targetKey(tg.scope, tg.peerId);
+            const it = t.intents?.[k];
+            if (it && (it.state === 'sending' || it.state === 'unknown')) {
+                t.results = t.results || {};
+                t.results[k] = { ok: false, unknown: true, err: it.state === 'sending'
+                    ? '上次发送前意图已落盘但无回执，结果未知，需人工核对'
+                    : '平台回执丢失，结果未知，需人工核对' };
+                t.intents = { ...t.intents, [k]: { ...it, state: 'unknown' } };
+                changed = true;
+            }
+        }
+        if (changed) saveTask(dataRoot, t);
+    }
     // 找第一个未完成且未超重试的目标
     let idx = -1;
     for (let i = 0; i < t.targets.length; i++) {
@@ -319,7 +339,7 @@ async function advanceTaskInner(dataRoot, taskId, client, opts) {
             idx = i;
             break;
         }
-        if (!r.ok && targetRetries(t, tg) < MAX_RETRIES) {
+        if (!r.ok && !r.unknown && targetRetries(t, tg) < MAX_RETRIES) {
             idx = i;
             break;
         }
@@ -327,7 +347,9 @@ async function advanceTaskInner(dataRoot, taskId, client, opts) {
     if (idx === -1) {
         // 全部目标处理完(或全部失败达上限) → 终态
         const allOk = t.targets.every((tg2) => targetResult(t, tg2)?.ok);
-        t.state = allOk ? 'done' : 'partial_failed';
+        const anyUnknown = t.targets.some((tg2) => targetResult(t, tg2)?.unknown === true);
+        // T2-2：结果未知的目标不自动重发，交运营者核对，避免重复外发。
+        t.state = allOk ? 'done' : (anyUnknown ? 'pending_review' : 'partial_failed');
         t.done_at = Date.now();
         return saveTask(dataRoot, t);
     }
@@ -347,6 +369,10 @@ async function advanceTaskInner(dataRoot, taskId, client, opts) {
         return saveTask(dataRoot, t);
     }
     const key = targetKey(tg.scope, tg.peerId);
+    // T2-2：发送前先持久化"该任务+目标"意图；意图落盘失败则不发送，避免重启/重试重复外发。
+    t.intents = t.intents || {};
+    t.intents[key] = { state: 'sending', at: Date.now() };
+    saveTask(dataRoot, t);
     try {
         // card 类型(markdown+按钮)走卡片接口; 其余走文本接口(2026-09-10)
         const sr = t.type === 'card'
@@ -360,15 +386,18 @@ async function advanceTaskInner(dataRoot, taskId, client, opts) {
             // 2026-12-23：记下**这一条**真正发出去的时刻。以前只留整批的 done_at，
             //   批量发十个目标拖过两分钟时，最早那条明明还在窗口内也会被判超时、拒绝撤回。
             t.results[key] = { ok: true, message_id: sr.data?.id, sent_at: Date.now() };
+            t.intents[key] = { state: 'accepted', at: Date.now(), message_id: sr.data?.id };
         }
         else {
             t.retries[key] = (t.retries[key] || 0) + 1;
             t.results[key] = { ok: false, err: sr.err.human };
+            t.intents[key] = { state: 'rejected', at: Date.now() };
         }
     }
     catch (e) {
-        t.retries[key] = (t.retries[key] || 0) + 1;
-        t.results[key] = { ok: false, err: String(e?.message ?? e) };
+        // 请求可能已被平台受理后回包丢失：标记未知并转核对，不自动重试。
+        t.results[key] = { ok: false, unknown: true, err: String(e?.message ?? e) };
+        t.intents[key] = { state: 'unknown', at: Date.now() };
     }
     // 2026-12-23：写盘前重读盘面 —— 上面那个 await 期间主人可能刚点了"中止"。
     //   取消是终态：这一条已经发出去了（回执连同 message_id 如实记下），但状态保持 cancelled，
@@ -380,6 +409,8 @@ async function advanceTaskInner(dataRoot, taskId, client, opts) {
         latest.results = { ...(latest.results || {}), ...(t.results[key] ? { [key]: t.results[key] } : {}) };
         if (t.retries[key] !== undefined)
             latest.retries = { ...(latest.retries || {}), [key]: t.retries[key] };
+        if (t.intents?.[key] !== undefined)
+            latest.intents = { ...(latest.intents || {}), [key]: t.intents[key] };
         return saveTask(dataRoot, latest);
     }
     return saveTask(dataRoot, t);

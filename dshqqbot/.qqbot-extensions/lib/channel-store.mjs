@@ -29,7 +29,7 @@ export async function recordChat(mem, dataRoot, m = {}) {
     const text = clean(m.text)
     const media = clean(m.media)
     if (!text && !media) return false
-    const scope = scopeFor(dataRoot, platform, m.convId, { isGroup: Boolean(m.isGroup) })
+    const scope = scopeFor(dataRoot, platform, m.convId, { isGroup: Boolean(m.isGroup), accountId:m.accountId })
     if (!scope) return false
     const dir = m.dir === 'out' ? 'out' : 'in'
     const sender = clean(m.sender) || (dir === 'out' ? '小蓝' : nameForScope(dataRoot, scope))

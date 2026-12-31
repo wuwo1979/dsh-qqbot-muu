@@ -40,6 +40,12 @@ console.log('\n[1] 只认自己出站 messageId，别的机器人不是 self-ech
     selfEcho.rememberOwnMessage('own-ttl', 1000)
     return selfEcho.isOwnEcho({ messageId: 'own-ttl' }) === true
   })())
+  ok('多 Bot 同 messageId 不互相吞：按 appId 隔离', (() => {
+    selfEcho.clearOwnMessages()
+    selfEcho.rememberOwnMessage('shared-id', undefined, 'bot-A')
+    return selfEcho.isOwnEcho({ messageId: 'shared-id' }, 'bot-A') === true
+      && selfEcho.isOwnEcho({ messageId: 'shared-id' }, 'bot-B') === false
+  })())
   selfEcho.clearOwnMessages()
 }
 
@@ -102,9 +108,9 @@ console.log('\n[6] 接线：不靠 SDK 一刀切，上下文/历史都带 bot �
   const mw = readFileSync(join(REPO, 'dist/gateway/middleware-setup.js'), 'utf8')
   ok('实际调用仍是 skipSelfEcho:false（保留别的机器人）', /bot\.use\(messageFilter\(\{ skipSelfEcho: false \}\)\)/.test(mw))
   ok('没有实际启用 skipSelfEcho:true', !/bot\.use\(messageFilter\(\{[^}]*skipSelfEcho:\s*true/.test(mw))
-  ok('入站先过 isOwnEcho', /isOwnEcho\(ctx\.message\)/.test(mw))
+  ok('入站先过 isOwnEcho（按 appId 作用域）', /isOwnEcho\(ctx\.message,\s*String\(config\.appId/.test(mw))
   const bs = readFileSync(join(REPO, 'dist/gateway/bootstrap.js'), 'utf8')
-  ok('出站发送拿到 id 后登记', /rememberOwnMessage\(id\)/.test(bs))
+  ok('出站发送拿到 id 后按 appId 登记', /rememberOwnMessage\(id,\s*undefined,\s*String\(config\.appId/.test(bs))
   const mh = readFileSync(join(REPO, 'dist/middleware/media-history.js'), 'utf8')
   ok('历史缓冲写入 bot 标记', /senderIsBot \? \{ bot: true \}/.test(mh))
   const inb = readFileSync(join(REPO, 'dist/transport/inbound.js'), 'utf8')

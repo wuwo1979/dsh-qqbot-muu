@@ -22,6 +22,7 @@ import { setPersona, getPersonaValue, setChatState, getChatState } from './memor
 import { chat as llmChat, loadConfig as loadLlmConfig } from './local-llm.mjs';
 import { loadAgentCfg } from './memory-agent.mjs';
 import { CARD_PREFIX, SLICE_PREFIX, GLOBAL_SCOPE, setFamiliarity, getFamiliarity } from './profile-core.mjs';
+import { platformOfScope } from './person-link.mjs';
 import { cleanInjected } from './text-clean.mjs';
 import { tierOf, digestAllowedFor } from './group-tiers.mjs';
 
@@ -86,13 +87,15 @@ function openChat(dataRoot) {
   return h && h.db ? h.db : null;
 }
 
-/** 某个人出现过的 scope（按消息量降序） */
-export function scopesOf(dataRoot, senderId) {
+/** 某个人在 QQ 侧出现过的 scope（按消息量降序）
+ *  2026-12-30：只取 QQ 平台 scope；同数字的小天才 scope（xtc:）和微信原始 scope 永不混入 QQ 画像汇总。 */
+export function scopesOf(dataRoot, senderId, { platform = 'qq' } = {}) {
   const db = openChat(dataRoot);
   if (!db) return [];
   try {
     return db.prepare('SELECT scope, COUNT(*) AS n, MAX(ts) AS lastTs FROM chat WHERE sender_id = ? GROUP BY scope ORDER BY n DESC')
       .all(String(senderId || ''))
+      .filter((r) => platformOfScope(r.scope) === platform)
       .map((r) => ({ scope: String(r.scope), n: num(r.n), lastTs: num(r.lastTs) }));
   } catch { return []; }
 }
@@ -103,7 +106,7 @@ export function pickOwner(dataRoot) {
   if (!db) return '';
   try {
     const row = db.prepare(
-      "SELECT sender_id, COUNT(*) AS n FROM chat WHERE scope LIKE 'c2c:%' AND dir = 'in' AND sender_id != '' GROUP BY sender_id ORDER BY n DESC LIMIT 1",
+      "SELECT sender_id, COUNT(*) AS n FROM chat WHERE scope LIKE 'c2c:%' AND dir = 'in' AND sender_id != '' AND coalesce(src,'') NOT LIKE 'xtc%' AND coalesce(src,'') NOT LIKE 'wechat%' GROUP BY sender_id ORDER BY n DESC LIMIT 1",
     ).get();
     return row ? String(row.sender_id) : '';
   } catch { return ''; }
@@ -300,7 +303,7 @@ export async function digestPerson({
 
   // 个人卡是「个人层」= 跨群统一：同一个 QQ 用户在哪都认识。
   // 但只吸收「私聊 + 特别关心群」的对话；普通群（水群）不参与个人卡（省 token、不区分群成员）。
-  const allowedScopes = scopesOf(root, sid)
+  const allowedScopes = scopesOf(root, sid, { platform: 'qq' })
     .filter((s) => s.scope.startsWith('c2c:') || digestAllowedFor(tierOf(root, s.scope, cfg.groupTiers), cfg.groupTiers));
   if (!allowedScopes.length) {
     const sc0 = String(scope || person.scope || '').trim();
@@ -447,6 +450,7 @@ export function listDigestScopes(dataRoot, cfg = {}) {
   for (const r of rows) {
     const sc = String(r.scope || '');
     if (!sc) continue;
+    if (platformOfScope(sc) !== 'qq') continue;
     if (!sc.startsWith('c2c:') && !digestAllowedFor(tierOf(dataRoot, sc, cfg.groupTiers), cfg.groupTiers)) continue;
     out.push({ scope: sc, msgs: num(r.n) });
   }

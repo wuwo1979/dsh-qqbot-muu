@@ -308,6 +308,9 @@ const SUITES = [
   { file: 'selftest-local-models.mjs',         group: 'local',   note: '本地模型能力层（假后端）' },
   { file: 'selftest-wake-context.mjs',         group: 'local',   note: '代理上下文受本地引擎配置约束（隔离目录）' },
   { file: 'selftest-local-pipeline.mjs',       group: 'local',   note: '视觉链路/本地代答/打标' },
+  // 2026-12-29：表情包/识图低 Token 专项（假 Ollama 只监听 127.0.0.1 随机端口，临时目录，不碰真实图库）
+  { file: 'selftest-sticker-vision-cache.mjs', group: 'local',   note: '内容哈希缓存/并发去重/失败退避/打标与识图共享/人工标签优先/多图逐张/预检只做一次' },
+  { file: 'selftest-ha-recovery.mjs',          group: 'local',   note: '恢复执行权：去重/fencing/租约/预算冷却/用户停止/真实就绪/本地守护恢复 tick' },
   // 2026-12-19：模型名解析（Q1）。全离线（假上游 + 临时登记表），所以放 local 组而不是 models 组
   // —— models 组那条要真打 11434，CI 里跑不了。
   { file: 'selftest-llm-router.mjs',           group: 'local',   note: '代理模型名解析/别名改写/未知名拒绝' },

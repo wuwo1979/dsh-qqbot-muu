@@ -1,3 +1,10 @@
+import {recordProcessing} from '../features/ha-inbox.js';
+import { join as workDir } from 'node:path';
+import { getScheduleStore as workStore } from '../features/schedule-store.js';
+import { noteWorkSignal } from '../features/schedule-events.js';
+import { workIntent } from '../features/work-intent.js';
+import { prepareWork, beginWork, interruptWork, workKey, actorKey } from '../features/work-goals.js';
+import * as turnBudget from '../features/resource-budget.js';
 import {budget, prepareInbound, reserveTurn, submitTurn, releaseTurn} from '../features/resource-budget.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
@@ -19,7 +26,7 @@ import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 import { extractFaceImageUrls, slimQuoteText } from './quote-text.js';
 import { lookupMsgContent, rememberMsgContent } from './msg-content-cache.js';
-import { appendMsgHistory, readMsgHistory } from '../features/msg-history.js';
+import { appendMsgHistory, readMsgHistory, stripInjectedBlocks as plainWorkText } from '../features/msg-history.js';
 import { trackInbound, discardInbound, catchupEnabled } from '../features/catchup.js';
 import { recordImageUrl, lookupStickerIdByUrl } from '../features/image-url-ledger.js';
 import { pushQuote } from '../features/quote-cache.js';
@@ -31,7 +38,8 @@ import { AGG_SCORE_MODE, weightedAggregate } from '../features/agg-score.js';
 import { recallLines, setPendingMemo, countWroteToday } from '../features/people-memo.js';
 import { detectSelfDisclosure, selfDisclosureHint, bumpHint } from '../features/self-disclosure.js';
 import { createLocalEmbedder } from '../features/local-embed.js';
-import { queueFollowup, shouldQueueInbound } from '../features/queued-followup.js';
+import { queueFollowup, flushQueuedFollowup, shouldQueueInbound } from '../features/queued-followup.js';
+import { registerIntent, recordIntentState, recordModelTurnEnd, traceIdFor } from '../features/intent-delivery.js';
 /**
  * 派发幂等闸（2026-12-13）：同一条入站消息**只允许叫醒一次回合**。
  *
@@ -131,6 +139,41 @@ async function processInbound(rawMsg, manager, config, logger, state) {
     const scope = msg.kind === 'group' ? 'group' : 'c2c';
     const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;
     const mwState = (state ?? {});
+    const intentRoot = (() => { try { return dataRootOf(config); } catch { return undefined; } })();
+    const _traceId = String(mwState.traceId || msg.traceId || traceIdFor({ appId: config.appId, scope, peerId, msgId: msg.messageId }));
+    const _qqOriginals = (Array.isArray(mwState.qqOriginals) ? mwState.qqOriginals : [])
+        .map(o => ({
+            msgId: String(o?.msgId ?? o?.messageId ?? ''),
+            scope: String(o?.scope ?? scope),
+            targetId: String(o?.targetId ?? peerId),
+            requester: String(o?.requester ?? o?.senderId ?? ''),
+            senderId: String(o?.senderId ?? o?.requester ?? ''),
+            senderName: String(o?.senderName ?? ''),
+            wasMentioned: o?.wasMentioned === true,
+            traceId: String(o?.traceId ?? ''),
+            role: String(o?.role ?? 'current'),
+        }))
+        .filter(o => o.msgId);
+    if (!_qqOriginals.length) {
+        _qqOriginals.push({
+            msgId: String(msg.messageId ?? ''), scope, targetId: String(peerId ?? ''),
+            requester: String(msg.senderId ?? ''), senderId: String(msg.senderId ?? ''),
+            senderName: String(msg.senderName ?? ''), wasMentioned: mwState.mention?.wasMentioned === true,
+            traceId: _traceId, role: 'current',
+        });
+    }
+    const _intentIds = _qqOriginals.map(o => o.msgId).filter(Boolean);
+    const _intentState = (stateName, reason, extra = {}) => {
+        if (!intentRoot || !config.appId || !_intentIds.length) return;
+        try {
+            recordIntentState({ dataRoot: intentRoot, appId: config.appId, scope, peerId, ids: _intentIds, state: stateName, reason, traceId: _traceId, ...extra });
+        }
+        catch { /* 台账失败不影响主流程 */ }
+    };
+    if (msg.messageId && !msg.senderIsBot && manager.scheduleDataDir) {
+        try { noteWorkSignal(workStore(manager.scheduleDataDir),config.appId,scope,peerId,plainWorkText(msg.content),msg.messageId); }
+        catch { logger.warn('[schedule] 未能记录目标关键词'); }
+    }
     // Index only a real dispatch, never an archive mirror or a suppressed message.
     const trackForRecovery = () => {
         if (_kind !== 'text' || !catchupEnabled(config)) return;
@@ -142,7 +185,25 @@ async function processInbound(rawMsg, manager, config, logger, state) {
         scope,
         targetId: peerId,
         msgId: msg.messageId,
+        appId: config.appId,
+        traceId: _traceId,
+        requester: String(msg.senderId ?? ''),
+        originals: _qqOriginals,
     };
+    if (intentRoot && config.appId && !msg.senderIsBot) {
+        try {
+            for (const o of _qqOriginals) {
+                if (!o.msgId) continue;
+                registerIntent({
+                    dataRoot: intentRoot, appId: config.appId, scope: o.scope || scope,
+                    peerId: o.targetId || peerId, msgId: o.msgId,
+                    traceId: o.traceId || (o.role === 'current' ? _traceId : ''),
+                    requester: o.requester || o.senderId || '',
+                });
+            }
+        }
+        catch { /* 台账失败不影响入站 */ }
+    }
     // 2026-10-20 判消息类型 + 写消息历史台账（主人定：按会话分目录 + 一天一个文件 + 保留 7 天）
     // ★ 为什么放这里：群消息先经 debounce 中间件攒窗口，它会 **consume**（不 next）后再调 handleInbound，
     //   所以写在 bot.on('message') 里根本不会执行（实测：台账里只有机器人自己的消息、自动撤回不动）。
@@ -175,6 +236,7 @@ async function processInbound(rawMsg, manager, config, logger, state) {
     // 后面明确静默/重复派发时会用 discardInbound 标成 silent，不会冒充漏答。
     trackForRecovery();
     const discardForRecovery = (reason) => {
+        if (reason !== 'work' && reason !== 'duplicate-dispatch') _intentState('no_reply', String(reason || 'silent'));
         if (config?.catchup?.enabled === false) return;
         discardInbound({dataRoot:dataRootOf(config),appId:config.appId,scope,peerId,
             senderId:msg.senderId,id:msg.messageId,logger},reason);
@@ -200,8 +262,9 @@ async function processInbound(rawMsg, manager, config, logger, state) {
     //   原代码顺序是 assembleAgentBody(拼消息，其中 Layer4 会查 lookupImagePath) **之后**
     //   才做图片预检并 rememberImagePath —— 等于拼消息时缓存永远是空的，只能回退 QQ 长 URL；
     //   而缓存要到下一条消息(历史)才生效，所以"历史里有本地路径、当前消息没有"。
-    //   这里在拼消息**之前**先补一次预检：下载 → sha1 → 查图库 → 命中就把 URL→本地路径记进缓存。
-    //   （原来的预检逻辑保持不变，重复执行是幂等的，不影响其它行为。）
+    //   这里在拼消息**之前**先补一次预检：下载 → sha256(直查) → dHash(相似) → 查图库 → 命中就把 URL→本地路径记进缓存。
+    //   2026-12-29：同一消息只做这一次预检（sha1 精确 + dHash 相似 + 读盘都在这里算完），结果挂到 mwState._imgPreflight，
+    //   后面的评分/提示段直接复用 —— 之前两段各自下载/算哈希，新图一次消息要下载两遍、算两遍哈希。
     try {
         const _imgUrls = [];
         for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
@@ -211,19 +274,15 @@ async function processInbound(rawMsg, manager, config, logger, state) {
                 _imgUrls.push(_u);
         }
         const _first = config.localModel?.attachmentPassthrough?.image === false ? undefined : _imgUrls[0];
-        if (_first && !lookupImagePath(_first, logger)) {
-            const _store = getStickerStore(stickerDirOf(config));
-            let _buf = await fetchImageBuffer(_first);
-            if (_buf && _buf.length > 0) {
-                const _id = createHash('sha1').update(_buf).digest('hex').slice(0, 12);
-                const _hit = _store.get(_id);
-                if (_hit?.id) {
-                    const _p = _store.pathOf(_hit.id);
-                    if (_p) {
-                        rememberImagePath(_first, _p);
-                        logger.info(`[img-path] 预检命中，本条消息将带本地路径: ${_p}`);
-                    }
-                }
+        if (_first) {
+            const _stickerDir = stickerDirOf(config);
+            const _store = getStickerStore(_stickerDir);
+            const _pre = await preflightMessageImage(_first, _store, _stickerDir, logger);
+            mwState._imgPreflight = _pre;
+            if (_pre.libItem?.id) {
+                const _p = _store.pathOf(_pre.libItem.id);
+                if (_p)
+                    logger.info(`[img-path] 预检命中，本条消息将带本地路径: ${_p}`);
             }
         }
     }
@@ -260,7 +319,8 @@ async function processInbound(rawMsg, manager, config, logger, state) {
         }
     }
     catch { /* 台账失败不影响主链 */ }
-    let agentBody = assembleAgentBody(msg, mwState, scope, logger, downloaded, refEnabled, msgRef, dataRootOf(config), stickerDirOf(config));
+    const assembled = assembleAgentBody(msg, mwState, scope, logger, downloaded, refEnabled, msgRef, dataRootOf(config), stickerDirOf(config));
+    let agentBody = assembled?.body;
     if (!agentBody) {
         discardForRecovery('empty-body');
         return;
@@ -314,7 +374,7 @@ async function processInbound(rawMsg, manager, config, logger, state) {
             if (!bumpHint(personKey))
                 continue; // 每人每天最多提醒 2 次
             agentBody = `${agentBody}\n\n${selfDisclosureHint(hit, c.senderName || c.senderId)}`;
-            logger.debug(`[小传提醒] 命中"${hit.matched}": ${c.senderName || c.senderId}`);
+            logger.debug(`[小传提醒] 命中"${hit.matched}": ${c.senderName || (c.senderId ? String(c.senderId).slice(0, 8) + '…' : '')}`);
             break; // 一轮最多提醒一条，别刷屏
         }
     }
@@ -419,17 +479,31 @@ async function processInbound(rawMsg, manager, config, logger, state) {
     // v22：只在消息被宿主确认接收（followup / append / 入队）后消费；失败保留待下次安全入站恢复
     const dispatch = async () => {
         const agent=record.agent;
-        const lease=await reserveTurn(record,agent,true);
-        if (!lease) throw Error('会话已释放');
-        if (record.turnActive) {
-            releaseTurn(record,lease);
-            throw Error('会话已被其他入口唤醒');
-        }
+        let lease;
         try {
+            lease=await reserveTurn(record,agent,true);
+            if (!lease) throw Error('会话已释放');
+            if (record.turnActive) throw Error('会话已被其他入口唤醒');
+            if (!beginWork(record,replyTarget)) { releaseTurn(record,lease); return; }
             record.replyTarget=replyTarget;
             record.lastInboundAt=Date.now();
-            submitTurn(lease,message,logger);
-        } catch (e) {releaseTurn(record,lease);throw e;}
+            const pending=submitTurn(lease,message,logger);
+            if (pending) await pending;
+            _intentState('submitted', 'host_accepted');
+        } catch (e) {
+            if (lease) releaseTurn(record,lease);
+            _intentState('rejected', 'host_rejected');
+            recordProcessing(dataRootOf(config),config.appId,replyTarget,[replyTarget.msgId],'rejected',logger);
+            interruptWork(replyTarget[workKey],'宿主拒绝了本轮执行');
+            if(record[workKey]===replyTarget[workKey]) delete record[workKey];
+            if(replyTarget[workKey]) {
+                await manager.replyWork?.(replyTarget,'宿主拒绝执行，目标 #'+replyTarget[workKey].id+' 已暂停。');
+                return;
+            }
+            // A rejected admission must not suppress a later safe redelivery of this message.
+            dispatchedKeys.delete(dispatchKeyOf(scope,peerId,msg,config.appId));
+            throw e;
+        }
     };
     const consumeIntro = () => {
         if (!_introClaim || !_introSessionKey)
@@ -574,51 +648,16 @@ async function processInbound(rawMsg, manager, config, logger, state) {
                 const firstImg = config.localModel?.attachmentPassthrough?.image === false ? '' : (imgUrls[0] || '');
                 let libItem;
                 if (firstImg) {
-                    // 内容哈希预检(2026-09-13 改): 直接 https 拿 Buffer → sha1(精确) → 不中再 dHash(容错) → 查库。
-                    // 不再走 attachment.ts 的 download()(带 SSRF 防护, 在宿主里静默失败) 也不落临时文件; 失败留日志。
+                    // 2026-12-29：复用拼消息前那次预检（下载 → sha1 精确 → dHash 相似 → 查库 一次算完），
+                    // 同一张图不再二次下载/二次读盘/二次算哈希。只有前面没做过（如 passthrough 切换）才在这里补。
                     try {
-                        const store = getStickerStore(stickerDirOf(config));
-                        // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
-                        const localP = lookupImagePath(firstImg, logger);
-                        let buf;
-                        if (localP) {
-                            try {
-                                buf = readFileSync(localP);
-                            }
-                            catch {
-                                buf = undefined;
-                            }
+                        let pre = mwState._imgPreflight;
+                        if (!pre || pre.url !== firstImg) {
+                            const store = getStickerStore(stickerDirOf(config));
+                            pre = await preflightMessageImage(firstImg, store, stickerDirOf(config), logger);
+                            mwState._imgPreflight = pre;
                         }
-                        if (!buf || buf.length === 0)
-                            buf = await fetchImageBuffer(firstImg);
-                        if (buf && buf.length > 0) {
-                            const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
-                            let hit = store.get(id);
-                            // 逐字节不同但"看起来一样"(QQ 重压缩/改尺寸/转格式)? → 用**感知哈希**dHash 再查一次
-                            // ⚠️ 2026-09-13 主人定: 相似匹配**只看正式库(library)** ——
-                            //    候选区全是自动下载的图, 拿它们判"像不像"毫无意义还会误报。
-                            const exactId = hit?.id;
-                            if (!hit) {
-                                const dh = await computeDHash(buf);
-                                if (dh)
-                                    hit = store.findByDHash(dh, 5, 'library');
-                            }
-                            libItem = hit;
-                            // 命中(这张图库里/候选区早就有) → 把它**已有的本地文件**记进缓存:
-                            //   这条消息就能直接写本地路径, 不用等这次下载, 也不用重复下(2026-09-13)
-                            if (hit?.id) {
-                                const p = store.pathOf(hit.id);
-                                if (p)
-                                    rememberImagePath(firstImg, p);
-                                // 台账兜底: 只有 sha1 精确命中才刷新「id → QQ 链接」——
-                                //   dHash 命中的是"看着像"的另一张, 拿它的链接会张冠李戴(保留旧链接更安全)
-                                if (hit.id === exactId)
-                                    recordImageUrl(stickerDirOf(config), hit.id, firstImg);
-                            }
-                        }
-                        else {
-                            logger.warn(`im-qqbot: 图片预检下载失败(跳过判重): ${firstImg.slice(0, 70)}…`);
-                        }
+                        libItem = pre.libItem;
                     }
                     catch (e) {
                         logger.warn(`im-qqbot: 图片预检异常(跳过判重): ${e instanceof Error ? e.message : String(e)}`);
@@ -1035,6 +1074,7 @@ async function processInbound(rawMsg, manager, config, logger, state) {
                 record.lastInboundAt = Date.now();
                 sess.append('user/message', message, { surfaceOp: 'append' });
                 consumeIntro();
+                _intentState('no_reply', 'nothink-append');
                 logger.debug(`[nothink] 已 append(不唤醒): key=${scope}:${peerId}`);
                 // append 后同样清群历史缓存: 避免下次真人触发时把这段再打包一遍(上下文不重复)
                 if (scope === 'group') {
@@ -1102,20 +1142,58 @@ async function processInbound(rawMsg, manager, config, logger, state) {
     // ★ 2026-12-13 修：排队队列里还有待发消息时，也必须按“忙”处理。
     //   否则 turn/end 刚把 turnActive 打回 false、队列还没 drain 的 500ms 间隙里进来的新消息
     //   会直接 followup 开新回合，和队列里的旧消息拆成两轮 —— 用户看到的就是“同一波消息回两次”。
-    const _queueKey = record.sessionId || `${scope}:${peerId}`;
-    if (shouldQueueInbound(record, _queueKey)) {
+    // 队列键优先沿用会话记录自身标识（record.sessionId/sessionKey），让按会话 flush/解绑的调用方
+    // 与入站路径看到同一个队列；没有时再用带账号/会话的命名空间串。
+    const _queueKey = record.queuedFollowupKey || record.sessionId || record.sessionKey
+        || JSON.stringify([config.appId,scope,peerId]);
+    replyTarget[actorKey]=msg.senderId;
+    const intent = msg.messageId && msg.senderId && config.appId && !msg.senderIsBot &&
+        config.outboundMode !== 'silent' && (msg.kind==='c2c' || (msg.kind==='group' && mwState.mention?.wasMentioned))
+        && workIntent(plainWorkText(msg.content));
+    if (intent) {
+        // A work turn owns its own recovery. Never replay a side effect through chat catchup.
+        discardForRecovery('work');
+        let plan;
+        try { plan=prepareWork(workDir(dataRootOf(config),'.qqbot'),config,{...replyTarget,msgRef},msg.senderId,intent); }
+        catch { plan={notice:'目标记录暂不可用，为避免重复执行，本次未启动。'}; }
+        if(plan.notice) {
+            if(plan.cancel && record[workKey]?.id===plan.cancel) {
+                if (typeof turnBudget.cancelActiveTurn==='function') turnBudget.cancelActiveTurn(record,logger);
+                else try { await record.agent.cancel?.({kind:'user'},{keepInbox:true}); } catch {}
+            }
+            await manager.replyWork?.(replyTarget,plan.notice);
+            return;
+        }
+        plan.work.makeMessage=createUserMessage;
+        replyTarget[workKey]=plan.work;
+        agentBody += '\n'+plan.prompt;
+        message=createUserMessage({content:[{type:'text',text:agentBody}],source:{kind:'user'}});
+    }
+    // Don't hold the only preprocessing slot behind another conversation's model task.
+    const waitingForSlot = !record.turnActive && turnBudget.loadState().active >= budget.turns;
+    if (waitingForSlot || shouldQueueInbound(record, _queueKey)) {
         const _qres = queueFollowup({
             agent: record.agent,
             record,
             key: _queueKey,
+            onRejected: () => {
+                dispatchedKeys.delete(_dispatchKey);
+                _intentState('failed', 'queue-submit-failed');
+                recordProcessing(dataRootOf(config),config.appId,replyTarget,[replyTarget.msgId],'rejected',logger);
+            },
             text: agentBody,
+            compactText: !_introClaim && !msg.attachments?.length ? compactQueuedMessage(assembled.userMessage) : undefined,
             replyTarget,
             dedupeMs: 0,
             windowMs: 500,
             makeMessage: createUserMessage,
+            appId: config.appId,
+            dataRoot: intentRoot,
             logger,
         });
         if (_qres === 'queued' || _qres === 'dup') {
+            _intentState('queued', _qres === 'dup' ? 'already-queued' : 'queued');
+            if (waitingForSlot && _qres==='queued') void flushQueuedFollowup(_queueKey).catch(()=>logger.warn('[resource] 待发调度失败'));
             consumeIntro();
             if (scope === 'group') {
                 clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
@@ -1126,8 +1204,15 @@ async function processInbound(rawMsg, manager, config, logger, state) {
             return;
         }
         if (_qres === 'overloaded') {
-            logger.warn('[resource] 待发队列满，符合条件的文本交给补答巡检');
-            return;
+            _intentState('overloaded', 'queue-full');
+            if(replyTarget[workKey]) {
+                interruptWork(replyTarget[workKey],'队列已满');
+                await manager.replyWork?.(replyTarget,'执行队列已满，目标 #'+replyTarget[workKey].id+' 已暂停。');
+                return;
+            }
+            dispatchedKeys.delete(_dispatchKey);
+            recordProcessing(dataRootOf(config),config.appId,replyTarget,[replyTarget.msgId],'overloaded',logger);
+            throw Object.assign(Error('待发队列满'),{code:'QQBOT_BUSY'});
         }
         logger.warn(`[queued-followup] 入队失败(${_qres})，回落直接 followup: key=${scope}:${peerId}`);
     }
@@ -1250,8 +1335,8 @@ function assembleAgentBody(msg, state, scope, logger, downloaded, enableRef, msg
         }
         catch { /* 台账补不上就不补，不影响主流程 */ }
     }
-    const agentBody = buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch, aggregated, scope);
-    return agentBody;
+    const body = buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch, aggregated);
+    return { body, userMessage };
 }
 /**
  * Layer 1: 用户文本内容 + 语音 + 附件
@@ -1275,6 +1360,47 @@ function buildUserContent(msg, state, logger) {
         parts.push(otherAttachments);
     }
     return parts.join('\n');
+}
+/**
+ * 一条消息的首张图只预检一次（2026-12-29）：
+ *   下载（或复用收藏中间件已落盘的本地文件）→ sha1 精确查库 → 没中再 dHash 在正式库里找相似 → 记住本地路径 / 刷新台账。
+ *   结果对象 { url, exactId, libItem } 挂在 mwState._imgPreflight 上；后面的评分/提示段原样复用，
+ *   不再重复下载、重复读盘或重复算哈希。失败时返回空结果（同样只尝试一次）。
+ */
+export async function preflightMessageImage(firstImg, store, stickerDir, logger) {
+    const empty = { url: firstImg, exactId: undefined, libItem: undefined };
+    try {
+        let buf;
+        // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载
+        const localP = lookupImagePath(firstImg, logger);
+        if (localP) {
+            try { buf = readFileSync(localP); } catch { buf = undefined; }
+        }
+        if (!buf || buf.length === 0) buf = await fetchImageBuffer(firstImg);
+        if (!buf || buf.length === 0) {
+            logger.warn(`im-qqbot: 图片预检下载失败(跳过判重): ${String(firstImg).slice(0, 70)}…`);
+            return empty;
+        }
+        const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
+        let hit = store.get(id);
+        // 逐字节不同但"看起来一样"(QQ 重压缩/改尺寸/转格式)? → 用感知哈希 dHash 再查一次
+        // 2026-09-13 主人定: 相似匹配只看正式库(library) —— 候选区是自动下载的图, 拿它们判"像不像"会误报。
+        if (!hit) {
+            const dh = await computeDHash(buf);
+            if (dh) hit = store.findByDHash(dh, 5, 'library');
+        }
+        if (hit?.id) {
+            const p = store.pathOf(hit.id);
+            if (p) rememberImagePath(firstImg, p);
+            // 台账兜底: 只有 sha1 精确命中才刷新「id → QQ 链接」——
+            //   dHash 命中的是"看着像"的另一张, 拿它的链接会张冠李戴(保留旧链接更安全)
+            if (hit.id === id) recordImageUrl(stickerDir, hit.id, firstImg);
+        }
+        return { url: firstImg, exactId: hit?.id === id ? id : undefined, libItem: hit };
+    } catch (e) {
+        logger.warn(`im-qqbot: 图片预检异常(跳过判重): ${e instanceof Error ? e.message : String(e)}`);
+        return empty;
+    }
 }
 /**
  * 图片预检专用下载(2026-09-13): 直接用 node:https 取 Buffer, **不经 attachment.ts 的 download()**
@@ -1659,13 +1785,11 @@ function buildDynamicCtx(msg, downloaded) {
 //   ① 历史条目 → 剥掉一切注入块/时间头/消息号，只留裸对话（历史里的注入已过时，
 //      当前轮的注入才是有效的）；
 //   ② 当前轮注入里的稳定块（信条/印象/成长/旧识/性格观察/约定/手边/设定/关系）→
-//      按 scope 记账，内容没变就不重发（历史里那份已被剥掉，但**稳定区**里始终有
-//      一份最新的 → 模型永远看得见，且稳定区字节级不变 → prompt 缓存全命中）；
+//      由记忆扩展按人和轮换周期去重。传输层只排版本次收到的块，不补回过期或被权限过滤的内容。
 //   ③ 稳定区固定在最前 + [历史]裸对话居中 + 当前消息/易变块垫底 + 时间头最后。
 // ════════════════════════════════════════════════════════════
-const _PAIRED_TAGS = ['信条', '印象', '成长', '旧识', '性格观察', '约定', '手边', '设定', '关系', '记忆', '状态'];
+const _PAIRED_TAGS = ['信条', '印象', '成长', '旧识', '性格观察', '约定', '手边', '设定', '关系', '记忆', '状态', '接梗', '情绪回响', '听懂', 'B站', '学'];
 const _STABLE_TAGS = ['信条', '设定', '旧识', '印象', '性格观察', '成长', '约定', '手边', '关系']; // 稳定区顺序
-const _stableMemo = new Map(); // scope → Map(tag → text)
 const _TIME_HEAD_RE = /^\[20\d{2}-\d{2}-\d{2}[^\]]*\]\s*/gm; // 任意行首的时间头（含同行接 [历史] 与行尾独立行）
 const _MSGNO_RE = /^\[消息号:\s*[^\]]+\]\s*/;
 function _pairedRe(tag) {
@@ -1686,11 +1810,16 @@ function stripInjectedBlocks(text) {
     t = t.replace(_TIME_HEAD_RE, '');
     return t.replace(/\n{3,}/g, '\n\n').trim();
 }
-/** 从当前轮注入里抽出稳定块：{header: 置顶文本, rest: 剩余正文}；scope 记账去重 */
-function splitStableBlocks(base, scope) {
+export function compactQueuedMessage(text) {
+    for (const tag of _PAIRED_TAGS) text = text.replace(_pairedRe(tag), '\n');
+    text = text.replace(/^[ \t]*\[别重复\][^\n]*/gm,'');
+    return text.replace(/\n{3,}/g, '\n\n').trim();
+}
+function splitStableBlocks(base) {
     let rest = String(base ?? '');
     const found = new Map(); // tag → text
-    for (const tag of _PAIRED_TAGS) {
+    // 只搬移稳定块。记忆、状态等动态块应留在当前轮，不能在提取后丢弃。
+    for (const tag of _STABLE_TAGS) {
         const re = _pairedRe(tag);
         rest = rest.replace(re, (m) => {
             const body = m.replace(/^\n?/, '').replace(/\n?$/, '');
@@ -1698,24 +1827,14 @@ function splitStableBlocks(base, scope) {
             return '\n';
         });
     }
-    let memo = _stableMemo.get(scope);
-    if (!memo) { memo = new Map(); _stableMemo.set(scope, memo); }
-    const headerParts = [];
-    for (const tag of _STABLE_TAGS) {
-        const cur = found.get(tag) ?? memo.get(tag);
-        if (!cur) continue;
-        if (found.has(tag) && memo.get(tag) !== cur) memo.set(tag, cur); // 变了才记账
-        if (!found.has(tag) && !memo.has(tag)) continue;
-        headerParts.push(cur);
-        if (found.has(tag)) rest = rest.replace(cur, ''); // 从正文里移走（已在稳定区）
-    }
+    const headerParts = _STABLE_TAGS.map(tag => found.get(tag)).filter(Boolean);
     rest = rest.replace(/\n{3,}/g, '\n\n').trim();
     return { header: headerParts.join('\n'), rest };
 }
-export function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = false, aggregated = false, scope = '') {
+export function buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch = false, aggregated = false) {
     const includeHistory = isGroup && (wasMentioned || batchDispatch) && !!history && history.length > 0;
-    // 稳定块置顶（私聊/群聊都生效；历史里旧注入会被剥掉，稳定区永远有一份最新的）
-    const { header: stableHeader, rest: currentBody } = splitStableBlocks(base, scope);
+    // 稳定块置顶（私聊/群聊都生效；历史里旧注入会被剥掉，稳定区只显示本轮注入）
+    const { header: stableHeader, rest: currentBody } = splitStableBlocks(base);
     // 聚合投递提示(2026-09-07 主人定): 这些消息是我上一轮回合进行中群友发的, 攒到回合结束
     // 才统一入站 —— 必须显式说明, 否则 AI 会误以为它们是"我回完之后群友接着说的"。
     // ⚠️ 2026-10-07 主人: "系统提示太长了, 浪费 token" → 压缩到一句。

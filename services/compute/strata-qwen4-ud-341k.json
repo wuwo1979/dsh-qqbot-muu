@@ -3,7 +3,7 @@
   "exe": "component:strata-engine",
   "args": [
     "--native",
-    "F:/Ollama/strata-model/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+    "<REPO>/../Ollama/strata-model/models/qwen36-UD-Q4_K_XL/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
     "--max-context",
     "262144",
     "--prefill",
@@ -26,7 +26,7 @@
     "quick"
   ],
   "cwd": "<STRATA:control>",
-  "tokenizer": "F:/Ollama/strata-model/packs/qwen36-ud-q4_k_xl/tokenizer",
+  "tokenizer": "<REPO>/../Ollama/strata-model/packs/qwen36-ud-q4_k_xl/tokenizer",
   "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
   "arch": "qwen35moe",
   "log": "<REPO>/logs/strata-qwen4-ud.log",

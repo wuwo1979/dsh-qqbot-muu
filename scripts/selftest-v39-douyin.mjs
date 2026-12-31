@@ -82,6 +82,20 @@ async function done() {
   if (failed) process.exitCode = 1
 }
 
+// 辅助请求失败不能产生未处理拒绝，也不能把 Promise 当字符串缓存。
+{
+  const root = makeRoot(), t = resetTransport()
+  cookie(root, 'test-user', 'test-session')
+  const previous = globalThis.fetch
+  let failures = 0
+  try {
+    globalThis.fetch = async () => { failures++; throw Error('fixture: webid timeout') }
+    await dy.signedGet(root, '/aweme/v1/web/notice/', {})
+    await new Promise(resolve => setImmediate(resolve))
+    check(failures > 0 && t.calls.length === 1 && new URL(t.calls[0].url).searchParams.get('webid') !== '[object Promise]', 'webid 超时不污染请求，不导致宿主退出')
+  } finally { globalThis.fetch = previous }
+}
+
 // [1] 缺少凭据：不误报平台拒绝，不发送
 {
   console.log('[1] 缺少凭据')

@@ -1,3 +1,4 @@
+import { workIntent } from '../../../dist/features/work-intent.js';
 /**
  * local-answer.mjs — 简单消息用本地小模型直接回答（云端 token = 0）
  *
@@ -565,6 +566,7 @@ export async function onInbound(ctx, next) {
     return next();
   };
 
+  if (workIntent(textOnly)) return cloud('needs-tools');
   const gate = shouldTake(ctx, raw, cfg);
 
   // ── 引用的是"子会话转发"：那是会话隔离的地盘（no-wake-on-child-quote.mjs 会整条消灭 +

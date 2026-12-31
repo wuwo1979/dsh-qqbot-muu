@@ -48,8 +48,21 @@ function readCfg(root) {
 
 /** scope → 最近一分钟内的推理时间戳（进程内足够：限流只为挡突发，不必持久化） */
 const _usage = new Map();
+const USAGE_MAX_SCOPES = 256;
 
 function allowScope(scope, maxPerMin, now = Date.now()) {
+  // 长期运行会见过很多群/私聊：定期清掉整分钟没有新图的 scope，并给 Map 一个硬上限。
+  if (_usage.size >= USAGE_MAX_SCOPES) {
+    for (const [k, arr] of _usage) {
+      const last = Array.isArray(arr) && arr.length ? arr[arr.length - 1] : 0;
+      if (now - last >= 60000) _usage.delete(k);
+    }
+    while (_usage.size >= USAGE_MAX_SCOPES * 2) {
+      const k = _usage.keys().next().value;
+      if (k === undefined) break;
+      _usage.delete(k);
+    }
+  }
   const arr = (_usage.get(scope) || []).filter((t) => now - t < 60000);
   if (arr.length >= maxPerMin) { _usage.set(scope, arr); return false; }
   arr.push(now);
@@ -82,6 +95,11 @@ export async function onInbound(ctx, next) {
       return next();
     }
 
+    // 逐张去重：00-vision 已经处理过的图（成功或失败）不再重复调用；多图消息里只补它没处理过的图。
+    const handled = new Set(Array.isArray(ctx?.state?.visionHandled) ? ctx.state.visionHandled : []);
+    const pendingRefs = refs.filter((ref) => !handled.has(ref));
+    if (pendingRefs.length === 0) return next();
+
     const scope = scopeOf(ctx);
     if (!allowScope(scope, cfg.maxPerMin)) {
       ctx?.logger?.debug?.('[vision] 本轮图片超过限流，跳过');
@@ -89,7 +107,7 @@ export async function onInbound(ctx, next) {
     }
 
     const seen = [];
-    for (const ref of refs) {
+    for (const ref of pendingRefs) {
       const r = await describeImage(root, ref, { model: cfg.model, endpoint: cfg.endpoint, timeoutMs: cfg.timeoutMs });
       if (r.ok && r.text) {
         seen.push(r.text);

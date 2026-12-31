@@ -50,7 +50,7 @@ function readJsonIds() {
  * 取本机身份表。返回 { dad, mom, stelle, owners: string[], source }
  * 全部缺省时各字段为空串/空数组 —— 调用方据此关掉对应功能，绝不用猜的 id。
  */
-export function personalIds() {
+export function personalIds(fallback=true) {
   let dad = '';
   let mom = '';
   let stelle = '';
@@ -100,7 +100,7 @@ export function personalIds() {
     source = 'env:QQBOT_OWNER_IDS';
   }
 
-  if (!owners.length) owners = [dad, mom].filter(Boolean);
+  if (fallback && !owners.length) owners = [dad, mom].filter(Boolean);
 
   return { dad, mom, stelle, names, owners: [...new Set(owners)], source };
 }
@@ -109,3 +109,6 @@ export function personalIds() {
 export function ownerIds() {
   return personalIds().owners;
 }
+
+// 任务审批只读取明确指定的账号，不根据家庭关系补人。
+export function configuredOwnerIds() { return personalIds(false).owners; }

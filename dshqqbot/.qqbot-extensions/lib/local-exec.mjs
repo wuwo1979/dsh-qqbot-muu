@@ -146,11 +146,19 @@ export function saveTask(dataRoot, rec) {
 // ---------------------------------------------------------------------------
 // HTTP 小工具
 // ---------------------------------------------------------------------------
+function localEndpoint(input) {
+  try {
+    const u = new URL(input);
+    return ['http:', 'https:'].includes(u.protocol) && ['127.0.0.1', '[::1]'].includes(u.hostname) && !u.username && !u.password;
+  } catch { return false; }
+}
+
 async function httpJson(url, { method = 'GET', body = null, timeoutMs = 5000 } = {}) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), Math.max(200, timeoutMs));
   try {
-    const init = { method, signal: ac.signal, headers: {} };
+    if (process.env.QQBOT_PAIR_CONFIG && !localEndpoint(url)) throw Error('配对模式仅允许回环地址');
+    const init = { method, signal: ac.signal, headers: {}, ...(process.env.QQBOT_PAIR_CONFIG ? {redirect:'error'} : {}) };
     if (body !== null) {
       init.headers['content-type'] = 'application/json';
       init.body = JSON.stringify(body);
@@ -186,10 +194,11 @@ export async function probeWarm(timeoutMs = 1500) {
 async function waitWarm(deadlineAt) {
   const t0 = Date.now();
   for (;;) {
-    const p = await probeWarm(1500);
+    if (Date.now() >= deadlineAt) return { ok:false, ms:Date.now()-t0, error:'cold-start-timeout' };
+    const p = await probeWarm(Math.min(1500,deadlineAt-Date.now()));
     if (p.warm) return { ok: true, ms: Date.now() - t0 };
     if (Date.now() > deadlineAt) return { ok: false, ms: Date.now() - t0, error: 'cold-start-timeout' };
-    await sleep(2000);
+    await sleep(Math.min(2000, Math.max(0,deadlineAt-Date.now())));
   }
 }
 
@@ -313,6 +322,10 @@ export async function executeLocalLlm(p = {}) {
   const deadlineAt = t0 + deadlineMs;
 
   // 2) 冷热判断（只读，绝不会因为探测而拉起模型）
+  if (process.env.QQBOT_PAIR_CONFIG && ![ENGINE,PROXY,PANEL].every(localEndpoint)) {
+    const rec = saveTask(dataRoot,{...base,state:'failed',started:false,error:'配对模式仅允许本机模型和资源管理服务'});
+    return {...rec,ok:false,msg:rec.error};
+  }
   const warm0 = await probeWarm();
   base.warm_at_accept = warm0.warm;
 
@@ -327,7 +340,7 @@ export async function executeLocalLlm(p = {}) {
       trace({ event: 'cold-denied', ...rec });
       return { ...rec, ok: false, msg: '本地模型冷着；未要求 wait_for_completion，已跳过冷启（任务未执行）' };
     }
-    if (deadlineMs < COLD_START_EST_MS + 20_000) {
+    if (deadlineAt-Date.now() < COLD_START_EST_MS + 20_000) {
       const rec = saveTask(dataRoot, {
         ...base, state: 'accepted', started: false, eta_ms: COLD_START_EST_MS,
         note: `deadline ${deadlineMs}ms 覆盖不了冷启 ${COLD_START_EST_MS}ms + 执行`,
@@ -336,7 +349,7 @@ export async function executeLocalLlm(p = {}) {
       return { ...rec, ok: false, msg: '截止时间不足以覆盖冷启 + 执行，未启动（任务未执行）' };
     }
     // 3) 冷启：只有明确要求等待 + 时间够，才向 manager 申请授权
-    const lea = await leaseLlm({ waitMs: Math.min(deadlineMs, 180_000) });
+    const lea = await leaseLlm({ waitMs: Math.min(deadlineAt-Date.now()-5000, 180_000) });
     if (!lea.ok) {
       const rec = saveTask(dataRoot, { ...base, state: 'failed', error: `GPU 授权失败：${lea.error}` });
       trace({ event: 'lease-failed', ...rec });
@@ -361,13 +374,14 @@ export async function executeLocalLlm(p = {}) {
   trace({ event: 'run', ...running });
 
   const execId = newId('exec');
-  const r = await chatStrata({
+  const remaining = deadlineAt-Date.now();
+  const r = remaining < 200 ? {ok:false,error:'deadline'} : await chatStrata({
     model: base.model_id,
     prompt: String(p.input || ''),
     system: String(p.system || ''),
     maxTokens: p.maxTokens,
     temperature: p.temperature,
-    timeoutMs: Math.max(5000, Math.min(deadlineAt - Date.now(), 300_000)),
+    timeoutMs: Math.min(remaining, 300_000),
   });
 
   // 4) 归还 LLM 租约（不卸模型：空闲由 manager / 策略决定，避免刚用完就被杀）
@@ -388,7 +402,11 @@ export async function executeLocalLlm(p = {}) {
 
   let parsed = null;
   if (String(p.expectedSchema || '').toLowerCase() === 'json') {
-    try { parsed = JSON.parse(r.text); } catch { parsed = null; }
+    try { parsed = JSON.parse(r.text); } catch {
+      const rec = saveTask(dataRoot,{...base,state:'failed',execution_id:execId,error:'invalid-json',finished_at:Date.now()});
+      trace({event:'invalid-json',task_id:taskId,turn_id:turnId});
+      return {...rec,ok:false,msg:'本地模型返回的内容不是有效 JSON'};
+    }
   }
 
   const rec = saveTask(dataRoot, {

@@ -20,6 +20,7 @@ import { dirname } from 'node:path';
 
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 const { InboundDedupe } = await import('../dist/features/inbound-dedupe.js');
+const { releaseTurn } = await import('../dist/features/resource-budget.js');
 const {
   queueFollowup, flushQueuedFollowup, pendingQueueSize, resetQueuedFollowups, shouldQueueInbound,
 } = await import('../dist/features/queued-followup.js');
@@ -56,11 +57,11 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 {
   resetQueuedFollowups();
   const sent = [];
-  const agent = { followup: (m) => sent.push(m) };
+  const agent = { followup: (m) => sent.push(m), whenIdle: () => true };
   const rec = { sessionKey: 'k1', turnActive: false };
   const makeMessage = (opts) => ({ content: opts.content, source: opts.source });
-  eq('排队：第一条入队', queueFollowup({ agent, record: rec, key: 'k1', text: '第一条', windowMs: 15, makeMessage }), 'queued');
-  eq('排队：第二条入队', queueFollowup({ agent, record: rec, key: 'k1', text: '第二条', windowMs: 15, makeMessage }), 'queued');
+  eq('排队：第一条入队', queueFollowup({ agent, record: rec, key: 'k1', text: '第一条', windowMs: 15, taskId: 'goal-1', makeMessage }), 'queued');
+  eq('排队：第二条入队', queueFollowup({ agent, record: rec, key: 'k1', text: '第二条', windowMs: 15, taskId: 'goal-1', makeMessage }), 'queued');
   eq('排队：窗口内 2 条待发', pendingQueueSize('k1'), 2);
   truthy('排队：待发期间标记 queuedFollowupPending（debounce 会先让路）', rec.queuedFollowupPending === true);
   await flushQueuedFollowup('k1');
@@ -76,6 +77,7 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   await flushQueuedFollowup('k1');
   eq('排队：回合忙时先不发', sent.length, 1);
   eq('排队：回合忙时留在队列里', pendingQueueSize('k1'), 1);
+  releaseTurn(rec); // 模拟真实 turn/end：归还单并发许可后再继续
   rec.turnActive = false;
   await flushQueuedFollowup('k1');
   eq('排队：回合结束后补发 1 条', sent.length, 2);
@@ -83,14 +85,14 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   // 重复正文去重
   resetQueuedFollowups();
   const sent2 = [];
-  const agent2 = { followup: (m) => sent2.push(m) };
+  const agent2 = { followup: (m) => sent2.push(m), whenIdle: () => true };
   eq('去重：首次入队', queueFollowup({ agent: agent2, key: 'k2', text: '同一句提醒', dedupeMs: 60_000, windowMs: 5, makeMessage }), 'queued');
   eq('去重：30s 内重复被丢弃', queueFollowup({ agent: agent2, key: 'k2', text: '同一句提醒', dedupeMs: 60_000, windowMs: 5, makeMessage }), 'dup');
   await flushQueuedFollowup('k2');
   eq('去重：只发一条', sent2.length, 1);
   resetQueuedFollowups();
   const sent2b = [];
-  const agent2b = { followup: (m) => sent2b.push(m) };
+  const agent2b = { followup: (m) => sent2b.push(m), whenIdle: () => true };
   eq('去重：队列内首条', queueFollowup({ agent: agent2b, key: 'k2b', text: '队列里的同一句', dedupeMs: 0, windowMs: 60_000, makeMessage }), 'queued');
   eq('去重：还没发出去的同文不重复入队', queueFollowup({ agent: agent2b, key: 'k2b', text: '队列里的同一句', dedupeMs: 0, windowMs: 60_000, makeMessage }), 'dup');
   eq('去重：队列里仍只有一条', pendingQueueSize('k2b'), 1);
@@ -100,12 +102,12 @@ const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
   // turnActive 刚复位、队列还在等 drain 的间隙：待发队列也必须算“忙”（否则新消息会拆成第二个回合）
   resetQueuedFollowups();
   const sent3 = [];
-  const agent3 = { followup: (m) => sent3.push(m) };
+  const agent3 = { followup: (m) => sent3.push(m), whenIdle: () => true };
   const rec3 = { sessionKey: 'k3q', turnActive: false };
-  queueFollowup({ agent: agent3, record: rec3, key: 'k3q', text: '队列里的旧消息', windowMs: 60_000, makeMessage });
+  queueFollowup({ agent: agent3, record: rec3, key: 'k3q', text: '队列里的旧消息', windowMs: 60_000, taskId: 'goal-3q', makeMessage });
   truthy('合并：待发队列未 drain 时也算忙', shouldQueueInbound(rec3, 'k3q'));
   rec3.turnActive = false;
-  queueFollowup({ agent: agent3, record: rec3, key: 'k3q', text: '间隙里进来的新消息', windowMs: 60_000, makeMessage });
+  queueFollowup({ agent: agent3, record: rec3, key: 'k3q', text: '间隙里进来的新消息', windowMs: 60_000, taskId: 'goal-3q', makeMessage });
   eq('合并：新旧消息同一队列', pendingQueueSize('k3q'), 2);
   await flushQueuedFollowup('k3q');
   eq('合并：drain 时合成一条', sent3.length, 1);

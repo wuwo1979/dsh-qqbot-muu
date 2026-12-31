@@ -27,27 +27,33 @@ try {
  assert.equal(sent.length,0,'忙碌期间四次超时不得强塞宿主')
  assert.equal(record.replyTarget.msgId,'active')
  assert.equal(pendingQueueSize(key),4)
- record.turnActive=false
- await flushQueuedFollowup(key)
- assert.equal(sent.length,1)
- for(let i=1;i<=4;i++) assert.ok(sent[0].includes('结尾'+i))
- assert.ok(sent[0].length<=8000)
- const ids=record.replyTarget[recovery.mergedMessages]
- assert.deepEqual(ids,['in1','in2','in3','in4'])
- recovery.confirmReply({...base,id:'in4',mergedIds:ids})
+ for(let i=0;i<4;i++){ record.turnActive=false; await flushQueuedFollowup(key) }
+ // 无明确同一目标证据的独立请求不再合并：逐条交付且各自保留完整正文与归属。
+ assert.equal(sent.length,4)
+ for(let i=1;i<=4;i++){
+   assert.ok(sent[i-1].includes('问题'+i) && sent[i-1].includes('结尾'+i))
+   assert.ok(sent[i-1].length<=8000)
+   recovery.confirmReply({...base,id:'in'+i})
+ }
  time+=121000
  const injected=[]
  await recovery.catchupUnrepliedMessages({...base,manager:{injectToPeer(...args){injected.push(args);return true}}})
  assert.equal(injected.length,0,'合并回复确认后不得重复补答')
  record.turnActive=false
- enqueue(5,{makeMessage(m){record.turnActive=true;return m}})
+ let raced=false
+ enqueue(5,{makeMessage(m){if(!raced){raced=true;record.turnActive=true}return m}})
  await flushQueuedFollowup(key)
- assert.equal(sent.length,1)
+ assert.equal(sent.length,4)
  assert.equal(pendingQueueSize(key),1)
  record.turnActive=false
  enqueue(6)
  await flushQueuedFollowup(key)
- assert.equal(sent.length,2)
- assert.ok(sent[1].includes('问题5') && sent[1].includes('问题6'))
+ assert.equal(sent.length,5)
+ assert.equal(pendingQueueSize(key),1)
+ record.turnActive=false
+ await flushQueuedFollowup(key)
+ assert.equal(sent.length,6)
+ assert.ok(sent[4].includes('问题5') && !sent[4].includes('问题6'))
+ assert.ok(sent[5].includes('问题6') && !sent[5].includes('问题5'))
  console.log('PASS busy deadlines, one host turn, bounded merge, ACK and construction race')
 }finally{Date.now=now;resetQueuedFollowups();rmSync(dataRoot,{recursive:true,force:true})}

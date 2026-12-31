@@ -595,7 +595,8 @@
     <div class="selfView" id="selfView" hidden>
       <video id="vidSelf" muted playsinline autoplay></video>
       <div class="svFoot">
-        <span id="camState">客户端画面 · 不上传云端</span>
+        <span id="camState">本机预览</span>
+        <button id="flipCam" type="button">翻转</button>
         <button id="btnCam" title="关闭摄像头">关闭</button>
       </div>
     </div>
@@ -731,6 +732,16 @@
         <select id="materialSel"></select>
         <span class="mh" id="materialHint">题目只从这份资料里出</span>
       </div>
+      <details class="videoBox" id="checkDevice">
+        <summary>设备自检 · 本机预览，不录制</summary>
+        <p id="checkInfo" role="status"></p>
+        <video id="checkVideo" playsinline muted autoplay hidden style="width:100%;max-height:180px;background:#071725;border-radius:12px"></video>
+        <div class="videoRow">
+          <button type="button" class="btn" id="checkFront">测试前置</button>
+          <button type="button" class="btn" id="checkRear">测试后置</button>
+          <button type="button" class="btn" id="checkStop">关闭预览</button>
+        </div>
+      </details>
       <div class="videoBox">
         <div class="videoTitle">视频输入 <span>仅在你选择后启用</span></div>
         <div class="videoRow">
@@ -749,7 +760,7 @@
         <div class="pGrid">
           <label class="ptog"><input type="checkbox" id="keepSession" checked><span>会话日志</span></label>
           <label class="ptog"><input type="checkbox" id="keepAudio" checked><span>录音</span></label>
-          <label class="ptog"><input type="checkbox" id="keepVideo" checked><span>视频/抽帧</span></label>
+          <label class="ptog"><input type="checkbox" id="keepVideo"><span>视频/抽帧</span></label>
           <label class="ptog"><input type="checkbox" id="keepTranscript" checked><span>转写文本</span></label>
         </div>
       </div>
@@ -778,6 +789,17 @@
         <b id="quizCorrect">0</b><span id="quizTotal">共 0 题</span><span>不评分，只判对错与依据出处</span>
       </div>
       <div class="reviewBody">
+        <section id="drill" hidden>
+          <h3 id="drillTitle"></h3>
+          <div id="drillQuestion"></div>
+          <p id="drillHint">先用自己的话讲一遍，再核对要点。本轮自测只在此页面进行。</p>
+          <div id="drillReference" hidden></div>
+          <div class="reviewActions">
+            <button class="btn" id="drillAgain" hidden>再练一次</button>
+            <button class="btn primary" id="drillReveal">查看要点</button>
+            <button class="btn primary" id="drillPass" hidden>已掌握</button>
+          </div>
+        </section>
         <section id="revQuizSec" hidden>
           <h3>逐题判定与依据</h3>
           <div class="quizList" id="revQuizList"></div>
@@ -947,7 +969,7 @@
     sr: null, stream: null, rec: null,
     autoTimer: null, resumeSid: null,
     mode: 'teacher', modeInfo: null, modes: [], materials: [], materialId: '',
-    policy: { keepSession: true, keepAudio: true, keepVideo: true, keepTranscript: true },
+    policy: { keepSession: true, keepAudio: true, keepVideo: false, keepTranscript: true },
     camStream: null, camOn: false,
     // 每题倒计时（2026-12-24）：按题给时间，可暂停/重来；到点提示但不强停
     clock: { total: 0, left: 0, id: null, paused: false, qid: '', running: false },
@@ -1032,7 +1054,9 @@
     S.recordAnswers = S.policy.keepAudio !== false;
     syncPolicyUI();
     updatePrivacyChip();
-    if (S.policy.keepVideo === false) stopFrameTimer();
+    el('camState').textContent=S.policy.keepVideo===true?'允许抽帧':'本机预览';
+    if (S.policy.keepVideo !== true) stopFrameTimer();
+    else if(S.camOn) startFrameTimer();
   }
   function updatePrivacyChip(){
     var p = S.policy || {};
@@ -2117,6 +2141,46 @@
 
   // ── 本地摄像头：只预览 + 可选截帧留存，不上传云端 ──────────────────────
   var cameraRevision = 0;
+  var checkRevision=0, camFacing='user';
+  function cameraConstraints(facing) {
+    return {video:{width:{ideal:640},height:{ideal:480},frameRate:{ideal:15,max:24},facingMode:facing},audio:false};
+  }
+  function closeCheck(){
+    checkRevision++;
+    var v=el('checkVideo');
+    if(v.srcObject) v.srcObject.getTracks().forEach(function(t){t.stop();});
+    v.srcObject=null;v.hidden=true;
+    el('checkInfo').textContent=window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia ?
+      '可测试摄像头。测试不启用麦克风，离开页面自动关闭。' : '摄像头需要 HTTPS 或 USB 转发的本机地址。仍可打字练习。';
+  }
+  function testCamera(facing){
+    closeCheck();
+    if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    var rev=checkRevision, v=el('checkVideo'), status=el('checkInfo');
+    status.textContent='等待相机授权…';
+    navigator.mediaDevices.getUserMedia(cameraConstraints({exact:facing})).then(function(stream){
+      if(rev!==checkRevision){stream.getTracks().forEach(function(t){t.stop();});return;}
+      v.srcObject=stream; v.hidden=false;
+      v.style.transform=facing==='user'?'scaleX(-1)':'none';
+      v.onplaying=function(){
+        if(rev===checkRevision) status.textContent=(facing==='user'?'前置':'后置')+'可用 · '+v.videoWidth+' × '+v.videoHeight+' · 仅本机预览';
+      };
+      return v.play();
+    }).catch(function(e){
+      if(rev!==checkRevision) return;
+      closeCheck();
+      status.textContent=e.name==='NotAllowedError'?'请在浏览器网站权限中允许相机。':'未能打开该镜头，请关闭其他占用相机的应用或换一个镜头。';
+    });
+  }
+  closeCheck();
+  el('checkFront').onclick=function(){testCamera('user');};
+  el('checkRear').onclick=function(){testCamera('environment');};
+  el('checkStop').onclick=closeCheck;
+  el('checkDevice').ontoggle=function(){if(!this.open)closeCheck();};
+  function releaseCamera(){closeCheck();stopCam();}
+  window.addEventListener('pagehide',releaseCamera);
+  document.addEventListener('visibilitychange',function(){if(document.hidden)releaseCamera();});
+  el('flipCam').onclick=function(){stopCam();camFacing=camFacing==='user'?'environment':'user';startCam();};
   function startCam(){
     if (S.camOn) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -2124,7 +2188,7 @@
       return;
     }
     var revision = ++cameraRevision;
-    navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' }, audio: false })
+    navigator.mediaDevices.getUserMedia(cameraConstraints(camFacing))
       .then(function(stream){
         if (revision !== cameraRevision) {
           stream.getTracks().forEach(function(t){ t.stop(); });
@@ -2139,6 +2203,8 @@
             toast('摄像头已断开（设备被拔出或被系统收回），可重新打开', 'warn');
           });
         } catch(e) {}
+        vidSelf.style.transform=camFacing==='user'?'scaleX(-1)':'none';
+        el('camState').textContent=S.policy.keepVideo===true?'允许抽帧':'本机预览';
         vidSelf.srcObject = stream;
         selfView.hidden = false;
         S.camOn = true;
@@ -2168,14 +2234,14 @@
   }
   function startFrameTimer(){
     stopFrameTimer();
-    if (!S.camOn) return;
+    if (!S.camOn || S.policy.keepVideo!==true) return;
     S.frameTimer = setInterval(function(){ captureFrame(); }, 30000);
   }
   function stopFrameTimer(){
     if (S.frameTimer) { clearInterval(S.frameTimer); S.frameTimer = null; }
   }
   function captureFrame(opts){
-    if (!S.camOn || !S.sid || S.policy.keepVideo === false) return;
+    if (!S.camOn || !S.sid || S.policy.keepVideo !== true) return;
     if (!vidSelf.videoWidth || vidSelf.readyState < 2) return;
     try {
       var c = document.createElement('canvas');
@@ -2237,6 +2303,7 @@
 
   function apply(j){
     if (!j) return;
+    if (j.answerTurn!==undefined) S.answerTurn=j.answerTurn;
     if (j.sid) S.sid = j.sid;
     if (j.stage) S.stage = j.stage;
     // 朗读开关以用户控制台为准：服务端只是回报它那边的配置，
@@ -2285,6 +2352,8 @@
 
   function resetForNewCall(){
     S.review = null; S.question = null; S.stage = 'idle'; S.sid = null;
+    S.answerTurn=''; drillCards=[]; drillSource=null; drillDone=0;
+    el('drill').hidden=true; drawDrill(false);
     S.audioSeq++;
     audio.pause();
     try { audio.removeAttribute('src'); } catch(e) {}
@@ -2314,6 +2383,7 @@
 
   function startCall(resume){
     if (S.busy) return;
+    closeCheck(); camFacing='user';
     // 麦克风默认关：开场**一律不申请**。
     //   以前只要 recordAnswers 为真就 ensureMic()，纯打字开场也会弹一次授权，
     //   用户在这个页面上一进来就被要录音权限，观感很差、也违背"默认关"。
@@ -2929,7 +2999,7 @@
     //   以前发之前就 answerInput.value=''，一失败那段话就凭空没了，得重打。2026-12-24 修。
     answerInput.disabled = true;
     setBusy(true);
-    api('answer', { sid: S.sid, text: text, mediaId: mediaId }).then(function(j){
+    api('answer', { sid: S.sid, text: text, mediaId: mediaId, answerTurn:S.answerTurn }).then(function(j){
       if (!j || !j.ok) {
         toast((j && (j.message || j.warning)) || '提交失败，这段先给你留着', 'err');
         return;
@@ -2949,7 +3019,7 @@
   function replaySegments(){
     var rev = S.review || {};
     var out = [];
-    (rev.questions || []).forEach(function(q, i){
+    (rev.results && rev.results.length ? [] : rev.questions || []).forEach(function(q, i){
       out.push({
         n: i + 1,
         category: q.category || '',
@@ -3104,8 +3174,29 @@
       });
   }
 
+  var drillCards=[], drillSource=null, drillDone=0;
+  function drawDrill(revealed){
+    var card=drillCards[0];
+    el('drillTitle').textContent=card?'复述练习 · 剩余 '+drillCards.length+' 题':'本轮练完 · 已掌握 '+drillDone+' 题';
+    el('drillQuestion').textContent=card?card.question:'';
+    el('drillHint').hidden=!card || revealed;
+    el('drillReference').hidden=!card || !revealed;
+    el('drillReference').textContent=card && revealed ? [card.reference || card.comment,card.source].filter(Boolean).join(' · ') : '';
+    el('drillReveal').hidden=!card || revealed;
+    el('drillPass').hidden=el('drillAgain').hidden=!card || !revealed;
+  }
+  el('drillReveal').onclick=function(){drawDrill(true);};
+  el('drillAgain').onclick=function(){if(drillCards.length)drillCards.push(drillCards.shift());drawDrill(false);};
+  el('drillPass').onclick=function(){if(drillCards.length){drillCards.shift();drillDone++;}drawDrill(false);};
   function showReview(rev){
     if (!rev) return;
+    if(drillSource!==rev) {
+      drillSource=rev;drillDone=0;
+      drillCards=rev.scored===false?(rev.results||[]).filter(function(r){return !r.correct && (r.reference||r.comment);})
+        :(rev.questions||[]).filter(function(q){return q.comment && q.question;}).sort(function(a,b){return a.score-b.score;}).slice(0,3);
+      el('drill').hidden=!drillCards.length;
+      drawDrill(false);
+    }
     S.review = rev;
     var scored = rev.scored !== false;
     el('scoreRow').hidden = !scored;
@@ -3481,12 +3572,8 @@
       var c = document.querySelector('[data-count="' + m.id + '"]');
       if (c && m.questions) c.textContent = m.questions + ' 题';
     });
-    if (j.privacy) {
-      el('keepSession').checked = j.privacy.keepSession !== false;
-      el('keepAudio').checked = j.privacy.keepAudio !== false;
-      el('keepVideo').checked = j.privacy.keepVideo !== false;
-      el('keepTranscript').checked = j.privacy.keepTranscript !== false;
-      setPolicy(j.privacy);
+    if (j.privacy && !S.sid && !S.busy) {
+      setPolicy(Object.assign({},j.privacy,{keepVideo:!!el('keepVideo').checked}));
     }
   }).catch(function(){});
   try {

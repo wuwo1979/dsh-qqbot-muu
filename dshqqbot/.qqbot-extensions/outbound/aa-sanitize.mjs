@@ -174,7 +174,7 @@ export async function onOutbound(ctx, next) {
   if (!before) return next();
   // 统一最终稿：内容审查 + 身份审查共用一份结果，供文字/语音/字幕/重试/历史消费。
   const reviewed = reviewFinalCopy(before, ctx);
-  let after = reviewed.text || '……';
+  let after = reviewed.text || '（暂时无法完成回复，请稍后再试）';
   if (reviewed.hurtful) {
     try { ctx.note && ctx.note('sanitize: 拦住伤人的话'); } catch { /* 不影响发送 */ }
   }

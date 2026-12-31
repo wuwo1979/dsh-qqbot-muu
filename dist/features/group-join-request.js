@@ -106,7 +106,7 @@ export async function handleGroupJoinRequestEvent(data, opts) {
     const jid = ev.join_request_id;
     const mid = ev.member_openid;
     if (!gid || !jid || !mid) {
-        logger.warn(`[group-join] 事件缺关键字段, 忽略: ${JSON.stringify(ev).slice(0, 300)}`);
+        logger.warn(`[group-join] 事件缺关键字段, 忽略: keys=${ev && typeof ev === 'object' ? Object.keys(ev).join(',') : typeof ev}`);
         return false;
     }
     // 内存去重(重启后事件极少重推, 内存足够)

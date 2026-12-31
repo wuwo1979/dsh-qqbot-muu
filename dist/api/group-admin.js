@@ -1,3 +1,4 @@
+import {assertCanSend} from '../features/ha-authority.js';
 /**
  * group-admin.ts — QQ 普通群管理 API 客户端(2026-09-05, 设计见 参考文档/群管理实现设计.md)
  *
@@ -160,7 +161,13 @@ export class GroupAdminClient {
         return { ok: false, err: { code: 'FEATURE_NOT_OPEN', human: g?.human ?? '该能力官方尚未开放, 等待公测' } };
     }
     async call(method, path, body) {
+        const guard=()=>{
+            if(method!=='GET' && this.opts.dataRoot) assertCanSend({dataRoot:this.opts.dataRoot,
+                node:process.env.DSH_HA_NODE||'pc',appId:this.opts.appId});
+        };
+        guard();
         const token = await this.tokens.get(this.opts.appId, this.opts.appSecret);
+        guard();
         const res = await fetch(`${API_BASE}${path}`, {
             method,
             headers: {

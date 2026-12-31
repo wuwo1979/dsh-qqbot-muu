@@ -20,7 +20,9 @@ export function buildVersionInfo(input = {}) {
   // 同版本内容变化：只在双方都有内容构建标识且确实不同时判定（未知不等于需重启）
   const contentChanged = !!(sameVersion && runningBuild && installedBuild && runningBuild !== installedBuild);
   const buildUnknown = !!(sameVersion && (!runningBuild || !installedBuild));
-  const needRestart = !!(bothKnown && (running !== target || contentChanged));
+  const mode = s(input.updateMode) || 'auto';
+  const developer = mode === 'developer' || (mode === 'auto' && input.sourceCheckout === true);
+  const needRestart = !!(bothKnown && (running !== target || (contentChanged && !developer)));
   const runningUnknown = !running;
   const installedUnknown = !target;
   let summary = 'unknown';
@@ -49,7 +51,7 @@ export function buildVersionInfo(input = {}) {
   if (ev.commentHook && ev.commentHook.evidence === 'unknown') uncertain.push('commentHook-unknown');
   if (ev.client && ev.client.verified === false) uncertain.push('client');
   return {
-    ok: true,
+    ok: true, developer,
     // 兼容旧字段：version 表示安装目标版本（缺失时为空，旧客户端会回落到 running/installed）
     version: target,
     disk,

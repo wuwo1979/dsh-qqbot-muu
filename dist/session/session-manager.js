@@ -1,3 +1,13 @@
+// Dispose only the captured handle. A failed disposal cannot prove the old task has ended.
+async function disposeRecord(record) {
+    const lease=retireRecord(record);
+    if (!lease?.started) {
+        try { Promise.resolve(record.agent?.cancel?.({kind:'user'})).catch(()=>{}); } catch {}
+    }
+    if (typeof record.handle?.dispose!=='function') return;
+    await record.handle.dispose();
+    if (lease && typeof lease.agent?.whenIdle!=='function') releaseTurn(record,lease);
+}
 import {budget,releaseTurn,retireRecord} from '../features/resource-budget.js';
 /**
  * SessionManager — 管理 QQ peer → dsh Agent 的映射和生命周期
@@ -148,7 +158,7 @@ export class SessionManager {
         if (!this.config.groupAdmin?.enabled)
             return undefined;
         if (!this._groupAdmin) {
-            this._groupAdmin = createGroupAdmin({ appId: this.config.appId, appSecret: this.config.appSecret });
+            this._groupAdmin = createGroupAdmin({ dataRoot:dataRootOf(this.config), appId: this.config.appId, appSecret: this.config.appSecret });
         }
         return this._groupAdmin;
     }
@@ -175,9 +185,8 @@ export class SessionManager {
         this.evictor = new IdleEvictor(this.sessions, config.sessionIdleTimeout, (key, record) => {
             this.logger.info(`evicting idle session: key=${key}`);
             this.detachSession(record);
-            retireRecord(record); this.sessions.delete(key);
-            record.agent.cancel({ kind: 'user' });
-            void record.handle.dispose().catch(() => { });
+            this.sessions.delete(key);
+            void disposeRecord(record).catch(()=>this.logger.warn('[resource] 回收未确认'));
         });
         // v22：启动时记录实际生效的轮换配置（脱敏：只含轮数/开关/迁移提示，不含账号与密钥）
         try {
@@ -505,7 +514,7 @@ export class SessionManager {
     }
     /** 只有新句柄创建、持久化均成功后才替换旧会话。 */
     async forkCurrentSession(key, record, route, inherit) {
-        if (record.switching || record.queuedFollowupPending)
+        if (record.switching || record.turnActive || record.queuedFollowupPending)
             throw Error('正在切换或仍有待发消息，请稍后重试');
         record.switching = true;
         try { await this.replaceSession(key, record, route, inherit); }
@@ -539,7 +548,7 @@ export class SessionManager {
         });
         try {
             if (!created?.agent || this.closed || this.sessions.get(key)!==record ||
-                record.sessionId!==oldSid || record.handle!==oldHandle || record.queuedFollowupPending)
+                record.sessionId!==oldSid || record.handle!==oldHandle || record.turnActive || record.queuedFollowupPending)
                 throw Error('会话已变更，取消此次切换');
             if (this.modelResolver.setSessionId(key, childId) === false)
                 throw Error('新会话标识保存失败，已保留旧会话');
@@ -560,8 +569,8 @@ export class SessionManager {
         record.retryCatchup = undefined;
         record.interjectSeq = 0;
         record.lastActivity = Date.now();
-        releaseTurn(record);
-        try { oldAgent.cancel?.({kind:'user'}); } catch {}
+        // The replacement was checked idle above. Never release a later turn on this reused record.
+        try { await oldAgent.cancel?.({kind:'user'}); } catch {}
         try { await oldHandle.dispose(); } catch { this.logger.warn('旧会话句柄释放失败'); }
         this.logger.info(`forked session: key=${key} → ${childId} ${seed ? '(继承历史)' : '(全新空档, 旧会话存档为 parent)'} route=${route ? `${route.provider}/${route.model}` : 'session-own'}`);
     }
@@ -1863,15 +1872,8 @@ export class SessionManager {
         // 文件已提交：若同 key 已被别的路径替换成新记录，绝不能误删新记录/释放新句柄。
         if (this.sessions.get(key) === record) {
             this.detachSession(record);
-            retireRecord(record); this.sessions.delete(key);
-            try {
-                record.agent?.cancel?.({ kind: 'user' });
-            }
-            catch { /* ignore */ }
-            try {
-                await record.handle?.dispose?.();
-            }
-            catch { /* ignore */ }
+            this.sessions.delete(key);
+            await disposeRecord(record).catch(()=>this.logger.warn('[resource] 切换释放未确认'));
         }
         else {
             this.logger.warn?.(`forceRotate(stale-record): key=${key} 记录已变化，保留新记录只提交新 SID=${fresh.slice(0, 8)}…`);
@@ -1885,10 +1887,9 @@ export class SessionManager {
         if (!record)
             return;
         this.detachSession(record);
-        retireRecord(record); this.sessions.delete(key);
+        this.sessions.delete(key);
         this.modelResolver.clearSessionId(key);
-        record.agent.cancel({ kind: 'user' });
-        await record.handle.dispose().catch(() => { });
+        await disposeRecord(record).catch(()=>this.logger.warn('[resource] 移除释放未确认'));
         this.logger.info(`session removed: key=${key}`);
     }
     async disposeAll() {
@@ -1899,10 +1900,8 @@ export class SessionManager {
         this.sessions.clear();
         for (const record of records) {
             this.detachSession(record);
-            retireRecord(record);
-            try { record.agent.cancel?.({ kind: 'user' }); } catch {}
         }
-        await Promise.allSettled(records.map(async (r) => r.handle.dispose()));
+        await Promise.allSettled(records.map(disposeRecord));
         this.logger.info(`all sessions disposed (count=${records.length})`);
     }
     get size() {

@@ -13,6 +13,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { repoRoot } from './repo-root.mjs'
+import { requireOutbound } from './ha-outbound.mjs'
 
 export const SCHEMA = 'qqbot.publish-manifest.v1'
 export const TASK_SCHEMA = 'qqbot.publish-task.v1'
@@ -808,6 +809,16 @@ export async function submitTask(args = {}, deps = {}) {
   const tf = taskFile(dataRoot, opts, taskId)
   let t = readJson(tf)
   if (!t) return { ok: false, code: 'task_not_found', error: '找不到发布任务', zeroSubmit: true }
+  // 主副机闸门：投稿提交是正式对外发布动作，主副机必须由当前持有效发信权的节点执行。
+  // 放在上传/预检/写 submitIntent 之前：未获放行时连素材都不上传、不消耗模板/账号侧任何写入。
+  try {
+    requireOutbound(dataRoot)
+  } catch (e) {
+    if (e && e.outboundDenied === true) {
+      return { ok: false, code: 'outbound_denied', error: '主副机发信授权未放行，本次未提交（未上传、未点击、未写提交意图）：' + String(e.message || e), zeroSubmit: true }
+    }
+    throw e
+  }
   try {
     const adapter = await resolveAdapter(t.platform, deps)
     const ctx = adapterCtx(dataRoot, t.platform, deps)

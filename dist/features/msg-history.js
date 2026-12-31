@@ -27,6 +27,8 @@ const MAX_READ_LINES = 5000;
 /** 正文摘要长度 */
 const TEXT_MAX = 200;
 let historyRoot = '';
+let journal;
+export function bindHistoryJournal(fn) { journal = fn; }
 let writeTick = 0;
 const pad = (n) => String(n).padStart(2, '0');
 /** 本地日期 YYYY-MM-DD（不能用 toISOString，那是 UTC 会错日） */
@@ -222,6 +224,10 @@ export function appendMsgHistory(scope, peerId, rec) {
     }
     catch {
         return;
+    }
+    if (journal) {
+        try { journal(join(historyRoot, '..', '..'), scope, peerId, row); }
+        catch { console.warn('[dsh-pair] 消息事件未能入库，请检查同步日志'); }
     }
     writeTick = (writeTick + 1) % 200;
     if (writeTick === 0)

@@ -31,6 +31,7 @@ const G = globalThis[Symbol.for('qqbot.self-guard.v1')] ??= {
     lastTick: 0, lagMs: 0, metrics: null, criticalTicks: 0, stallHits: 0, lastStallAt: 0,
     rescues: 0, restarts: 0, lastAction: '', lastActionAt: 0, cooldownUntil: 0, lastRefusalLog: 0,
     externalPid: 0, externalAt: 0, heartbeatFile: '',
+    pendingRestart: null, guardianRetryAt: 0, guardianFailures: 0,
 };
 
 function readMetrics(lagMs) {
@@ -57,34 +58,66 @@ function killExternalGuardian() {
     G.child=null;
     G.externalPid=0;
     G.ready=false;
+    G.pendingRestart=null;
 }
 function ensureExternalGuardian() {
     const entry=process.argv[1];
     const managed=process.env.QQBOT_GUARD_MODE==='supervised';
-    if(G.child || !entry || !existsSync(entry) || process.versions.electron || process.send ||
-       process.execArgv.some(x=>/^(-e|--eval|--inspect|--test)/.test(x)) ||
+    const electron=!!process.versions.electron;
+    const embedded=!!process.send;
+    const now=Date.now();
+    if(G.child || G.guardianRetryAt>now) return;
+    if(process.execArgv.some(x=>/^(-e|--eval|--test)/.test(x)) ||
        (!managed && (process.env.INVOCATION_ID || process.env.pm_id || process.pid===1))) return;
+    // Electron packaged apps do not always expose an existing script as argv[1]; the executable
+    // plus its current arguments is still a valid restart target. Embedded hosts can opt in
+    // explicitly when argv[1] is a restartable entry script.
+    if(!electron && (embedded && process.env.QQBOT_GUARD_EMBEDDED!=='1' || !entry || !existsSync(entry))) return;
     try {
+        const env={...process.env};
+        if(electron) env.ELECTRON_RUN_AS_NODE='1';
         const child=fork(new URL('./guard-worker.js',import.meta.url),['--qqbot-guardian'],{
-            execArgv:[],stdio:['ignore','ignore','ignore','ipc'],windowsHide:true,detached:true
+            execPath:process.execPath,
+            execArgv:[],env,stdio:['ignore','ignore','ignore','ipc'],windowsHide:true,detached:true
         });
         G.child=child;
         G.externalPid=child.pid || 0;
         G.ready=false;
-        const clear=()=>{if(G.child===child){G.child=null;G.externalPid=0;G.ready=false;}};
-        child.once('exit',clear);
-        child.once('error',clear);
+        G.guardianStartAt=Date.now();
+        const sendInit=()=>signal({pid:process.pid,args:[...process.execArgv,...process.argv.slice(1)],cwd:process.cwd(),
+            electronAsNode:process.env.ELECTRON_RUN_AS_NODE==='1',
+            staleMs:Math.max(3*G.tickMs,envNum('QQBOT_GUARD_STALE_MS',120000,1000)),stateFile:guardStateFile(),managed});
+        const clear=(failed)=>{if(G.child===child){
+            G.child=null;G.externalPid=0;G.ready=false;
+            G.guardianFailures=Math.min(6,(G.guardianFailures||0)+1);
+            G.guardianRetryAt=Date.now()+Math.min(60000,5000*2**Math.max(0,G.guardianFailures-1));
+        }};
+        child.once('exit',()=>clear(true));
+        child.once('error',()=>clear(true));
         child.on('message',m=>{
             if(G.child!==child)return;
-            if(m.ready) G.ready=true;
+            if(m?.needInit) sendInit();
+            if(m.ready) {G.ready=true;G.guardianFailures=0;G.guardianRetryAt=0;flushPendingRestart();}
             if(m.ping) writeHeartbeat();
-            if(m.cooldown) {G.cooldownUntil=m.cooldown;G.lastAction='restart-suppressed';}
+            if(m.cooldown) {G.cooldownUntil=m.cooldown;G.lastAction='restart-suppressed';G.pendingRestart=null;}
         });
-        signal({pid:process.pid,args:[...process.execArgv,...process.argv.slice(1)],cwd:process.cwd(),
-            staleMs:Math.max(3*G.tickMs,envNum('QQBOT_GUARD_STALE_MS',120000,1000)),stateFile:guardStateFile(),managed});
+        sendInit();
         child.unref();
         child.channel?.unref();
-    }catch {G.externalPid=0;}
+    }catch(error){G.guardianRetryAt=now+5000;G.externalPid=0;appendLog(`[self-guard] guardian start failed: ${error instanceof Error?error.message:String(error)}`);}
+}
+
+function flushPendingRestart() {
+    if(!G.pendingRestart || !G.ready || G.hooks?.restart) return false;
+    const now=Date.now();
+    if(G.cooldownUntil && now<G.cooldownUntil) return false;
+    const pending=G.pendingRestart;
+    G.pendingRestart=null;
+    if(!signal('restart')) {G.pendingRestart=pending;return false;}
+    G.lastAction='restart-requested: '+pending.reason;
+    G.lastActionAt=now;
+    G.cooldownUntil=now+30000;
+    return true;
 }
 
 function softRescue(reason) {
@@ -110,7 +143,14 @@ function requestRestart(reason) {
         return false;
     }
     if (!G.hooks?.restart) {
-        if(!G.ready || !signal('restart')) return false;
+        if(!G.ready || !signal('restart')){
+            // 守护进程刚拉起/正在重启时不要丢弃恢复请求：就绪后自动补发，旧进程仍保持隔离。
+            G.pendingRestart={reason,at:now};
+            G.lastAction='restart-pending: '+reason;
+            G.lastActionAt=now;
+            return false;
+        }
+        G.pendingRestart=null;
         G.lastAction='restart-requested: '+reason;
         G.lastActionAt=now;
         G.cooldownUntil=now+30000;
@@ -137,7 +177,14 @@ function tick() {
     }
     G.lagMs = Math.round(lag);
     writeHeartbeat();
-    if (G.allowExternal && !G.child && process.env.QQBOT_GUARD_EXTERNAL!=='0' && now-(G.lastAttempt||0)>60000) {
+    if (G.child && !G.ready && G.guardianStartAt && now - G.guardianStartAt > 10000) {
+        try { G.child.kill(); } catch { /* ignore */ }
+        try { G.child.disconnect?.(); } catch { /* ignore */ }
+        G.child = null; G.externalPid = 0; G.ready = false;
+        G.guardianRetryAt = now + 5000;
+    }
+    if (G.allowExternal && !G.child && process.env.QQBOT_GUARD_EXTERNAL!=='0' &&
+        now >= (G.guardianRetryAt || 0) && now-(G.lastAttempt||0)>5000) {
         G.lastAttempt=now;
         ensureExternalGuardian();
     }
@@ -234,6 +281,28 @@ export function configureSelfGuard(opts = {}) {
     return true;
 }
 
+// 受控恢复入口：回合级卡死无法通过取消确认结束时，交给独立守护重启宿主进程。
+// 返回 queued 仅表示重启请求已被守护接受；旧进程在被 SIGKILL 前不会释放任何许可。
+globalThis[Symbol.for('qqbot.turn-recovery.v1')] = (info) => {
+    const reason = `turn-stalled:${info?.reason || 'unknown'} owner=${info?.owner || ''}`;
+    try {
+        if (G.enabled) {
+            if (!G.ready && G.allowExternal && process.env.QQBOT_GUARD_EXTERNAL !== '0') {
+                G.lastAttempt = 0;
+                ensureExternalGuardian();
+            }
+            const ok = requestRestart(reason);
+            return { queued: !!ok, guardian: !!G.externalPid, ready: !!G.ready };
+        }
+        if (G.hooks?.restart) {
+            const ok = requestRestart(reason);
+            return { queued: !!ok, stopped: false };
+        }
+    } catch (error) {
+        appendLog(`[self-guard] turn recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return { queued: false };
+};
 export function selfGuardStatus() {
     const m = G.metrics || {};
     // OS 高水位也包含两次 5 秒采样之间的短时突增，范围是整个宿主。

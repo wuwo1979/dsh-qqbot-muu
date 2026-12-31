@@ -92,6 +92,7 @@ call :log "HOST=%COMPUTERNAME% USER=%USERNAME% TS=%TS%"
 REM ==========================================================================
 REM [2] network: wait for stu-xdwlan (campus wifi) or the default route
 REM ==========================================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0boot-net-qq.ps1"
 set "IP=none"
 set "IPSRC=none"
 for /f "tokens=1,2 delims=|" %%a in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%QQBOT_ROOT%\scripts\get-ipv4.ps1"') do (
@@ -192,7 +193,6 @@ REM [4] qq-whitelist.cmd; if it already ran this boot, log =skipped
 REM     its own log: %QQBOT_ROOT%\logs\qq-whitelist.log
 REM     its stdout goes to logs\qq-whitelist.stdout.log so it cannot pollute boot.log
 REM ==========================================================================
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0boot-net-qq.ps1"
 call :log "--- [4] qq-whitelist ---"
 if exist "%QQBOT_ROOT%\scripts\qq-whitelist.cmd" (
     call :log "qq-whitelist: running (--headless)"
@@ -247,6 +247,11 @@ if "!HASPART!"=="0" (
 )
 
 REM ==========================================================================
+REM Optional paired X21A audit after network startup. Never acquire QQ ownership.
+if exist "%QROOT%\secrets\muu-pc\pair.json" if exist "%QROOT%\scripts\x21a.mjs" (
+    powershell -NoProfile -Command "Start-Process -WindowStyle Hidden -WorkingDirectory $env:QROOT -FilePath $env:QQBOT_NODE -ArgumentList 'scripts/x21a.mjs resume' -RedirectStandardOutput (Join-Path $env:QROOT 'logs/x21a-resume.log') -RedirectStandardError (Join-Path $env:QROOT 'logs/x21a-resume.err')"
+    call :log "X21A audit launch rc=!errorlevel!"
+)
 REM [5] finish marker + total elapsed time
 REM ==========================================================================
 set "T1="

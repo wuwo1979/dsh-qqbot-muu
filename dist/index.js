@@ -4,11 +4,12 @@
  * Cordis 插件入口。将 QQ 消息平台作为 dsh 的前端协议驱动。
  * 网关组装（中间件编排 + 事件 + 出站 + 生命周期）见 src/gateway/。
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigSchema, EditableConfigSchema } from './config.js';
+import { dataRootOf } from './gateway/data-root.js';
 import { bootstrapGateway } from './gateway/index.js';
 import { takePendingMemoText } from './features/people-memo.js';
 import { getProfileDir, resolveEnv, resolveProfileName } from './shared/index.js';
@@ -186,6 +187,43 @@ export async function apply(ctx, config) {
         Object.assign(resolvedConfig, mergeDeep(resolvedConfig, ownSettings));
         logger.info(`已加载插件自有设置(${Object.keys(ownSettings).length} 项): ${ownSettingsFile}`);
     }
+    const pairPath = process.env.QQBOT_PAIR_CONFIG;
+    // 临时故障接管期间隔离主机发信权（settings 热重载期间保持不变）。
+    // 纪律：这是临时接管，不是「手机常驻业务主机」；没有有效租约/释放凭证的遗留锁
+    // 一律保守隔离并给出明确修复入口，禁止静默删锁，也禁止把手机永久提升为主机。
+    let x21aOwnsGateway = false;
+    const guardPair = async () => {
+        if (!pairPath) {
+            const marker = join(dataRootOf(resolvedConfig), '.dsh-pair-required');
+            if (existsSync(marker)) {
+                let validGrant = false;
+                try {
+                    const { loadHaState, isSendAllowed } = await import('./features/ha-authority.js');
+                    const grant = JSON.parse(readFileSync(marker, 'utf8'));
+                    const ha = loadHaState(resolvedConfig.dataRoot || dataRootOf(resolvedConfig));
+                    validGrant = grant.mode === 'x21a-exclusive' &&
+                        ha.owner === ha.standby &&
+                        Number(grant.epoch) === Number(ha.epoch) &&
+                        Number(ha.leaseExpiresAt) > Date.now() &&
+                        isSendAllowed(ha, ha.standby).ok;
+                }
+                catch { validGrant = false; }
+                x21aOwnsGateway = true;
+                if (validGrant) {
+                    logger.warn('[HA] 备用服务器 X21A 临时接管中，主机发信权已隔离；数据追平后自动交还，主副机身份不变。');
+                } else {
+                    logger.error('[HA] 检测到无有效租约/释放凭证的遗留独占锁：' + marker +
+                        '。已保守隔离主机发信以防双发。请执行「DSH主副机管理.cmd → 6. 恢复电脑主机」或 X21A-return.cmd，禁止直接删锁。');
+                }
+            }
+            return;
+        }
+        const {guardGateway,journalMessage} = await import('./features/dsh-pair.js');
+        guardGateway(pairPath, resolvedConfig.appId, resolvedConfig.dataRoot);
+        const {bindHistoryJournal} = await import('./features/msg-history.js');
+        bindHistoryJournal(journalMessage);
+    };
+    await guardPair();
     // ── 低配服务器保护（默认开启，可在浮窗「低配保护」页关闭）──
     //   resourceGuard: 进程级并发限制（按 CPU/内存自动定上限，关=不限制）；
     //   selfHeal: 卡死自愈（内存/事件循环吃紧先取消回合，仍不恢复则自重启 + 进程外 guardian 兜底）。
@@ -248,6 +286,11 @@ export async function apply(ctx, config) {
         const sec = String(cur.appSecret ?? '');
         if (!id || !sec)
             return;
+        await guardPair();
+        if (gatewayStarted || x21aOwnsGateway) return;
+        const { assertCanSend } = await import('./features/ha-authority.js');
+        try { assertCanSend({dataRoot:dataRootOf(resolvedConfig),node:process.env.DSH_HA_NODE || 'pc',appId:id}); }
+        catch { logger.warn('[HA] 当前节点没有有效业务权，未启动 QQ 网关'); return; }
         gatewayStarted = true;
         try {
             logger.info(`实例 ${ns}: 检测到凭据已就绪，开始启动网关…`);
@@ -271,6 +314,11 @@ export async function apply(ctx, config) {
             void (async () => {
                 const before = connSnapshot();
                 const next = readOwnSettings();
+                if ((pairPath || x21aOwnsGateway) && ((next.appId !== undefined && String(next.appId)!==String(resolvedConfig.appId)) ||
+                    (next.dataRoot !== undefined && next.dataRoot!==resolvedConfig.dataRoot))) {
+                    logger.warn('配对模式禁止热切换账号或数据目录');
+                    return;
+                }
                 Object.assign(resolvedConfig, mergeDeep(resolvedConfig, next));
                 logger.info(`设置已热更新(${ns}): ${Object.keys(next).length} 项`);
                 setLexicalFallback((resolvedConfig.localModel?.lexicalFallback) === true); // 兜底开关热生效
@@ -389,6 +437,32 @@ export async function apply(ctx, config) {
         return;
     }
     await tryStartGateway();
+    // A fenced desktop proves its host is ready without logging the same QQ account in twice.
+    if (!gatewayStarted && !pairPath && !process.env.DSH_HA_EPOCH && typeof ctx.effect==='function' && (x21aOwnsGateway || existsSync(join(dataRootOf(resolvedConfig),'.qqbot','ha-state.json')))) {
+        const {loadHaState,isSendAllowed}=await import('./features/ha-authority.js');
+        const {createHash}=await import('node:crypto');
+        const root=dataRootOf(resolvedConfig);
+        const marker=join(root,'.dsh-pair-required');
+        let waitingEpoch=null,disposed=false;
+        const pulse=()=>{
+          if(disposed||gatewayStarted||resolvedConfig.disabled||!resolvedConfig.appId||!resolvedConfig.appSecret)return;
+          try {
+            const h=loadHaState(root);
+            if(h.node!==h.primary || String(h.appId)!==String(resolvedConfig.appId) || h.pause!=='none'||['FENCED','CONFLICT'].includes(h.state))return;
+            if(existsSync(marker)){
+              const g=JSON.parse(readFileSync(marker,'utf8'));
+              if(g.mode!=='x21a-exclusive'||g.epoch!==h.epoch||h.owner!==h.standby||
+                g.account!==createHash('sha256').update(String(h.appId)).digest('hex'))return;
+              waitingEpoch=g.epoch;
+              writeFileSync(join(root,'.qqbot','primary-ready.json'),JSON.stringify({pid:process.pid,at:Date.now(),account:g.account,epoch:g.epoch,id:g.id}),{mode:0o600});
+            } else if((waitingEpoch!==null ? h.epoch===waitingEpoch+1 : !x21aOwnsGateway) && isSendAllowed(h,h.primary).ok){
+              x21aOwnsGateway=false;
+              void tryStartGateway().catch(()=>logger.warn('[HA] 交还后启动未确认'));
+            }
+          }catch{ /* missing or partial state is never authority */ }
+        };
+        ctx.effect(()=>{const t=setInterval(pulse,5000);t.unref?.();pulse();return ()=>{disposed=true;clearInterval(t)}});
+    }
 }
 /** 把 settings 用户层合并进 live 运行时配置(原地字段替换; schema 解析值含默认, 可整体覆盖) */
 async function installLiveSettings(ctx, live, logger, nsOverride, applyProtectionSettings, readOwnSettings) {
@@ -434,7 +508,7 @@ async function installLiveSettings(ctx, live, logger, nsOverride, applyProtectio
                 live.behavior = next.behavior;
             if (next.sticker)
                 live.sticker = { ...live.sticker, ...next.sticker };
-            if (typeof next.dataRoot === 'string')
+            if (!process.env.QQBOT_PAIR_CONFIG && typeof next.dataRoot === 'string')
                 live.dataRoot = next.dataRoot; // 数据根(重启后 bootstrap 迁移/落盘用它)
             if (Array.isArray(next.injectRules))
                 live.injectRules = next.injectRules;

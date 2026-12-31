@@ -81,6 +81,11 @@ export default {
       labels: args.labels,
       merge: true,
     });
+    // 2026-12-29：人工写入即锁定该图的标签/描述，自动补标（内容哈希缓存/后台队列）不得覆盖。
+    item.tagsSource = 'manual';
+    item.descSource = 'manual';
+    item.manualTags = true;
+    item.manualAt = Date.now();
     writeIndex(root, data);
     const f = facetsOf(item);
     return {

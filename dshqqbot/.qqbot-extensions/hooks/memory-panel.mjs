@@ -17,7 +17,7 @@ import { existsSync, readFileSync, writeFileSync, copyFileSync, appendFileSync, 
 import { join } from 'node:path';
 import { collectMemoryPanel } from '../lib/memory-panel-core.mjs';
 import { digestPerson, digestAll, listTargets } from '../lib/profile-digest.mjs';
-import { rebuildEmbeddings, dbHealth, maintainDb, readAudit, exportScope, purgeScope, privacyState, setEncryption } from '../lib/memory.mjs';
+import { rebuildEmbeddings, dbHealth, maintainDb, readAudit, exportScope, purgeScope, privacyState, setEncryption, getPersona, getPersonaValue, setPersona } from '../lib/memory.mjs';
 import { readShares } from '../lib/bili-share.mjs';
 import { quickStatus as embedderQuickStatus } from '../lib/embedder.mjs';
 import { loadConfig as loadMemoryConfig } from '../lib/memory.mjs';
@@ -27,6 +27,14 @@ import { loadBedrock, addBedrock, removeBedrock, bedrockFile } from '../lib/bedr
 import { loadMemories, forget as forgetMem } from '../lib/memory.mjs';
 import { runSelfReflection } from '../lib/memory-agent.mjs';
 import { freshness as personaFreshness, refresh as refreshPersona } from '../lib/persona-fresh.mjs';
+import { createHash } from 'node:crypto';
+import { buildDirectory, setDirectoryPriority, migrateLegacyTiers } from '../lib/channel-directory.mjs';
+
+/** QQ 账号维度只暴露稳定短标识，不把 appId 原样回给页面。 */
+function qqAccountForEnv(env) {
+  const appId = String(env?.config?.appId || '').trim();
+  return { id: appId ? `qq:${createHash('sha1').update(appId).digest('hex').slice(0, 12)}` : 'qq:local', label: 'QQ · 主机器人' };
+}
 
 // 候选：群里出现过的群（带名字，按最近活跃排序，标签是名字不是 openid）
 function candidateGroups(dataRoot, priority = []) {
@@ -135,6 +143,12 @@ function _dropRoute() {
 export async function run(env = {}) {
   const { ctx, dataRoot, logger } = env;
   const gen = ++_gen;
+  const qqAccount = qqAccountForEnv(env);
+  // 幂等迁移：把历史误放在 QQ priorityPeople 的小天才数字 ID 归位到 xtc 命名空间（先备份、回读）。
+  try {
+    const mig = migrateLegacyTiers(dataRoot, { qqAccount });
+    if (mig?.moved?.length) logger?.info?.(`[memory-panel] 旧特别关心名单已按来源迁移 ${mig.moved.length} 项（原记录已备份）`);
+  } catch (e) { logger?.warn?.('[memory-panel] 旧名单迁移跳过: ' + (e?.message || e)); }
   // 接管上一代遗留：旧路由先摘、旧定时器先停（旧 dispose 因 gen 不匹配会自动让位）
   _disposed = false;
   _attached = false;
@@ -167,6 +181,16 @@ export async function run(env = {}) {
           try {
             const u = new URL(String(req.url || ''), 'http://localhost');
             if (req.method === 'GET' || !req.method) {
+              // 轻量目录读取：浮窗聊天/群组/联系人管理只需渠道目录，不必扫描完整记忆库。
+              // 可选插件缺席时 buildDirectory 只返回 QQ；目录损坏也只影响本请求。
+              if (u.searchParams.get('directoryOnly') === '1' || u.searchParams.get('directoryOnly') === 'true') {
+                try {
+                  send(200, { ok: true, directory: buildDirectory(dataRoot, { qqAccount }) });
+                } catch (e) {
+                  send(200, { ok: false, error: String(e?.message || e), directory: { ok: false, accounts: [], objects: [], cards: [], summary: {} } });
+                }
+                return;
+              }
               const data = collectMemoryPanel(dataRoot, {
                 scope: u.searchParams.get('scope') || '',
                 limit: Number(u.searchParams.get('limit')) || 30,
@@ -184,6 +208,12 @@ export async function run(env = {}) {
               try { data.llm = loadLlmConfig(dataRoot) || {}; } catch { /* ignore */ }
               data.targets = listTargets(dataRoot, { limit: 20 });
               data.tiers = loadGroupTiers(dataRoot, (data.config || {}).groupTiers);
+              // 跨渠道统一目录：只读投影，不改动任何渠道原数据。插件缺席时仍显示 QQ，并把历史外部对象标成历史。
+              try {
+                data.directory = buildDirectory(dataRoot, { qqAccount });
+              } catch (e) {
+                data.directory = { ok: false, error: String(e?.message || e), accounts: [], objects: [], cards: [], summary: {} };
+              }
               // 特别关心：面板只展示"名字"，不展示 openid（主人 2026-10-25）
               try {
                 const tg = data.tiers || {};
@@ -217,6 +247,71 @@ export async function run(env = {}) {
             if (req.method !== 'POST') { send(405, { ok: false, error: '只支持 GET/POST' }); return; }
             const body = await readJsonBody(req);
             const action = String(body.action || '').trim();
+
+            if (action === 'directory-care') {
+              // 统一管理只允许改「特别关心」这一项；范围由目录中真实存在的 (platform,account,kind,rawId) 限定。
+              try {
+                const r = setDirectoryPriority(dataRoot, {
+                  platform: body.platform, accountId: body.accountId, kind: body.kind, rawId: body.rawId,
+                  on: body.on, revision: body.revision,
+                }, { qqAccount });
+                send(r.ok ? 200 : 409, r);
+              } catch (e) { send(500, { ok: false, error: String(e?.message || e) }); }
+              return;
+            }
+            if (action === 'directory-card-save') {
+              // 统一目录的印象卡编辑：只允许改归属明确/当前有效的 memory.db persona 卡；
+              // 旧版未绑定账号、跨渠道歧义、未归属或渠道原生事实只展示，不在统一入口盲写。
+              try {
+                const scope = String(body.scope || '').trim();
+                const key = String(body.key || '').trim();
+                const rawText = String(body.text == null ? '' : body.text);
+                if (!scope || !key.startsWith('card:') || !rawText.trim()) {
+                  send(400, { ok: false, error: '无效的印象卡编辑请求（需要 scope、card: key 与非空内容）' });
+                  return;
+                }
+                const before = buildDirectory(dataRoot, { qqAccount });
+                if (body.revision && body.revision !== before.revision) {
+                  send(409, { ok: false, error: '目录已变更，请刷新确认' });
+                  return;
+                }
+                const card = (before.cards || []).find((c) => c.scope === scope && c.key === key);
+                if (!card || card.source !== 'memory.persona') {
+                  send(404, { ok: false, error: '印象卡不在当前目录或来源不可编辑' });
+                  return;
+                }
+                if (!card.editable) {
+                  send(409, {
+                    ok: false,
+                    error: card.platform === 'wechat' && card.accountId === 'wechat-legacy'
+                      ? '旧版历史画像未绑定真实账号，仅展示不可编辑'
+                      : '该印象卡未归属/来源未确认或证据过期，仅展示不可编辑',
+                  });
+                  return;
+                }
+                const row = getPersonaValue(dataRoot, scope, key);
+                if (!row) { send(404, { ok: false, error: '印象卡不存在或已被删除' }); return; }
+                const clean = rawText.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500);
+                if (!clean) { send(400, { ok: false, error: '印象卡内容不能为空' }); return; }
+                const oldVal = String(row.value || '');
+                const cut = oldVal.indexOf('：');
+                const prefix = cut > 0 && cut < 80
+                  ? oldVal.slice(0, cut + 1)
+                  : (card.name && !oldVal.startsWith(card.name + '：') ? card.name + '：' : '');
+                const oldRow = (getPersona(dataRoot, scope, { limit: 2000 }) || []).find((x) => x.ckey === key);
+                const r = setPersona(dataRoot, scope, { ckey: key, cvalue: prefix + clean, weight: Number(oldRow?.weight) || 2 });
+                if (!r?.ok) { send(500, { ok: false, error: r?.reason || '写入印象卡失败' }); return; }
+                const after = buildDirectory(dataRoot, { qqAccount });
+                const hit = (after.cards || []).find((c) => c.scope === scope && c.key === key);
+                if (!hit || hit.text !== clean) { send(500, { ok: false, error: '回读不一致，印象卡未按预期生效' }); return; }
+                try {
+                  appendFileSync(join(String(dataRoot || '.'), '.qqbot', 'persona-edit-audit.jsonl'),
+                    JSON.stringify({ ts: Date.now(), scope, key, by: 'human' }) + '\n', 'utf8');
+                } catch { /* 审计失败不影响已回读确认的编辑 */ }
+                send(200, { ok: true, action, card: hit, directory: after });
+              } catch (e) { send(500, { ok: false, error: String(e?.message || e) }); }
+              return;
+            }
 
             if (action === 'set-models') {
               send(200, saveModels(dataRoot, body));

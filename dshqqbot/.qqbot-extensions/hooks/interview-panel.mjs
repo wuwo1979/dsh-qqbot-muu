@@ -1231,7 +1231,7 @@ function mount(ctx, gen = GENERATION) {
     const g = gate(body, tokenOf(req, body));
     if (!g.ok) { deny(res, g); return; }
     try {
-      const j = await core.submitAnswer(DATA_ROOT, String(body.sid || ''), String(body.text || ''), { audioName: String(body.audioName || ''), mediaId: String(body.mediaId || '') });
+      const j = await core.submitAnswer(DATA_ROOT, String(body.sid || ''), String(body.text || ''), { answerTurn:String(body.answerTurn||''), audioName: String(body.audioName || ''), mediaId: String(body.mediaId || '') });
       sendJson(res, j);
     } catch (e) { sendJson(res, { ok: false, message: String((e && e.message) || e) }); }
   });

@@ -24,6 +24,7 @@
  *   否则拒绝启动 —— 录音/转写都在 secrets/interview/，不能"默认全网卡 + 无口令"。
  */
 import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -73,7 +74,9 @@ function arg(name, def) {
 
 const PORT = Number(arg('port', process.env.INTERVIEW_PORT || 4321));
 const HOST = String(arg('host', process.env.INTERVIEW_HOST || '127.0.0.1'));
-const KEY = String(arg('key', process.env.INTERVIEW_KEY || ''));
+const usb = process.argv.includes('--usb-x21');
+const KEY = usb ? randomBytes(24).toString('hex') : String(arg('key', process.env.INTERVIEW_KEY || ''));
+if (usb && HOST !== '127.0.0.1') throw new Error('USB 入口只允许本机回环');
 
 const isLoopbackHost = (h) => /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|localhost)$/i.test(String(h || '').trim());
 if (!isLoopbackHost(HOST) && !KEY) {
@@ -125,6 +128,8 @@ const main = async () => {
   }
 
   const BASE = panel.BASE || '/api/qqbot-settings/interview';
+  let pairing = usb ? randomBytes(24).toString('hex') : '';
+  let ready = false;
 
   const server = createServer((req, res) => {
     let url;
@@ -132,7 +137,32 @@ const main = async () => {
     catch { res.writeHead(400); res.end('bad url'); return; }
 
     // 简易口令：配了 key 就必须带 ?k=
-    if (KEY) {
+    if (usb) {
+      const host = '127.0.0.1:' + server.address().port;
+      res.setHeader('Referrer-Policy','no-referrer');
+      res.setHeader('Cache-Control','no-store');
+      if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== 'http://' + host)) {
+        return sendJson(res,{ok:false},403);
+      }
+      if (pairing && req.method === 'GET' && url.pathname === '/pair/' + pairing) {
+        pairing = '';
+        // Commit a same-site document first. An external app launches Chrome,
+        // so Strict cookies can be withheld across a direct 303 redirect.
+        log('一次性入口已兑换');
+        res.writeHead(200, {'content-type':'text/html; charset=utf-8','set-cookie': 'iv_usb='+KEY+'; Path='+BASE+'; HttpOnly; SameSite=Strict'});
+        return res.end('<meta charset="utf-8"><script>location.replace('+JSON.stringify(BASE)+')</script>');
+      }
+      if (!(req.headers.cookie || '').split(/;\s*/).includes('iv_usb='+KEY)) {
+        if(url.pathname===BASE) log('页面未携带配对凭据');
+        return sendJson(res,{ok:false,message:'请从电脑重新启动手机练习'},401);
+      }
+      if (/^\/(live|face|whoami|review\/dm)(\/|$)/.test(url.pathname.slice(BASE.length))) {
+        return sendJson(res,{ok:false,message:'手机练习不开放账号与直播操作'},403);
+      }
+      if (!ready && url.pathname === BASE+'/status') res.once('finish',()=>{
+        if (!ready && res.statusCode === 200) { ready=true; log('手机已配对，状态接口已响应'); }
+      });
+    } else if (KEY) {
       const got = url.searchParams.get('k') || req.headers['x-interview-key'] || '';
       if (got !== KEY) {
         if (url.pathname === '/' || url.pathname === BASE || url.pathname === BASE + '/') {
@@ -172,6 +202,10 @@ const main = async () => {
   });
 
   server.listen(PORT, HOST, () => {
+    if (usb) {
+      process.send?.({pairing,port:server.address().port});
+      return;
+    }
     log(`已启动 http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}${BASE}${KEY ? '?k=***' : ''}`);
     if (HOST === '0.0.0.0') log('局域网/分享：把上面地址里的 127.0.0.1 换成这台机器的内网 IP（已带口令）');
     else log('仅本机可访问（要分享请显式 --host 0.0.0.0 并同时给 --key）');
@@ -180,6 +214,7 @@ const main = async () => {
   const bye = () => { try { server.close(); } catch { /* ignore */ } process.exit(0); };
   process.on('SIGINT', bye);
   process.on('SIGTERM', bye);
+  if (usb) process.on('disconnect', bye);
 };
 
 main();

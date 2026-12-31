@@ -21,7 +21,7 @@
 import { readdirSync, statSync, existsSync, mkdirSync, copyFileSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { absCwdOf } from '../util/abs-path.js';
-import { scanExtFiles } from './ext-packs.js';
+import { scanExtFiles, isExtDisabled } from './ext-packs.js';
 import { join, extname, dirname, basename, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 /** 扩展命令目录名(相对 cwd) */
@@ -315,10 +315,27 @@ export async function loadExtensionTools(cwd, logger) {
     const previous = lastGoodTools.get(base);
     for (const {name:f,abs} of hits) {
         try {
+            // 停用清单参与装载：停用的工具不再进入可调用集合。
+            if (isExtDisabled(base, abs)) continue;
             const version = treeVersion(abs);
             const mod = await import(pathToFileURL(abs).href + '?v=' + version);
             const def = normalizeToolModule(mod, f, logger);
             if (!def) throw Error('工具定义无效');
+            // 记录真实文件路径：全局 expose 工具停用/删除后的回收、以及按作用域 deny 都需要它。
+            def.abs = abs;
+            // 旧实例也必须在每次实际调用前按 Bot 根复核停用状态，停用后不再执行原函数副作用。
+            const _origRun = def.run;
+            def.run = function (...args) {
+                try { if (isExtDisabled(base, abs)) return { ok: false, msg: '工具已停用' }; } catch { /* 检查失败按可用处理 */ }
+                return _origRun.apply(this, args);
+            };
+            if (typeof def.onInteraction === 'function') {
+                const _origInteract = def.onInteraction;
+                def.onInteraction = function (...args) {
+                    try { if (isExtDisabled(base, abs)) return { ok: false, msg: '工具已停用' }; } catch { /* ignore */ }
+                    return _origInteract.apply(this, args);
+                };
+            }
             // 注册表用数值比较。取 52 位，避免 JS 整数精度丢失。
             def.mtime = Number.parseInt(version.slice(0,13),16) || 0;
             current.set(abs,def);

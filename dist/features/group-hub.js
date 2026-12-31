@@ -250,7 +250,7 @@ export async function handleGroupMemberAddEvent(data, opts) {
     const gid = ev.group_openid;
     const mid = ev.member_openid;
     if (!gid || !mid) {
-        logger.warn?.(`[group-hub] member_add 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
+        logger.warn?.(`[group-hub] member_add 事件缺字段: keys=${ev && typeof ev === 'object' ? Object.keys(ev).join(',') : typeof ev}`);
         return false;
     }
     // 本地成员兜底名单与群消息同源: 记一条(名字留空, 之后群内发言会补上)
@@ -273,7 +273,7 @@ export async function handleGroupAddRobotEvent(data, opts) {
     const ev = (data ?? {});
     const gid = ev.group_openid;
     if (!gid) {
-        logger.warn?.(`[group-hub] add_robot 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
+        logger.warn?.(`[group-hub] add_robot 事件缺 group_openid: keys=${ev && typeof ev === 'object' ? Object.keys(ev).join(',') : typeof ev}`);
         return false;
     }
     try {

@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync } from 'node:fs';
 import { writeJsonAtomic } from './atomic-write.mjs';
 import { join, dirname } from 'node:path';
+import { personFor } from './person-link.mjs';
 
 export const TIERS_FILE = 'group-tiers.json';
 export const TIER_DEFAULTS = {
@@ -192,11 +193,21 @@ export function clearGroupTier(dataRoot, ids = []) {
 // ── 特别关心的人（2026-10-25 主人：印象卡/群聊也能设特别关心，名单可自行添加）──
 //   语义：普通群里遇到名单里的 QQ，也按 priority 档处理（完整印象卡 + 长期记忆召回/沉淀）。
 //   群级名单仍然是 priority/normal，人级名单独立存 priorityPeople，互不覆盖。
-export function isPriorityPerson(dataRoot, senderId, cfg = {}) {
-  const sid = String(senderId || '').trim();
+export function isPriorityPerson(dataRoot, senderId, cfg = {}, opts = {}) {
+  const sid = String(senderId || '').trim().replace(/^(?:c2c:|qq:)/, '');
   if (!sid) return false;
+  const platform = String(opts.platform || 'qq');
+  if (platform !== 'qq') return false; // 外部渠道的特别关心在 channel-preferences 按平台+账号存
   const t = loadGroupTiers(dataRoot, cfg);
-  return t.priorityPeople.includes(sid);
+  if (!t.priorityPeople.some((x) => String(x).replace(/^(?:c2c:|qq:)/, '') === sid)) return false;
+  // 2026-12-30 跨渠道隔离：旧名单里混进的小天才数字 ID 不能给 QQ 同数字联系人授权特别关心。
+  // 只有“同一个显式绑定人”（person-link 合并到同一 person）才允许共用；纯数字相同不算证据。
+  try {
+    const pqq = personFor(dataRoot, 'qq', sid);
+    const pxtc = personFor(dataRoot, 'xtc', sid);
+    if (pxtc && pxtc !== pqq) return false;
+  } catch { /* 身份表读不到时保守按旧行为（不新增授权，只保留名单） */ }
+  return true;
 }
 
 export function setPersonTier(dataRoot, ids = [], tier = 'priority') {

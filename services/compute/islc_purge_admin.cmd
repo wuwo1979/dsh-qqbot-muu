@@ -3,7 +3,8 @@ REM 以管理员身份清 standby list（ISLC 的 manifest 要求 requireAdminis
 REM 用法：右键本文件 →「以管理员身份运行」，或在管理员 cmd 里执行。
 REM 非管理员运行时 Windows 会弹 UAC；点「否」就什么也不做。
 setlocal
-set "ISLC=F:\ISLC\ISLC v1.0.4.5\Intelligent standby list cleaner ISLC.exe"
+rem 可用环境变量 ISLC 覆盖；默认取本仓库同级的 ISLC 目录（不再写死打包机盘符）。
+if not defined ISLC set "ISLC=%~dp0..\..\..\ISLC\ISLC v1.0.4.5\Intelligent standby list cleaner ISLC.exe"
 if not exist "%ISLC%" (
   echo [x] 找不到 ISLC: %ISLC%
   pause

@@ -280,12 +280,21 @@ document.getElementById('rnd').onclick=function(){st('随机来一个…');post(
 // 2026-11-08：轮询只在内容真变时才写 DOM —— 旧版每 10 秒无条件重写 #botpill/#fam，
 // 会让舞台下方容器反复重排（父容器重排会把背景层带去重绘）。
 function pillSet(p,cls,txt){var k=cls+'|'+txt;if(p.dataset.k===k)return;p.dataset.k=k;p.className=cls;p.textContent=txt}
-function botpoll(){fetch('/api/qqbot-settings/pet-status').then(function(r){return r.json()}).then(function(j){
+function botpoll(){fetch('/api/qqbot-settings/ha-status').then(function(r){return r.json()}).catch(function(){return null}).then(function(ha){
+  return fetch('/api/qqbot-settings/pet-status').then(function(r){return r.json()}).then(function(j){return {ha:ha,j:j}})
+}).then(function(out){
   var p=document.getElementById('botpill');if(!p)return;
-  if(!j.ok){pillSet(p,'pill unk','QQ状态 未知')}
-  else{var t=j.at?new Date(j.at).toLocaleTimeString('zh-CN',{hour12:false}):'';
-   if(j.online){pillSet(p,'pill ok','🟢 QQ 在线'+(t?' · '+t:''))}
-   else{pillSet(p,'pill off','🔴 QQ 离线'+(t?' · '+t:''))}}
+  var ha=out.ha||{},j=out.j||{};
+  var t=(ha.gateway&&ha.gateway.at)||j.at?new Date((ha.gateway&&ha.gateway.at)||j.at).toLocaleTimeString('zh-CN',{hour12:false}):'';
+  var label='';
+  if(ha.ok && ha.gateway){
+    label=ha.gateway.label||((ha.gateway.online?'🟢 QQ 在线':'🔴 QQ 离线')+' · '+(ha.labels&&ha.labels.state||ha.state||''));
+  } else if(j.ok){
+    label=(j.online?'🟢 QQ 在线':'🔴 QQ 离线')+(j.stale?' · 事件状态陈旧':'');
+  } else {
+    label='状态接口暂不可达（请查看主副机管理状态）';
+  }
+  pillSet(p,label.indexOf('在线')>=0?'pill ok':'pill off',label+(t?' · '+t:''));
   var fm=j.fam||[],fe=document.getElementById('fam');if(!fe)return;
   if(!fm.length){if(fe.dataset.k!=='none'){fe.dataset.k='none';fe.style.display='none'}return}
   var h='<h3>💗 好感度 · 累计分（不衰减 · 互动越多越亲）</h3>';
@@ -296,7 +305,7 @@ function botpoll(){fetch('/api/qqbot-settings/pet-status').then(function(r){retu
     +'<span class="bar"><i style="width:'+Math.max(3,Math.min(100,x.s))+'%"></i></span>'
     +'<span class="fl">'+esc(x.levelLabel)+' '+x.s+'</span></div>';}
   if(fe.dataset.k===h)return;
-  fe.dataset.k=h;fe.style.display='';fe.innerHTML=h}).catch(function(){var p=document.getElementById('botpill');if(p)pillSet(p,'pill unk','QQ状态 未知')})}
+  fe.dataset.k=h;fe.style.display='';fe.innerHTML=h}).catch(function(){var p=document.getElementById('botpill');if(p)pillSet(p,'pill unk','状态读取失败（查看主副机管理状态）')})}
 var stage=document.getElementById('stage');
 stage.setAttribute('role','button');stage.setAttribute('aria-label','轻触桌宠，随机互动');stage.tabIndex=0;
 var tapped=0;

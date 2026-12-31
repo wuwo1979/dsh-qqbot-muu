@@ -1,3 +1,4 @@
+import { workKey, scheduleWork } from './features/work-goals.js';
 /**
  * channel-tools.ts — QQ 通道工具插件(send_media / recall_message)
  *
@@ -23,6 +24,7 @@ import { isStickerGateDenied } from './features/sticker-gate.js';
 import { getScheduleStore } from './features/schedule-store.js';
 import { switchOutboundMode } from './features/outbound-mode-switch.js';
 import { loadExtensionTools } from './features/extension-store.js';
+import { readDisabledKeys, isExtDisabled } from './features/ext-packs.js';
 import { diagWrite } from './shared/diag.js';
 import { makeExtCaps } from './features/ext-capabilities.js';
 import { verifyHuman, groupRegistryPath } from './api/group-admin.js';
@@ -132,6 +134,45 @@ function extGlobDiag(line) {
     //   现在改走统一诊断底座：受设置页 ⑤「诊断日志落盘」开关控制（**默认关**）、2MB 自动轮转、只留 1 份旧档。
     //   ⇒ 需要排查时把那个开关打开即可，平时一个字节都不写。
     diagWrite('qqbot-extglob', line);
+}
+/** 扩展工具文件绝对路径 → 工具名（跨热重载保留：停用后文件已不再被扫描，但仍要能算出旧名字）。 */
+const extToolMeta = globalThis.__qqbotExtToolMeta ??= new Map();
+function extPathKey(p) { return String(p || '').replace(/\\/g, '/').toLowerCase(); }
+function extMetaForRoot(root) {
+    const key = extPathKey(root);
+    let map = extToolMeta.get(key);
+    if (!map) { map = new Map(); extToolMeta.set(key, map); }
+    return map;
+}
+function extEntriesForRoot(root) {
+    const map = extToolMeta.get(extPathKey(root));
+    if (!map) return [];
+    return [...map.values()].map((v) => `${v.name}\u0000${v.abs}`);
+}
+function disposeRegisteredTool(handle) {
+    try {
+        const dispose = typeof handle === 'function' ? handle : handle?.dispose;
+        if (typeof dispose === 'function') dispose();
+    }
+    catch { /* 旧句柄已失效 */ }
+}
+/** 回收该数据根下已不再处于 expose:'all' 的全局扩展工具（停用/删除/改回普通工具）。 */
+function pruneStaleGlobalExtTools(dataRoot, activeExposeAbs) {
+    try {
+        const reg = globalThis.__qqbotExtToolsGlobal;
+        if (!(reg instanceof Map)) return;
+        const rootKey = extPathKey(dataRoot);
+        const active = new Set((activeExposeAbs || []).map(extPathKey));
+        for (const [full, entry] of [...reg]) {
+            if (!entry || typeof entry !== 'object') continue;
+            if (extPathKey(entry.dataRoot || '') !== rootKey) continue;
+            if (!entry.abs || active.has(extPathKey(entry.abs))) continue;
+            disposeRegisteredTool(entry);
+            reg.delete(full);
+            extGlobDiag('回收停用/删除的全局扩展工具: ' + full);
+        }
+    }
+    catch { /* 回收失败不影响主流程 */ }
 }
 /** 工作区标识兜底：cwd 末级目录名（清洗后）。仅在实例没配 preset 时使用 */
 function workspaceTagOf(cwd) {
@@ -546,6 +587,14 @@ function stickerStoreOf(exec) {
     diag(`stickerStoreOf: 回退 primary${ns ? ` ns=${ns}` : ''}`);
     return getStickerStore(undefined, undefined, ns);
 }
+/** 从图库目录反推数据根（统一视觉分析缓存在 <dataRoot>/.qqbot/vision-cache）；目录不是标准的「表情包」时返回 undefined 让打标器按图片路径推导。 */
+function stickerDataRootOf(store) {
+    try {
+        const d = String(store?.dataDir || '');
+        if (d && (d.endsWith('表情包') || d.endsWith('表情包/') || d.endsWith('表情包\\'))) return dirname(d.replace(/[\\/]+$/, ''));
+    } catch { /* ignore */ }
+    return undefined;
+}
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 export async function apply(ctx) {
     const toolsAny = ctx.tools;
@@ -765,7 +814,7 @@ export async function apply(ctx) {
     };
     const tagStickerTool = defineTool({
         name: 'sticker_tag',
-        description: '(主动维护)看到值得留的图就收藏+打标(群友发的有梗/好图, 不管这轮发不发): tags=逗号分隔中文短标签(如 爆笑,元气), desc=一句"画面+情绪+适用场合"; 缺标签的图(见 sticker_untagged)也用它补。想省视觉额度可传 vision=false(只对已在库的图打标)。',
+        description: '收藏一张图并写入标签/描述，或修正已有图的人工标签。只有用户明确要求收藏/改标签，或用户问起某张缺标签的图时才用；后台已自动补标，不要主动逐张维护图库。传入 tags/desc 视为人工标签（优先于自动补标，不会被覆盖）；不给内容时才复用已有视觉缓存，缺结果才识图（vision=false 可关闭）。',
         parameters: {
             sticker: { type: 'string', required: true, description: '图片URL 或 本地绝对路径(也可传 list_stickers 返回的路径)' },
             tags: { type: 'string', description: '逗号分隔中文标签,如 开心,元气,打招呼' },
@@ -817,7 +866,7 @@ export async function apply(ctx) {
                     // 已在库: 给了内容→部分更新; 没给内容→不覆盖现有, 仅当该图本来空(待整理)才识图补
                     const meta = store.get(id);
                     if (userHas) {
-                        store.setDescTags(id, userTags.length ? userTags : undefined, userDesc);
+                        store.setDescTags(id, userTags.length ? userTags : undefined, userDesc, { source: 'manual' });
                         store.promote(id); // 主动打标=认可这张图 → 升正式区, 不入自动滚动清理
                         return { ok: true, msg: '已更新标签/描述 ✓(并标记为收藏保留)' };
                     }
@@ -825,9 +874,9 @@ export async function apply(ctx) {
                         try {
                             const p = store.pathOf(id);
                             if (p) {
-                                const draft = await autoTagImage(p, '');
+                                const draft = await autoTagImage(p, '', undefined, { dataRoot: stickerDataRootOf(store), ignoreBackoff: true });
                                 if (draft) {
-                                    store.setDescTags(id, draft.tags, draft.desc);
+                                    store.setDescTags(id, draft.tags, draft.desc, { source: 'auto' });
                                     return { ok: true, msg: `该图原无标签/描述,已识图补标: [${draft.tags.join('/')}]` };
                                 }
                             }
@@ -849,7 +898,7 @@ export async function apply(ctx) {
                     try {
                         const p = store.pathOf(id);
                         if (p) {
-                            const draft = await autoTagImage(p, '');
+                            const draft = await autoTagImage(p, '', undefined, { dataRoot: stickerDataRootOf(store), ignoreBackoff: true });
                             if (draft) {
                                 t = draft.tags;
                                 d = draft.desc;
@@ -859,7 +908,7 @@ export async function apply(ctx) {
                     catch { /* 草稿失败则留待整理 */ }
                 }
                 if (t || d)
-                    store.setDescTags(id, t, d);
+                    store.setDescTags(id, t, d, { source: userHas ? 'manual' : 'auto' });
                 store.promote(id); // 主动收藏 → 正式区(不参与自动滚动清理)
                 const tagsShown = (t ?? []).join('/') || '无';
                 return { ok: true, msg: `已收藏并打标 [${tagsShown}]` };
@@ -925,7 +974,7 @@ export async function apply(ctx) {
     });
     const statsStickerTool = defineTool({
         name: 'sticker_stats',
-        description: '查看表情包库概况(总数/各分区/未打标数/占用)。想了解库存或准备整理时用: 若"未打标"数大于0, 接着用 sticker_untagged 翻出未整理图并 sticker_tag 补标, 保持弹药库好用。',
+        description: '查看表情包库概况(总数/各分区/未打标数/占用)。用户问库存时用；未打标数只是后台补标队列的进度，不要为了“整理图库”主动轮询或逐张补标（后台会自动处理）。',
         parameters: {},
         output: {
             schema: {
@@ -950,7 +999,7 @@ export async function apply(ctx) {
     });
     const untaggedStickerTool = defineTool({
         name: 'sticker_untagged',
-        description: '(日常整理巡检,AI应主动做)列出表情包库里还没整理完的图(缺标签或缺介绍)。群里没活/或想维护图库时先调它(也可先 sticker_stats 看有没有未打标), 发现有图就逐张用 sticker_tag 补标签和一句描述; 库越干净, list_stickers 搜图越准。参数 a: 1=全部(候选+收藏) 2=只看收藏(正式文件夹)。可选 limit(每批条数, 默认20, 上限100)、offset(跳过前N条, 翻页用)。',
+        description: '列出表情包里还没整理完的图（仅诊断用）。后台队列会自动用本地视觉补标，不要主动巡检或逐张打标；只有用户明确要求查看/整理，或某张图确实搜不到时才列出并处理个别条目。参数 a: 1=全部(候选+收藏) 2=只看收藏(正式文件夹)。可选 limit(默认20, 上限100)、offset(翻页)。',
         parameters: {
             a: { type: 'integer', enum: [1, 2], required: true, description: '1=查全部 2=只查收藏文件夹(正式)' },
             limit: { type: 'integer', description: '每批返回条数(1-100, 默认20)' },
@@ -987,7 +1036,7 @@ export async function apply(ctx) {
                     ok: true,
                     msg: total === 0
                         ? `🎉 ${scopeTxt}里的图都整理好了(都带标签和介绍)`
-                        : `未整理完的图(${scopeTxt}): 共 ${total} 张, 显示第 ${offset + 1}-${end} 张:\n${lines.join('\n')}${more}\n想补的用 sticker_tag 打标/写介绍(图路径就是上面返回的)。`,
+                        : `未整理完的图(${scopeTxt}): 共 ${total} 张, 显示第 ${offset + 1}-${end} 张:\n${lines.join('\n')}${more}\n后台会自动补标；只有确需人工时才对个别图用 sticker_tag 写标签/介绍。`,
                 };
             }
             catch (e) {
@@ -1018,6 +1067,7 @@ export async function apply(ctx) {
             const ch = _sess.ch;
             const rec = _sess.rec;
             try {
+                if (rec[workKey]) return scheduleWork(rec[workKey],args);
                 const store = getScheduleStore(ch.manager.scheduleDataDir);
                 const r = store.add({
                     kind: args.kind ?? undefined,
@@ -1068,7 +1118,7 @@ export async function apply(ctx) {
             const rec = _sess.rec;
             const store = getScheduleStore(ch.manager.scheduleDataDir);
             if (!args.id) {
-                const mine = store.list().filter(j => j.scope === rec.scope && j.peerId === rec.peerId);
+                const mine = store.list().filter(j => !j.work && j.scope === rec.scope && j.peerId === rec.peerId);
                 if (mine.length === 0)
                     return { ok: true, msg: '本会话暂无定时任务。' };
                 const lines = mine.map(j => {
@@ -1082,7 +1132,7 @@ export async function apply(ctx) {
                 return { ok: true, msg: `本会话定时任务共 ${mine.length} 条:\n${lines.join('\n')}\n要删除哪条, 请带对应 id 再调用 schedule_cancel。` };
             }
             const job = store.get(args.id);
-            if (!job || job.scope !== rec.scope || job.peerId !== rec.peerId) {
+            if (!job || job.work || job.scope !== rec.scope || job.peerId !== rec.peerId) {
                 return { ok: false, msg: `任务 ${args.id} 不存在或不属于本会话` };
             }
             store.remove(args.id);
@@ -3010,6 +3060,11 @@ export async function apply(ctx) {
             || process.cwd();
         const defs = await loadExtensionTools(extRoot, (ctx.logger ?? console));
         extDiag(`apply extRoot=${extRoot} defs=${defs.length} qqCh=${!!qqCh} bridge=${!!bridgeCh}`);
+        const extMeta = extMetaForRoot(extRoot);
+        for (const def of defs) {
+            if (def.abs && def.name) extMeta.set(extPathKey(def.abs), { abs: def.abs, name: String(def.name) });
+        }
+        pruneStaleGlobalExtTools(extRoot, defs.filter((d) => d.expose === 'all' && d.abs).map((d) => d.abs));
         // ── 同名扩展工具「热替换」(2026-09-15 主人踩坑后加) ──────────────────────
         //  症状: 改**已有**扩展工具的逻辑 → tools_reload 报"完成"，但跑的还是旧实现
         //        （dsh 的 registry 对重名直接抛 'already registered'，这里只能 catch 跳过）。
@@ -3148,7 +3203,10 @@ export async function apply(ctx) {
                             extDiag(`能力包构造失败(不影响工具本身): ${err instanceof Error ? err.message : String(err)}`);
                         }
                         try {
-                            const r = await def.run(args, env);
+                            const r = (def.abs && isExtDisabled((sess?.rec && sess.rec.dataRoot) || '', def.abs))
+                                ? { ok: false, msg: '工具已停用' }
+                                : (def.name==='qq_timer' && sess?.rec?.[workKey]
+                                    ? scheduleWork(sess.rec[workKey],args) : await def.run(args, env));
                             if (r && typeof r === 'object') {
                                 // 2026-10-25 兼容三种写法：{ok,msg} / {ok,message} / 裸对象（如 get 直接返回查询结果）
                                 //   之前只认 r.msg，导致作者写 {ok:true, message:'已开启'} 也显示成 "已完成: done"，
@@ -3202,6 +3260,11 @@ export async function apply(ctx) {
             }
         }
         catch { /* 清理失败不影响主流程 */ }
+        // 旧引用兜底：即使某个工具仍挂在注册表/继承层里，也按 ext-disabled 对该作用域 deny。
+        try {
+            applyExtDisabledRestrict(ctx, extRoot, extEntriesForRoot(extRoot));
+        }
+        catch { /* 剪枝失败不影响主流程 */ }
     }
     catch (err) {
         ctx.logger?.warn?.(`[channel-tools] 扩展工具加载异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
@@ -3838,6 +3901,9 @@ export function ensureExtToolsGlobal(globalCtx) {
                 }
                 const exposed = defs.filter((d) => d.expose === 'all');
                 extGlobDiag('inst=' + inst.tag + ' defs=' + defs.length + ' exposeAll=' + exposed.length + ' names=' + defs.map((d) => d.name + (d.expose === 'all' ? '*' : '')).join('|'));
+                // 停用/删除/改回普通工具后，先把该实例名下不再 expose:'all' 的旧全局注册回收，
+                // 不能因为"这次没扫到"就永远留在工具表里。
+                pruneStaleGlobalExtTools(inst.dataRoot, exposed.filter((d) => d.abs).map((d) => d.abs));
                 if (!exposed.length)
                     continue;
                 for (const def of exposed) {
@@ -3859,7 +3925,10 @@ export function ensureExtToolsGlobal(globalCtx) {
                         const prevMtime = typeof prevGlobal === 'object' && prevGlobal !== null
                             ? Number(prevGlobal.mtime || 0)
                             : -1;
-                        if (prevMtime === Number(def.mtime || 0))
+                        // 旧版台账没有 dataRoot/abs：同 mtime 也重挂一次，补上路径信息供停用回收。
+                        const prevTracked = typeof prevGlobal === 'object' && prevGlobal !== null
+                            && !!prevGlobal.abs && String(prevGlobal.dataRoot || '') === String(inst.dataRoot);
+                        if (prevMtime === Number(def.mtime || 0) && prevTracked)
                             continue;
                         try {
                             const dispose = typeof prevGlobal === 'function' ? prevGlobal : prevGlobal.dispose;
@@ -3941,7 +4010,10 @@ export function ensureExtToolsGlobal(globalCtx) {
                                 }
                                 catch { /* 能力包失败不挡工具本体 */ }
                                 try {
-                                    const r = await def.run(args, env);
+                                    const r = (def.abs && isExtDisabled((sess?.rec && sess.rec.dataRoot) || '', def.abs))
+                                        ? { ok: false, msg: '工具已停用' }
+                                        : (def.name==='qq_timer' && sess?.rec?.[workKey]
+                                            ? scheduleWork(sess.rec[workKey],args) : await def.run(args, env));
                                     if (r && typeof r === 'object')
                                         return { ok: r.ok === true, msg: String(r.msg ?? r.message ?? r.error ?? 'done') };
                                     return { ok: true, msg: r === undefined || r === null ? 'done' : String(r) };
@@ -3953,7 +4025,7 @@ export function ensureExtToolsGlobal(globalCtx) {
                         });
                         const d = toolsObj.register.call(toolsObj, tool);
                         if (typeof d === 'function')
-                            reg.set(full, { dispose: d, mtime: Number(def.mtime || 0) });
+                            reg.set(full, { dispose: d, mtime: Number(def.mtime || 0), dataRoot: inst.dataRoot, abs: def.abs || '' });
                         extGlobDiag('OK registered ' + full);
                         extDiag('[extglob] 全局注册 ' + full);
                         gctx.logger?.info?.('[channel-tools] 扩展工具已暴露给全部会话: ' + full);
@@ -4092,28 +4164,27 @@ function toolsOfScope(agentCtx) {
  *
  * 幂等：restrict 返回 dispose；每次 apply 先撤销上一次的，再按当前 disabled 重挂。
  */
-let __extRestrictDispose;
+// 每个作用域各自保存 deny 句柄：多 Bot/多会话并发时不能共用一个全局句柄互相撤掉。
+// 放在 globalThis 上，channel-tools 热重载后新模块仍能撤销上一代挂的限制。
+const extRestrictState = globalThis[Symbol.for('qqbot.extRestrictState')] ??= new WeakMap();
 export function applyExtDisabledRestrict(agentCtx, dataRoot, extToolNames) {
     try {
-        // 先把上一次的剪枝撤掉（否则换开关后会叠加）
-        if (__extRestrictDispose) {
-            __extRestrictDispose();
-            __extRestrictDispose = undefined;
+        if (!agentCtx || typeof agentCtx !== 'object')
+            return;
+        // 先把本作用域上一次的剪枝撤掉（否则换开关后会叠加/残留）
+        const prev = extRestrictState.get(agentCtx);
+        if (prev) {
+            liftRestriction(prev);
+            extRestrictState.delete(agentCtx);
         }
-        if (!agentCtx || !dataRoot || extToolNames.length === 0)
+        if (!dataRoot || !Array.isArray(extToolNames) || extToolNames.length === 0)
             return;
         const toolsObj = toolsOfScope(agentCtx);
         const restrict = toolsObj?.restrict;
         if (typeof restrict !== 'function')
             return;
         // 读「已停用」集合，与每个扩展工具的真实路径比对，得出要 deny 的名字
-        let disabled = new Set();
-        try {
-            const mod = require('../features/ext-packs.js');
-            if (typeof mod.readDisabledKeys === 'function')
-                disabled = mod.readDisabledKeys(dataRoot);
-        }
-        catch { /* 拿不到就当全启用 */ }
+        const disabled = readDisabledKeys(dataRoot);
         if (disabled.size === 0)
             return;
         // extToolNames 里我们放的是 "toolName\u0000absPath"
@@ -4133,10 +4204,10 @@ export function applyExtDisabledRestrict(agentCtx, dataRoot, extToolNames) {
             return;
         const d = restrict.call(toolsObj, { deny });
         if (typeof d === 'function')
-            __extRestrictDispose = d;
+            extRestrictState.set(agentCtx, d);
         else if (d && typeof d.dispose === 'function') {
             const dd = d;
-            __extRestrictDispose = () => { dd.dispose(); };
+            extRestrictState.set(agentCtx, () => { dd.dispose(); });
         }
     }
     catch { /* 剪枝失败不影响主流程：工具会多留一个，但不是致命错 */ }

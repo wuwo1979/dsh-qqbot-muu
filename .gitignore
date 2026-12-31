@@ -177,6 +177,20 @@ dshqqbot/.qqbot-extensions/lib/.pet-form.json
 /xtc-bridge/*.log
 /xtc-bridge/*.jsonl
 /xtc-bridge/state/
+# 微信桥运行数据：日志/聊天台账/快照不入库（源码、测试与 *.example 模板仍跟踪）
+/wechat-bridge/logs/
+/wechat-bridge/*.log
+/wechat-bridge/*.jsonl
+/wechat-bridge/*.bak-*
+/wechat-bridge/people.json.bak*
+/wechat-bridge/.port
+/wechat-bridge/config.json
+/wechat-bridge/dedupe.json
+/wechat-bridge/events-seq.txt
+/wechat-bridge/notes.json
+/wechat-bridge/people.json
+/wechat-bridge/users.json
+/wechat-bridge/watch.json
 
 # pet-gate：桌宠公网网关 —— 密钥/席位状态绝不入库；素材由脚本从 harness 拷贝（见 pet-gate/README.md）
 pet-gate/secrets.json
@@ -241,3 +255,20 @@ config/models.registry.json
 /services/**/*.md
 # 桌宠 live2d 动画（webm）由 build-live2d-poses.py 从 pet-outfits 生成；媒体文件不进仓库/包
 /assets/pet-live2d/
+# 主副协同设计、运行手册与纯模拟演练。运行记录、备份及打包件继续留在本地。
+!/docs/主机与手机协同方案.md
+!/docs/主机与手机协同提示词.md
+!/docs/主副协同部署与恢复手册.md
+!/docs/主副协同隔离演练.py
+!/docs/独立DSH主副机与手机全双工.md
+!/docs/MuU-X21A部署.md
+!/docs/主副机协同模块.md
+!/X21A.cmd
+!/X21A-takeover.cmd
+!/X21A-return.cmd
+!/docs/手机备用主机方案与摄像头调用.md
+!/docs/本地模型委派与调度.md
+# 架构纠偏：权威约束、唯一架构文档与统一管理入口随源码入库
+!/AGENTS.md
+!/DSH主副机管理.cmd
+!/docs/DSH主副机架构权威规范.md

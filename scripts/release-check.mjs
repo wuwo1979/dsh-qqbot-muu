@@ -140,6 +140,8 @@ const FORBIDDEN_PATH = [
   /wcx-token|bridge-token|env\.json|credentials/i, /wx4-[^/]*\.(ps1|cmd)$/,
   /(^|\/)secrets\//, /memory\.db$/, /\.sqlite3?$/,
 ]
+const pkgHasLocalRootPointer = Array.isArray(packed) && packed.includes('config/repo-root.json')
+if (pkgHasLocalRootPointer) fail('发布包里混进了打包机本地指针 config/repo-root.json（含本机绝对路径）')
 const badPaths = packed ? packed.filter((p) => FORBIDDEN_PATH.some((re) => re.test(p))) : []
 if (!packed) {
   // 已在上面记过 fail/warn，这里不重复判定
@@ -148,7 +150,7 @@ else if (badPaths.length) fail(`发布包里混进了隐私/运行时文件（${
 else ok(`打包清单干净（${packed.length} 个文件，无 data/.state/cookie/密钥/私聊库）`)
 
 // ── 2. 包里内容扫描 ─────────────────────────────────────────────────────────
-const TEXT_EXT = /\.(mjs|js|cjs|ts|json|ya?ml|md|txt|html|css|ps1|cmd|bat)$/i
+const TEXT_EXT = /\.(mjs|js|cjs|ts|json|ya?ml|md|txt|html|css|ps1|cmd|bat|sh|vbs)$/i
 const SECRET_PATTERNS = [
   [/sk-[A-Za-z0-9_-]{16,}/, '疑似 API Key（sk-）'],
   [/gh[pousr]_[A-Za-z0-9]{20,}/, '疑似 GitHub Token'],
@@ -194,6 +196,13 @@ const NUMERIC_ID_RE = /(?:^|[^0-9])(\d{8,12})(?![0-9])/
 
 const hits = []
 let scanned = 0
+// 打包机路径硬闸门：真实仓库/模型/用户目录盘符路径不得出现在包内代码或配置里。
+const MACHINE_PATH_STRICT = /["'`][A-Za-z]:[\\/]+(?!\.\.\.)(?:qqbot|Ollama|Users[\\/]+[A-Za-z0-9_.\-]*[A-Za-z0-9])/i
+// config.json 是显式声明 _portable 并由 manager.py rebase 的数据文件（selftest-pack-contents 另有绑定断言）。
+const PORTABLE_PATH_OK = new Set(['services/compute/config.json'])
+// 群管理登录用的是腾讯网页登录的公开固定 appid（非 Bot 凭据）；其余硬编码数字 AppID 一律拦截。
+const PUBLIC_WEB_APPID_FILES = new Set(['dist/features/qun-admin.js', 'dist/features/qun-login.js'])
+const APPID_LITERAL = /(?:const\s+APPID\s*=\s*|app_?id\s*[:=]\s*)['"]?(\d{8,12})['"]?/gi
 for (const rel of (packed || [])) {
   if (!TEXT_EXT.test(rel)) continue
   const abs = join(REPO, rel.split('/').join(sep))
@@ -206,6 +215,19 @@ for (const rel of (packed || [])) {
   scanned += 1
   for (const [re, label] of SECRET_PATTERNS) {
     if (re.test(txt)) hits.push(`${rel}: ${label}`)
+  }
+  if (!rel.endsWith('.md') && !/^scripts\/selftest-/.test(rel)) {
+    if (!PORTABLE_PATH_OK.has(rel)) {
+      for (const line of txt.split('\n')) {
+        if (/^\s*(\*|\/\/|#|<!--)/.test(line)) continue
+        if (MACHINE_PATH_STRICT.test(line)) { hits.push(`${rel}: 含打包机盘符路径`); break }
+      }
+    }
+    if (!PUBLIC_WEB_APPID_FILES.has(rel)) {
+      const m = APPID_LITERAL.exec(txt)
+      if (m && !/^(?:0+|1+|9+|1234567890?)$/.test(m[1])) hits.push(`${rel}: 含硬编码数字 AppID`)
+      APPID_LITERAL.lastIndex = 0
+    }
   }
   // 2026-12-19（可迁移性）：作者机的用户名/盘符也是一种泄露，别人看到作者盘符、
   // 用户目录前缀就知道这是谁的机器。脚本目录也一样扫——它会被打进 npm 包。

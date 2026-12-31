@@ -73,6 +73,7 @@ export type ApiResult<T> = {
  */
 export declare function mapErrHuman(code: string | number, gateHuman?: string): string;
 export interface GroupAdminOptions {
+    dataRoot?: string;
     appId: string;
     appSecret: string;
     /** 非官方能力门控覆盖(测试/开放后置 true), 默认读 FEATURE_GATES */

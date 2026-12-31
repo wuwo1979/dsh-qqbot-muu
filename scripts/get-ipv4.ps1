@@ -8,7 +8,7 @@
     1) 连着的无线网卡 SSID 命中 -Preferred（默认 stu-xdwlan，校园网 SSID）
     2) 网卡名字/描述里带 -Preferred
     3) 默认路由（0.0.0.0/0）所在网卡
-    4) 任意 Up 且有可用 IPv4 的网卡
+    4) 物理 Up 且有可用 IPv4 的网卡
   排除 127.* / 169.254.*（APIPA）
 
   坑（2026-11-25 踩过两次，别再踩）：
@@ -120,7 +120,9 @@ if (-not $ip) {
 
 # ---- 3) 默认路由网卡 ----
 if (-not $ip) {
+    $physical = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { $_.ifIndex })
     $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+        Where-Object { $_.InterfaceIndex -in $physical } |
         Sort-Object -Property RouteMetric, ifMetric |
         Select-Object -First 1
     if ($route -and $route.InterfaceIndex) {
@@ -133,9 +135,9 @@ if (-not $ip) {
     }
 }
 
-# ---- 4) 任意 Up 网卡兜底 ----
+# ---- 4) 物理 Up 网卡兜底 ----
 if (-not $ip) {
-    foreach ($adapter in (Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
+    foreach ($adapter in (Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
         $cand = Get-UsableIPv4 -IfIndex $adapter.ifIndex
         if ($cand) { $ip = $cand; $src = "$($adapter.Name)(fallback)"; break }
     }

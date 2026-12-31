@@ -1,3 +1,7 @@
+import {loadState as heartbeatLoad} from '../features/resource-budget.js';
+import { fireWork } from '../features/work-goals.js';
+import { queueFollowup } from '../features/queued-followup.js';
+import { createUserMessage as makeWorkMessage } from '@deepseek-ai/dsh-llm';
 import { existsSync as __existsSync } from 'node:fs'
 const __repoRoot = (() => {
   let cached = ''
@@ -180,15 +184,21 @@ function qqStartupLog(dataRoot, text) {
     }
     catch { /* 日志写不进去不影响连接 */ }
 }
+/** 日志脱敏：AppID 只留首尾，避免完整账号标识落盘/刷屏。 */
+function maskLogId(v) {
+    const s = String(v ?? '');
+    if (s.length <= 4) return s ? '***' : '';
+    return s.slice(0, 2) + '****' + s.slice(-2);
+}
 /** 把 SDK 的报错归类，决定后续自愈动作 */
 function connectionErrorKind(msg) {
     const s = String(msg || '');
     if (/白名单|whitelist|源IP/i.test(s))
         return 'whitelist';
+    if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|network|aborted|timeout/i.test(s))
+        return 'network';
     if (/invalid appid or secret|appid invalid|invalid appid|access_token|app_?secret/i.test(s))
         return 'credential';
-    if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|network/i.test(s))
-        return 'network';
     return 'other';
 }
 /** 跑 scripts/ 下的 python 脚本（统一解释器探测，避免每处各写一套 spawn） */
@@ -273,8 +283,9 @@ import { parseStreamFrame } from '../transport/events.js';
 import { setMaterialTargetFactory, rewriteLocalMarkdownImages, lastMediaRewrite } from '../features/md-media-rewrite.js';
 import { rollFire, matchEventJobs, bumpActivation } from '../features/schedule-events.js';
 import { buildUserAgent } from '../shared/index.js';
-import { setupMiddlewares } from './middleware-setup.js';
+import { setupMiddlewares, disposeSetupMiddlewares } from './middleware-setup.js';
 import { configureDiag, diagWrite } from '../shared/diag.js';
+import { assertCanSend,guardQqClient } from '../features/ha-authority.js';
 import { dataRootOf, migrateLegacyData, stickerDirOf } from './data-root.js';
 import { configureStickerStore } from '../features/sticker-store.js';
 import { initStickerGate, bindStickerGates, flushStickerGate, getStickerGate, StickerGateDenied } from '../features/sticker-gate.js';
@@ -420,7 +431,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                             if (o && typeof o === 'object' && _isMask(String(o.appSecret ?? ''))) {
                                 o.appSecret = healed;
                                 qqWriteFileSync(_op, JSON.stringify(o, null, 2), 'utf8');
-                                logger.warn(`[im-qqbot] appSecret 自愈: 自有存储已同步修复 (${_op.slice(-60)})`);
+                                logger.warn(`[im-qqbot] appSecret 自愈: 自有存储已同步修复 (${basename(_op)})`);
                             }
                         }
                         catch { /* 单个候选失败继续下一个 */ }
@@ -518,7 +529,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         const ga = reader.readGroupAdmin(config.settingsNs?.trim() || 'im-qqbot');
         if (ga) {
             config.groupAdmin = { ...(config.groupAdmin ?? {}), ...ga };
-            logger.info(`[im-qqbot] 启动合并 groupAdmin（settings.yaml / .imported 兜底）: ${JSON.stringify(config.groupAdmin)}`);
+            logger.info(`[im-qqbot] 启动合并 groupAdmin（settings.yaml / .imported 兜底）: enabled=${!!config.groupAdmin?.enabled} owners=${Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin.owners.length : 0}`);
         }
     }
     catch (err) {
@@ -539,6 +550,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         // 调试隔离时可用 QQBOT_DEBUG_CONSOLE=1 让 QQBot 日志直出 stdout，便于定位
         logger: process.env.QQBOT_DEBUG_CONSOLE ? console : logger,
     });
+    guardQqClient(bot,{dataRoot:dataRootOf(config),node:process.env.DSH_HA_NODE||config.haNode||'pc',deployment:config.haDeployment,appId:config.appId});
     logger.info(`QQBot SDK initialized (UA: ${userAgent})${watchJoinRequests ? ' [watchJoinRequests: GROUP_MEMBER_EVENT 已订阅]' : ''}`);
     // ── 中间件链 ──
     await setupMiddlewares(bot, config, manager, logger, ctx);
@@ -648,7 +660,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             }
         }
         if (config.debug) {
-            logger.debug(`← message (post-middleware): ${JSON.stringify(msg, null, 2).slice(0, 500)}`);
+            logger.debug(`← message (post-middleware): kind=${String(msg?.kind ?? '')} messageId=${String(msg?.messageId ?? '').slice(0, 8)} contentLen=${String(msg?.content ?? '').length} attachments=${Array.isArray(msg?.attachments) ? msg.attachments.length : 0}`);
         }
         await handleInbound(msg, manager, config, logger, mCtx.state);
     });
@@ -670,7 +682,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         if (!id)
             return;
         // 本实例自己的出站 messageId：入站回声只按它精确过滤（不能把所有 bot 都当自己）。
-        rememberOwnMessage(id);
+        rememberOwnMessage(id, undefined, String(config.appId ?? ''));
         const replyId = target.msgId || target[originalMessage];
         if (text && !String(text).includes('本轮异常结束') && config.catchup?.enabled !== false) {
             // Only the exact outbound turn may collect this receipt.
@@ -726,8 +738,24 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             /\[([^\]\n]+)\]\(https?:[^)\n]+\)/.test(t) ||
             /~~[^~\n]+~~/.test(t));
     };
+    // 主副机唯一发信闸门（所有正式 QQ 发送路径的咽喉）：
+    // ha-state.json 不存在时按固定主服务器身份放行；存在且当前节点无权发信时立即拒绝，
+    // 防止故障切换或网络分区期间双端同时发信。详见 dist/features/ha-authority.js。
+    const haDataRoot = dataRootOf(config);
+    const haNode = String(process.env.DSH_HA_NODE || config.haNode || 'pc').trim();
+    const haGuard = (channel) => {
+        try {
+            assertCanSend({ dataRoot: haDataRoot, node: haNode, deployment: config.haDeployment, appId: config.appId });
+        }
+        catch (err) {
+            logger.error(`[HA] ${channel} 发信被拒: ${err instanceof Error ? err.message : String(err)}`);
+            diagWrite('ha-send-diag', `[${new Date().toISOString()}] deny channel=${channel} node=${haNode} ${err instanceof Error ? err.message : String(err)}`);
+            throw err;
+        }
+    };
     const sender = {
         sendMarkdown: async (target, content) => {
+            haGuard('sendMarkdown');
             // Protect direct tools and all fallback sends, including the original Markdown branch.
             content = reviewFinalCopy(content,{channel:'qq-sender',logger,dataRoot:dataRootOf(config)}).text;
             try {
@@ -847,6 +875,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             }
         },
         sendMarkdownWithKeyboard: async (target, content, keyboard) => {
+            haGuard('sendMarkdownWithKeyboard');
             content = reviewFinalCopy(content,{channel:'qq-card',logger,dataRoot:dataRootOf(config)}).text;
             // 卡片按钮(审批/提问): bot.send 显式 msg_type=2 + keyboard。
             // 失败直接抛(不静默降级)——由调用方决定文本兜底, 避免"卡片+文本码"双发。
@@ -854,14 +883,18 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             pushSent(target, resp?.id);
             return resp;
         },
-        openStream: (target) => bot.openStream({
-            target: {
-                scope: target.scope,
-                targetId: target.targetId,
-                msgId: target.msgId,
-            },
-        }),
+        openStream: (target) => {
+            haGuard('openStream');
+            return bot.openStream({
+                target: {
+                    scope: target.scope,
+                    targetId: target.targetId,
+                    msgId: target.msgId,
+                },
+            });
+        },
         sendMedia: async (target, kind, source) => {
+            haGuard('sendMedia');
             // ── P0-4 本地媒体路径闸门：任意绝对路径 → 只允许项目内媒体/表情包目录 ──
             if (source?.localPath) source = { ...source, localPath: assertMediaPath(source.localPath, config) };
             // ── 私密媒体闸门（2026-12-17）：.qqbot/private 下只允许私聊发给主人/特别关心的人 ──
@@ -923,6 +956,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         recallByIndex: (target, index) => doRecall(target, index),
         // c2c 主动召回(官方 is_wakeup:true; 群聊调用会抛, 由调用方保证只用于 c2c)
         sendC2cWakeup: async (target, content) => {
+            haGuard('sendC2cWakeup');
             const r = await bot.sendWakeup(target, content);
             pushSent(target, r?.id);
             return r;
@@ -1274,6 +1308,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         const msg = err instanceof Error ? err.message : String(err);
         const kind = connectionErrorKind(msg);
         logger.error(`bot error: ${msg}`);
+        botConnOnline = false;
         setBotOnline(myNs, false);
         writeBotStatus(dataRootOf(config), false, kind === 'whitelist' ? 'ip-whitelist' : 'bot-error', msg);
         qqStartupLog(dataRootOf(config), `BOT ERROR kind=${kind} msg=${msg}`);
@@ -1283,16 +1318,18 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     });
     bot.on('resumed', () => {
         retryStep = 0;
+        botConnOnline = true;
         setBotOnline(myNs, true);
         writeBotStatus(dataRootOf(config), true, 'resumed');
         qqStartupLog(dataRootOf(config), 'RESUMED（连接恢复）');
     });
     bot.on('ready', () => {
         retryStep = 0;
+        botConnOnline = true;
         setBotOnline(myNs, true);
         writeBotStatus(dataRootOf(config), true, 'ready');
-        qqStartupLog(dataRootOf(config), `READY appId=${config.appId}`);
-        console.log(`[im-qqbot] Bot ready! appId=${config.appId}`);
+        qqStartupLog(dataRootOf(config), `READY appId=${maskLogId(config.appId)}`);
+        console.log(`[im-qqbot] Bot ready! appId=${maskLogId(config.appId)}`);
     });
     // ── 生命周期 ──
     let stopScheduler;
@@ -1305,6 +1342,21 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     const scheduleMissed = new Map();
     // ── 连接自愈状态（说明见文件头部 conn-recover 2026-12-01）──
     const connDataRoot = dataRootOf(config);
+    let botConnOnline = false;
+    let gatewayHeartbeatTimer;
+    const writeGatewayHeartbeat = () => {
+        try {
+            const dir = join(connDataRoot, '.qqbot');
+            try { qqMkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+            const target = join(dir, 'gateway-heartbeat.json');
+            const tmp = `${target}.${process.pid}.tmp`;
+            qqWriteFileSync(tmp, JSON.stringify({
+                online: botConnOnline && !botStopped, stopping: botStopped, at: new Date().toISOString(), pid: process.pid,
+                instance: myNs, appId: String(config.appId ?? ''), queue: heartbeatLoad(),
+            }), 'utf8');
+            qqRenameSync(tmp, target);
+        } catch { /* 心跳写失败不影响网关 */ }
+    };
     let botStopped = false;
     let botStarting = false;
     let retryTimer;
@@ -1322,14 +1374,28 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             retryTimer.unref();
         qqStartupLog(connDataRoot, `计划 ${Math.round(delayMs / 1000)}s 后重连（${why}）`);
     };
+    let resumedQueues = false;
     const startBotWithRecovery = async (why) => {
         if (botStopped || botStarting)
             return;
         botStarting = true;
-        qqStartupLog(connDataRoot, `START (${why}) appId=${config.appId}`);
+        qqStartupLog(connDataRoot, `START (${why}) appId=${maskLogId(config.appId)}`);
         try {
             await bot.start();
             botStarting = false;
+            if (!resumedQueues) {
+                resumedQueues = true;
+                try {
+                    const { resumePersistedQueues } = await import('../features/queued-followup.js');
+                    const result = await resumePersistedQueues({ dataRoot: dataRootOf(config), appId: config.appId, manager, logger });
+                    if (result.restored || result.pendingReview)
+                        logger.info(`[queued-followup] 启动队列恢复 restored=${result.restored} pendingReview=${result.pendingReview}`);
+                }
+                catch (err) {
+                    resumedQueues = false;
+                    logger.warn(`[queued-followup] 启动队列恢复失败: ${err instanceof Error ? err.message : String(err)}`);
+                }
+            }
         }
         catch (err) {
             botStarting = false;
@@ -1341,6 +1407,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             logger.error(`Bot start failed(${kind}): ${msg}`);
             qqStartupLog(connDataRoot, `START FAILED kind=${kind} msg=${msg}\n${err instanceof Error && err.stack ? err.stack : ''}`);
             writeBotStatus(connDataRoot, false, statusWhy, msg);
+            botConnOnline = false;
             setBotOnline(myNs, false);
             if (kind === 'whitelist')
                 void selfHeal('whitelist');
@@ -1429,6 +1496,12 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             catch { /* 自检失败不影响正常启动流程 */ }
         })();
         void startBotWithRecovery('boot');
+        // 实时心跳证据（5s）：bot-status.json 只在 ready/resumed/error 事件时写，
+        // 长时间在线时其时间戳会变旧。心跳独立落盘，供主副机状态判定与设置页区分
+        // 「实时心跳在线」与「历史事件在线」，不把 ready 当成永久在线凭证。
+        gatewayHeartbeatTimer = setInterval(writeGatewayHeartbeat, 5000);
+        if (gatewayHeartbeatTimer.unref) gatewayHeartbeatTimer.unref();
+        writeGatewayHeartbeat();
         // 面板「立即重连 / 修白名单后重连」：settings-host 只写一个请求文件，这里消费
         requestTimer = setInterval(() => {
             const f = join(connDataRoot, '.qqbot', 'reconnect-request.json');
@@ -1533,11 +1606,20 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         stopJoinPoll = startJoinRequestPolling(manager, config, logger);
         // 会话自设定时任务 ticker(30s): due → injectToPeer 注入原会话 → 成功 markDone;
         // 失败(会话不在)连续≥3次自动停用; once 到期滞留 >24h 清理防堆积。
+        const launchWork = job => {
+            if(job.work.app!==String(config.appId) || scheduleInFlight.has(job.id)) return;
+            scheduleInFlight.add(job.id);
+            void fireWork(job,scheduleDataDir,config,manager,(record,replyTarget,text)=>queueFollowup({
+                record,agent:record.agent,key:record.sessionId,replyTarget,text,makeMessage:makeWorkMessage,
+                sourceKind:'subagent-settled',dedupeMs:0,logger
+            })).catch(()=>logger.warn('[schedule] 目标投递失败')).finally(()=>scheduleInFlight.delete(job.id));
+        };
         const tickSchedule = () => {
             try {
                 const store = getScheduleStore(scheduleDataDir);
                 const now = Date.now();
                 for (const job of store.list()) {
+                    if (job.work && job.work.app!==String(config.appId)) continue;
                     if (job.kind === 'once' && job.dueAt !== undefined && now - job.dueAt > 24 * 3600_000) {
                         store.remove(job.id);
                         scheduleInFlight.delete(job.id);
@@ -1546,6 +1628,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     }
                 }
                 for (const job of store.due(now)) {
+                    if(job.work) { launchWork(job); continue; }
                     if (scheduleInFlight.has(job.id))
                         continue;
                     scheduleInFlight.add(job.id);
@@ -1608,7 +1691,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 // 说了就进冷却、权重往下淡；对方真回话（同 scope 有入站）权重往上回涨。
                 try {
                     bumpActivation(store, { dataRoot: dataRootOf(config), now });
-                    for (const { job, hits, samples } of matchEventJobs(store, { dataRoot: dataRootOf(config), now })) {
+                    for (const { job, hits, samples } of matchEventJobs(store, { dataRoot: dataRootOf(config), now, appId:config.appId })) {
+                        if(job.work) { launchWork(job); continue; }
                         if (scheduleInFlight.has(job.id))
                             continue;
                         if (!rollFire(job)) {
@@ -1711,8 +1795,10 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             disposed = true;
             // 先停自愈定时器，否则拆卸过程中还可能触发一次 start()
             botStopped = true;
+            writeGatewayHeartbeat();
             clearTimeout(hostRetry);
             clearTimeout(retryTimer);
+            clearInterval(gatewayHeartbeatTimer);
             clearInterval(ipWatchTimer);
             clearInterval(requestTimer);
             clearTimeout(catchupKick);
@@ -1736,6 +1822,18 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             }
             clearInterval(botplaySweeper);
             flushStickerGate();
+            try { await disposeSetupMiddlewares(manager); } catch { /* 清理失败不影响拆卸 */ }
+            try {
+                const reg = globalThis.__qqbotReloaders;
+                if (reg instanceof Map) {
+                    for (const [k, v] of [...reg.entries()]) {
+                        const arr = (Array.isArray(v) ? v : [v]).filter((fn) => typeof fn === 'function' && fn.__qqbotManager !== manager);
+                        if (arr.length) reg.set(k, arr);
+                        else reg.delete(k);
+                    }
+                }
+            }
+            catch { /* ignore */ }
             // ── 启动钩子（ext-hooks）：卸载 / 宿主退出 / 保存连接设置后重建网关时清理本实例登记项 ──
             //    钩子可能在启动时注册了监听、定时器、订阅 —— 不清理就会在重建网关时不断累积（历史上踩过这个坑）。
             //    引擎内部逐个 try/catch + 逆序执行，单个清理失败只告警，绝不阻断其余拆卸步骤。

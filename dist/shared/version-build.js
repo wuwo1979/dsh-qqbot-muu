@@ -4,6 +4,44 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 
+// pnpm real paths add several directory levels. Match the resolved target before
+// consulting other profiles so desktop never compares against a stale web copy.
+export function owningProfile(moduleDir) {
+  try {
+    const target = realpathSync(moduleDir)
+    let cur = target
+    for (let i = 0; i < 12; i++) {
+      const parent = join(cur, '..')
+      if (parent === cur) break
+      cur = parent
+      if (!existsSync(join(cur, 'cordis.patch.yml'))) continue
+      const installed = join(cur, 'node_modules', 'dsh-qqbot-muu')
+      if (existsSync(installed) && realpathSync(installed) === target) return cur
+    }
+  } catch {}
+  return ''
+}
+export function developerCheckout(moduleDir, profile) {
+  const source = dir => existsSync(join(dir,'.git')) && existsSync(join(dir,'scripts','build-version-manifest.mjs'))
+  let realModule = moduleDir
+  try { realModule = realpathSync(moduleDir) } catch {}
+  const norm = p => String(p || '').replace(/\\/g, '/').toLowerCase()
+  // 物理安装副本（node_modules / pnpm store）即使带着 .git 或 scripts/ 也不是开发源码目录；
+  // 否则同版本内容更新会被误判为热更新而不提示重启。
+  const installedCopy = /(?:^|\/)(?:node_modules|\.pnpm)\//.test(norm(realModule) + '/')
+  if (!installedCopy && source(realModule)) return true
+  try {
+    const pkg = JSON.parse(readFileSync(join(profile,'package.json'),'utf8'))
+    const localSource = join(profile,'local-plugins','dsh-qqbot-muu')
+    let realLocal = ''
+    try { realLocal = realpathSync(localSource) } catch { return false }
+    // 只有模块真实路径就是 local-plugins 源码目录（通常经链接加载）才算开发副本；
+    // pnpm 把 file: 依赖做成物理副本时 realModule 指向副本，不能用 owningProfile 代替。
+    return pkg.dependencies?.['dsh-qqbot-muu'] === 'file:./local-plugins/dsh-qqbot-muu' &&
+      norm(realModule) === norm(realLocal) && source(localSource)
+  } catch { return false }
+}
+
 export const MANIFEST_SCHEMA = 'qqbot.version-manifest.v1'
 export const MANIFEST_FILE = 'version-manifest.json'
 
@@ -13,7 +51,18 @@ export const RUNTIME_COVERAGE = {
   settings: ['settings-host.js'],
   core: ['entry.js', 'index.js', 'dist/**/*.js'],
   client: ['client/**/*'],
-  extensions: ['dshqqbot/.qqbot-extensions/hooks/**/*', 'dshqqbot/.qqbot-extensions/lib/**/*'],
+  extensions: [
+    'dshqqbot/.qqbot-extensions/hooks/**/*',
+    'dshqqbot/.qqbot-extensions/lib/**/*',
+    'dshqqbot/.qqbot-extensions/inbound/**/*',
+    'dshqqbot/.qqbot-extensions/outbound/**/*',
+    'dshqqbot/.qqbot-extensions/tools/**/*',
+    'dshqqbot/.qqbot-extensions/commands/**/*',
+    'dshqqbot/.qqbot-extensions/botplay/**/*',
+    'dshqqbot/.qqbot-extensions/live/**/*',
+    'dshqqbot/.qqbot-extensions/interview/**/*',
+    'dshqqbot/.qqbot-extensions/vendor/**/*',
+  ],
 }
 // 评论 hook 的实际加载链（与 hooks/comment-watch.mjs 内计算保持同一路径/算法）
 export const COMMENT_HOOK_FILES = [
@@ -59,8 +108,11 @@ export function collectRuntimeFiles(dir) {
   for (const f of ['entry.js', 'index.js']) if (existsSync(join(dir, f))) files.add(f)
   for (const rel of walk(join(dir, 'dist'), 'dist', [], /\.js$/)) files.add(rel)
   for (const rel of walk(join(dir, 'client'), 'client', [], null)) files.add(rel)
-  for (const rel of walk(join(dir, 'dshqqbot', '.qqbot-extensions', 'hooks'), 'dshqqbot/.qqbot-extensions/hooks', [], /\.(mjs|js|json)$/)) files.add(rel)
-  for (const rel of walk(join(dir, 'dshqqbot', '.qqbot-extensions', 'lib'), 'dshqqbot/.qqbot-extensions/lib', [], /\.(mjs|js|json)$/)) files.add(rel)
+  const extDirs = ['hooks', 'lib', 'inbound', 'outbound', 'tools', 'commands', 'botplay', 'live', 'interview', 'vendor']
+  for (const sub of extDirs) {
+    const baseRel = 'dshqqbot/.qqbot-extensions/' + sub
+    for (const rel of walk(join(dir, 'dshqqbot', '.qqbot-extensions', sub), baseRel, [], /\.(mjs|js|cjs|json|html|css)$/)) files.add(rel)
+  }
   // 即使文件缺失也记录关键入口名，便于测试/诊断发现残缺包
   for (const must of ['package.json', 'entry.js', 'settings-host.js']) files.add(must)
   return [...files].sort()

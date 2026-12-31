@@ -108,7 +108,14 @@ async function chatFallback(dataRoot, scopes, queryText, limit) {
     // 限定最近两年：台账有 37 万行，不加时间窗的话每条消息召回都要全表扫好几遍
     const afterTs = Date.now() - 730 * 86400e3;
     const rows = recallUnified(dataRoot, { scopes, query: probes, limit, afterTs }) || [];
-    return rows.map((r) => ({
+    // 平台按 scope 限定：QQ 的 c2c:<数字> 只收 QQ 来源行（不把旧版小天才 src=xtc 行当成 QQ）；
+    // 只有显式绑定后 aliasesFor 才会给出 xtc:c2c: 的 scope，那时才读小天才来源行。
+    return rows.filter((r) => {
+      const sc = String(r.scope || '');
+      const src = String(r.src || '');
+      if (sc.startsWith('xtc:')) return /^xtc/i.test(src);
+      return !/^(wechat|xtc)/i.test(src);
+    }).map((r) => ({
       id: 'chat:' + (r.id || r.ts + ':' + String(r.text || '').slice(0, 12)),
       text: String(r.text || ''),
       cos: 0.5,
@@ -126,10 +133,12 @@ async function recallUnion(dataRoot, scope, queryText, cfg) {
   if (!String(scope || '').startsWith('group:')) {
     try {
       const a = aliasesFor(dataRoot, scope);
-      if (Array.isArray(a) && a.length) scopes = a.filter((x) => !String(x).startsWith('group:'));
+      // aliasesFor 已按平台解析：QQ 裸数字只会拿回 QQ/显式绑定人的 scope；
+      // 未显式绑定的小天才不会出现在这里。显式绑定同人时 xtc:c2c: scope 可一起召回。
+      if (Array.isArray(a)) scopes = [scope, ...a.filter((x) => String(x).startsWith('c2c:') || String(x).startsWith('xtc:c2c:'))];
     } catch { /* 身份表读不到就只查当前 scope */ }
   }
-  // 同一个人可能同时有 c2c:<openid> / c2c:<qq号> / wechat:<wxid> 几条历史 scope
+  // 自动召回只合并同一身份的 QQ/显式绑定的小天才 scope；微信原始 scope 仍只在显式检索中。
   const uniq = [...new Set(scopes)].filter(Boolean).slice(0, 6);
   if (uniq.length <= 1) {
     const one = await recall(dataRoot, scope, queryText, cfg);
@@ -520,6 +529,7 @@ export async function onInbound(ctx, next) {
     const qNorm = normText(original);
     const seenHit = new Set();
     const kept = (Array.isArray(hits) ? hits : []).filter((h) => {
+      if (/^\s*\[微信\]/.test(h?.text)) return false;
       const t = normText(h && h.text);
       if (!t) return false;
       if (t === qNorm) return false;
@@ -618,6 +628,7 @@ export async function onInbound(ctx, next) {
 
   // ── ①d 印象 + 熟识度（个人层：跨群统一；稳定模式，保云端缓存）──
   //   特别关心群/私聊：完整卡；普通群：只给「名字 · 等级」极简认人块（不认识的人一个字都不多花）。
+  const profileScope = scope.startsWith('group:') ? scope + '|' + senderIdNow : scope;
   let profileBlock = '';
   if (injectOn(cfg, 'persona')) {
   try {
@@ -628,7 +639,7 @@ export async function onInbound(ctx, next) {
     const profileCfg = { ...(cfg.profile || {}), ...(cfg.bond || {}) };
     // 2026-11-30：personaOnce（默认开）——一个会话里性格/印象只强调一次；
     //   之后内容再变也不重发（新会话/压缩后纪元 +1 自动重置）。
-    const onceKey = 'e' + epochOf(dataRoot) + '|' + scope + '|persona';
+    const onceKey = 'e' + epochOf(dataRoot) + '|' + profileScope + '|persona';
     const personaDone = injectOn(cfg, 'personaOnce') && _personaOnce.has(onceKey);
     if (policy.profile === 'full') {
       profileBlock = familiarityBlockFor(dataRoot, scope, who, profileCfg);
@@ -646,12 +657,12 @@ export async function onInbound(ctx, next) {
       if (profileBlock && personaDone) profileBlock = '';
       else {
         // slow-block：印象卡/性格/成长都是慢变量，内容没变就不再每条重发
-        profileBlock = blockIfChanged(scope, 'profile', profileBlock);
+        profileBlock = blockIfChanged(profileScope, 'profile', profileBlock);
         if (profileBlock) _personaOnce.add(onceKey);
       }
       if (profileBlock) ctx?.logger?.debug?.(`[profile] 已注入完整印象+熟识度 (tier=${tier})`);
     } else if (policy.profile === 'compact') {
-      profileBlock = personaDone ? '' : blockIfChanged(scope, 'profile-compact', compactBlockFor(dataRoot, scope, who, profileCfg));
+      profileBlock = personaDone ? '' : blockIfChanged(profileScope, 'profile-compact', compactBlockFor(dataRoot, scope, who, profileCfg));
       if (profileBlock) _personaOnce.add(onceKey);
       if (profileBlock) ctx?.logger?.debug?.(`[profile] 已注入精简认人块 (tier=${tier})`);
     }
@@ -691,7 +702,7 @@ export async function onInbound(ctx, next) {
       if (hitWord && Date.now() - (Number(meState.ts) || 0) > 30 * 60 * 1000) {
         setChatState(dataRoot, 'mood-echo:' + scope, { ts: Date.now() });
         const hits = await recall(dataRoot, scope, hitWord + ' ' + original.slice(0, 40), cfg);
-        const older = (hits || []).filter((h) => Date.now() - Number(h.ts || 0) > 30 * 60 * 1000);
+        const older = (hits || []).filter((h) => !/^\s*\[微信\]/.test(h?.text) && Date.now() - Number(h.ts || 0) > 30 * 60 * 1000);
         if (older.length) {
           const h = older[0];
           const agoH = Math.floor((Date.now() - Number(h.ts)) / 3600000);
@@ -788,7 +799,10 @@ export async function onInbound(ctx, next) {
   if (dropped.length) {
     for (const p of parts) {
       if (!dropped.includes(p[1])) continue;
-      try { forgetBlock(scope, p[0]); } catch { /* 撤销失败不影响本轮 */ }
+      try {
+        if (p[0] === 'profile') forgetBlock(profileScope, policy.profile === 'compact' ? 'profile-compact' : 'profile');
+        else forgetBlock(scope, p[0]);
+      } catch { /* 撤销失败不影响本轮 */ }
     }
   }
   if (dropped.length) ctx?.logger?.debug?.(`[budget] 注入超 ${INJECT_BUDGET} 字，本轮不带：${dropped.join('、')}`);

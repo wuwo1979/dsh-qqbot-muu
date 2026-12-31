@@ -48,7 +48,11 @@ def run(browser, name, width, height):
             resp = dict(ok=True,stage='opening' if action=='start' else 'asking',sid='ab'*16,
                         say='请用一个例子，介绍你解决问题的过程。',mode={'id':'teacher'},ttsEnabled=False)
             if action=='proceed':
+                resp['answerTurn']='test-turn'
                 resp['question']=dict(index=1,total=5,text=resp['say'],qid='demo')
+        if action=='answer':
+            rows=[dict(question=q,reference='要点'+q,correct=q=='三') for q in '一二三']
+            resp=dict(ok=True,stage='review',review=dict(scored=False,total=3,correct=1,results=rows,questions=rows))
         return route.fulfill(json=resp)
     def snap(label):
         if '--screens' in sys.argv:
@@ -91,6 +95,26 @@ def run(browser, name, width, height):
     p.locator('.startCard').first.evaluate('e=>e.scrollTop=0')
     p.wait_for_timeout(320)
     snap(name)
+    if name=='x21':
+        p.evaluate("""() => {
+          window.streams=[];
+          navigator.mediaDevices.getUserMedia=async c=>{
+            const canvas=document.createElement('canvas');
+            const stream=canvas.captureStream(10);
+            canvas.getContext('2d').fillRect(0,0,80,80);
+            streams.push({c,stream,canvas});
+            return stream;
+          };
+        }""")
+        p.locator('#checkDevice summary').click()
+        for idx, (btn, facing) in enumerate([('Front','user'),('Rear','environment')]):
+            p.locator('#check'+btn).click()
+            p.wait_for_function(f"streams.length=={idx+1} && checkVideo.srcObject===streams[{idx}].stream")
+            assert p.evaluate(f"streams[{idx}].c.video.facingMode.exact") == facing
+            assert p.evaluate(f"streams[{idx}].c.audio===false")
+        p.locator('#checkStop').click()
+        assert p.evaluate("!checkVideo.srcObject && streams.every(s=>s.stream.getTracks()[0].readyState==='ended')")
+        assert not any(k=='frame' or k.startswith('media/') for k,v in calls)
     p.locator('#btnStart').click()
     p.wait_for_selector('#startOverlay',state='hidden')
     assert [v.get('model') for k,v in calls if k=='start']==['fixtureB'], calls
@@ -104,6 +128,22 @@ def run(browser, name, width, height):
     assert 'undefined' not in p.locator('#qchip').inner_text()
     assert p.evaluate("caption.getBoundingClientRect().bottom <= lamps.getBoundingClientRect().top")
     if name=='desktop': snap('call')
+    if name=='x21':
+        p.locator('#answerInput').fill('样例')
+        p.locator('#btnSend').click()
+        p.locator('#drillReveal').wait_for()
+        assert [v.get('answerTurn') for k,v in calls if k=='answer']==['test-turn']
+        for q,action in [('一','Again'),('二','Pass'),('一','Pass')]:
+            assert p.locator('#drillQuestion').text_content()==q
+            assert p.locator('#drillReference').is_hidden()
+            p.locator('#drillReveal').click()
+            assert p.locator('#drillReference').inner_text()=='要点'+q
+            p.locator('#drill'+action).click()
+        assert '已掌握 2 题' in p.locator('#drillTitle').inner_text()
+        assert not errors, errors
+        print('PASS x21 360x676 / reply / retry / mastery')
+        p.close()
+        return
     p.locator('#btnConsole').click()
     assert p.locator('#consolePanel').is_visible()
     p.locator('#tgCam').click()
@@ -120,7 +160,10 @@ def run(browser, name, width, height):
 
 with sync_playwright() as pw:
     exe=next((Path.home()/'AppData/Local/ms-playwright').glob('chromium_headless_shell-*/**/*shell.exe'),None)
+    chrome=Path('C:/Program Files/Google/Chrome/Application/chrome.exe')
+    if not exe and chrome.exists(): exe=chrome
     browser=pw.chromium.launch(executable_path=str(exe) if exe else None)
+    run(browser,'x21',360,676)
     for case in [('desktop',1366,850),('phone',390,844),('compact',900,580),('offline',1120,760)]:
         run(browser,*case)
     browser.close()

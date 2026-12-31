@@ -1,3 +1,5 @@
+import {exclusive,targetKey,sameAccount} from '../douyin-ledger.mjs'
+import {requireOutbound} from '../ha-outbound.mjs'
 // 抖音平台适配 —— 登录走"官方页面 + 二维码 + 手工确认"，不伪造登录、不爆破接口。
 // 写操作说明：旧版只有 a_bogus 的评论写请求会被 ticket-guard 拒绝（403）。现支持运营者从已登录
 // 浏览器导出一次 ticket-guard 材料到运行时 SIGNING_KEY_FILE，本机用短期票据 + HMAC/dtrait 重签；
@@ -5,14 +7,14 @@
 //   1) 给出可以扫的码（官方登录页）与登录状态检测；
 //   2) 把"要上传什么"准备好，交给创作者中心网页上传（一键打开）；
 //   3) 所有写操作都过 pacing 闸门，绝不并发刷。
-import { renameSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
+import { unlinkSync, renameSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import https from 'node:https'
 import http from 'node:http'
 import http2 from 'node:http2'
-import { createHash, createHmac } from 'node:crypto'
+import { randomUUID, createHash, createHmac } from 'node:crypto'
 import { gate, noteRisk, looksLikeRisk, platformState } from './pacing.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -300,24 +302,28 @@ export function saveCookie(root, rawCookie, note = '') {
   const raw = parsed.header
   if (raw.length < 20) return { ok: false, error: '只解析出 ' + raw.length + ' 个字符，Cookie 可能不全（至少要含 sessionid）' }
   const f = COOKIE_FILE(root)
+  const tmp = f+'.tmp-'+randomUUID()
   try {
     mkdirSync(dirname(f), { recursive: true })
-    if (existsSync(f)) {
+    const prior = loadCookie(root)
+    if (existsSync(f) && prior?.raw !== raw) {
       try {
-        writeFileSync(`${f}.bak-${Date.now()}`, readFileSync(f, 'utf8'), 'utf8')
+        writeFileSync(`${f}.bak-${Date.now()}`, readFileSync(f, 'utf8'), {mode:0o600, flag:'wx'})
       } catch {}
     }
     writeFileSync(
-      f,
+      tmp,
       JSON.stringify(
-        { savedAt: Date.now(), note: String(note || ''), format: parsed.format, cookie: raw, pairs: parsed.pairs },
+        { savedAt: Math.max(Date.now(), (prior?.savedAt || 0) + 1), note: String(note || ''), format: parsed.format, cookie: raw, pairs: parsed.pairs },
         null,
         1,
       ),
-      'utf8',
+      {mode:0o600,flag:'wx',flush:true},
     )
+    renameSync(tmp,f)
     return { ok: true, path: f, bytes: raw.length, count: parsed.pairs.length, format: parsed.format, hasSid: parsed.hasSid }
   } catch (e) {
+    try { unlinkSync(tmp) } catch {}
     return { ok: false, error: e.message }
   }
 }
@@ -351,11 +357,12 @@ function headers(cookie) {
  *   ② 失败且环境里有 HTTPS_PROXY 时，手动 CONNECT 隧道再试（宿主可能只能出代理）
  * 返回 { httpStatus, text } 或 throw。
  */
-function proxyTunnel(proxyUrl, targetHost, targetPort, timeoutMs) {
+function proxyTunnel(proxyUrl, targetHost, targetPort, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
     const u = new URL(proxyUrl)
-    const req = http.request({
-      host: u.hostname, port: Number(u.port) || 80, method: 'CONNECT',
+    if (!['http:', 'https:'].includes(u.protocol)) return reject(Error('unsupported proxy'))
+    const req = (u.protocol === 'https:' ? https : http).request({
+      host: u.hostname, port: Number(u.port) || (u.protocol === 'https:' ? 443 : 80), method: 'CONNECT', signal,
       path: targetHost + ':' + targetPort,
       headers: { host: targetHost + ':' + targetPort, 'user-agent': 'node' },
       timeout: timeoutMs,
@@ -370,15 +377,17 @@ function proxyTunnel(proxyUrl, targetHost, targetPort, timeoutMs) {
   })
 }
 
+import { connect as tlsConnect } from 'node:tls'
 import {routedRequest} from './douyin-network.mjs'
-function httpsSend(urlStr, { headers = {}, timeoutMs = 8000, method = 'GET', body = null, socket = null, routeIp = '' } = {}) {
+function httpsSend(urlStr, { headers = {}, timeoutMs = 8000, method = 'GET', body = null, socket = null, signal, routeIp = '' } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr)
     const req = https.request({
       host: u.hostname, port: Number(u.port) || 443, path: u.pathname + u.search, method,
-      headers, timeout: timeoutMs,
+      headers, signal, timeout: timeoutMs,
       ...(routeIp ? {agent:false,servername:u.hostname,rejectUnauthorized:true,lookup:(_,o,cb)=>o.all?cb(null,[{address:routeIp,family:4}]):cb(null,routeIp,4)} : {}),
-      ...(socket ? { socket, agent: false } : {}),
+      // agent:false creates a fresh connection and bypasses the CONNECT socket.
+      ...(socket ? { createConnection: () => tlsConnect({socket, servername:u.hostname, rejectUnauthorized:true}) } : {}),
     }, (res) => {
       let data = ''
       res.setEncoding('utf8')
@@ -402,10 +411,10 @@ export async function netText(urlStr, opts = {}) {
   } catch (e) { lastErr = e }
   if (!['GET','HEAD'].includes(String(opts.method||'GET').toUpperCase())) throw lastErr
   const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy
-  if (proxy && !opts.noProxy) {
+  if (proxy && !opts.noProxy && !opts.signal?.aborted) {
     try {
       const u = new URL(urlStr)
-      const socket = await proxyTunnel(proxy, u.hostname, Number(u.port) || 443, timeoutMs)
+      const socket = await proxyTunnel(proxy, u.hostname, Number(u.port) || 443, timeoutMs, opts.signal)
       return await httpsSend(urlStr, { ...opts, timeoutMs, socket })
     } catch (e) { lastErr = e }
   }
@@ -414,7 +423,7 @@ export async function netText(urlStr, opts = {}) {
 
 export async function profileSelf(cookie, opts = {}) {
   const url = 'https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383'
-  return netText(url, {
+  return (__transport || netText)(url, {
     headers: {
       'user-agent': UA,
       accept: 'application/json, text/plain, */*',
@@ -422,7 +431,7 @@ export async function profileSelf(cookie, opts = {}) {
       referer: 'https://www.douyin.com/',
       cookie,
     },
-    timeoutMs: Number(opts.timeoutMs || 6000),
+    signal: opts.signal, timeoutMs: Number(opts.timeoutMs || 6000),
   })
 }
 
@@ -545,8 +554,32 @@ function readStatusCache(root) {
   try { return JSON.parse(readFileSync(LAST_STATUS_FILE(root), 'utf8')) } catch { return null }
 }
 
-export async function status(root, opts = {}) {
+const checks = new Map()
+export function probeFailureCategory(e) {
+  const code = String(e?.cause?.code || e?.code || '')
+  if (/ENOTFOUND|EAI_AGAIN/.test(code)) return 'dns'
+  if (/CERT|TLS|SSL/.test(code)) return 'tls'
+  if (/TIMEOUT|TIMEDOUT/.test(code)) return 'timeout'
+  if (/代理|proxy/i.test(e?.message || '')) return 'proxy'
+  return 'connection'
+}
+export function probeGeneration(root) {
   const ck = loadCookie(root)
+  return ck ? createHash('sha256').update(ck.savedAt + ':' + ck.raw).digest('hex') : ''
+}
+export async function status(root, opts = {}) {
+  const generation = probeGeneration(root)
+  const old = checks.get(root)
+  if (old?.generation === generation) return old.promise
+  const current = () => generation === probeGeneration(root)
+  const promise = checkProfile(root, opts, loadCookie(root), current).then(result => {
+    if (!current()) return {platform:PLATFORM,ok:true,loggedIn:null,needLogin:false,reason:'superseded',hint:'授权已变化，请刷新'}
+    return {...result, checkedAt:Date.now(),needLogin:result.reason === 'not_logged_in'}
+  }).finally(() => { if (checks.get(root)?.promise === promise) checks.delete(root) })
+  checks.set(root,{generation,promise})
+  return promise
+}
+async function checkProfile(root, opts, ck, current) {
   const st = platformState(root, PLATFORM)
   const base = {
     platform: PLATFORM,
@@ -578,7 +611,7 @@ export async function status(root, opts = {}) {
     let httpStatus = 0
     let text = ''
     let netErr = null
-    const budgetMs = Math.min(Number(opts.budgetMs || 0) || 7000, 8000)
+    const budgetMs = Math.max(1,Math.min(Number(opts.budgetMs || 0) || 7000, 8000))
     const t0 = Date.now()
     const probe = { ...opts, timeoutMs: 6000 }
     for (let i = 0; i < 3; i++) {
@@ -587,15 +620,25 @@ export async function status(root, opts = {}) {
       const attempt = Math.min(6000, Math.max(1500, Math.floor(remain / 3)))
       if (i && remain < 1600) break
       if (i) await new Promise((d) => setTimeout(d, 400 * i))
+      if (!current()) return {}
+      const controller = new AbortController()
+      let timer
       try {
-        ;({ httpStatus, text } = await profileSelf(ck.raw, { ...probe, timeoutMs: attempt }))
+        const timeout = new Promise((_,reject) => {
+          timer = setTimeout(() => {
+            reject(Object.assign(Error('probe timeout'),{code:'ETIMEDOUT'}))
+            controller.abort()
+          }, Math.max(1,budgetMs-(Date.now()-t0)))
+        })
+        ;({ httpStatus, text } = await Promise.race([profileSelf(ck.raw, { ...probe, timeoutMs: attempt, signal:controller.signal }),timeout]))
         netErr = null
         break
       } catch (e) {
         netErr = e
-      }
+      } finally { clearTimeout(timer) }
     }
     if (netErr) throw netErr
+    if (!current()) return {}
     if (httpStatus===401) return {...base,ok:true,loggedIn:false,reason:'not_logged_in',hint:'评论账号自检明确未登录，与创作者页面分开核对'}
     if ([403,412,429].includes(httpStatus) || httpStatus>=500) {
       const failure=classifyHttpFailure(httpStatus,text,'account_check',accountTag(root))
@@ -639,10 +682,10 @@ export async function status(root, opts = {}) {
     }
     return {...base,ok:true,loggedIn:null,reason:code===0?'no-user':'platform_error',hint:'评论账号自检未确认身份，请核对互动读取与实际回执'}
   } catch (e) {
-    const code = (e && e.cause && e.cause.code) || ''
-    const msg = code || ((e && e.message) || '').slice(0, 60)
+    const category = probeFailureCategory(e)
+    const label = {dns:'DNS 解析失败',tls:'TLS 校验失败',timeout:'请求超时',proxy:'代理连接失败',connection:'连接中断'}[category]
     // Never carry a previous account's successful check across a failed probe.
-    return {...base,ok:true,loggedIn:null,reason:'network',hint:'评论账号自检连接失败，保留当前授权，稍后重新检测'}
+    return {...base,ok:true,loggedIn:null,reason:'network',category,hint:'评论账号自检'+label+'，已保留授权。请检查网络后刷新，无需重复保存 Cookie'}
   }
 }
 
@@ -675,8 +718,13 @@ async function msToken() {
 }
 
 let __webid = ''
-function webid() {
-  if (!__webid) { try { __webid = String(ab().getWebid(UA)) } catch {} }
+async function webid() {
+  if (!__webid) {
+    try {
+      const value = await ab().getWebid(UA)
+      if (value) __webid = String(value)
+    } catch { /* 可选请求超时，保留空值供下一轮重试 */ }
+  }
   return __webid
 }
 
@@ -695,7 +743,7 @@ export async function signedGet(root, path, extra, opts = {}) {
     browser_version: '126.0.0.0', browser_online: 'true', engine_name: 'Blink', engine_version: '126.0.0.0',
     os_name: 'Windows', os_version: '10', cpu_core_num: '8', device_memory: '8', platform: 'PC',
     downlink: '10', effective_type: '4g', round_trip_time: '50',
-    webid: webid(), uifid: (ck.map && ck.map.UIFID) || '', msToken: (ck.map && ck.map.msToken) || (await msToken()),
+    webid: await webid(), uifid: (ck.map && ck.map.UIFID) || '', msToken: (ck.map && ck.map.msToken) || (await msToken()),
     ...extra,
   }
   const { searchParams, aBogus } = AB.signParams(params, { url, body: '', userAgent: UA })
@@ -717,6 +765,7 @@ export async function signedGet(root, path, extra, opts = {}) {
 
 /** 带签名的 POST（写操作：发评论）。body 也要参与 a_bogus 计算，UA 必须与请求一致。 */
 export async function signedPost(root, path, body, opts = {}) {
+  requireOutbound(root)
   const AB = ab()
   if (!AB) return { ok: false, reason: 'signer_unavailable', wroteRequest: false, error: '本地签名库没装上（.qqbot-extensions/vendor/abogus）' }
   const ck = loadCookie(root)
@@ -730,7 +779,7 @@ export async function signedPost(root, path, body, opts = {}) {
     browser_version: '126.0.0.0', browser_online: 'true', engine_name: 'Blink', engine_version: '126.0.0.0',
     os_name: 'Windows', os_version: '10', cpu_core_num: '8', device_memory: '8', platform: 'PC',
     downlink: '10', effective_type: '4g', round_trip_time: '50',
-    webid: webid(), uifid: (ck.map && ck.map.UIFID) || '',
+    webid: await webid(), uifid: (ck.map && ck.map.UIFID) || '',
     msToken: (ck.map && ck.map.msToken) || (await msToken()),
   }
   const bodyStr = String(body || '')
@@ -797,6 +846,7 @@ const COMMENT_SIGN_ENV = {
 let __dyWriteAb = null
 let __dyDtrait = null
 async function richCommentPost(root, { ck, awemeId, text, replyId = '', replyToReplyId = '' }) {
+  requireOutbound(root)
   let request
   try {
     const sm = loadSigningMaterial(root)
@@ -888,6 +938,7 @@ function transientPubKey(sm) {
  * 抖音对写接口校验更严，失败时把 status_code/status_msg 原样带回来，别自己编成功。
  */
 export async function publishComment(root, { awemeId, text, replyId = '', replyToReplyId = '' } = {}) {
+  requireOutbound(root)
   const tag = accountTag(root)
   const id = String(awemeId || '').trim()
   if (!/^\d{15,25}$/.test(id)) return makeResult('invalid_input', { stage: 'validate', accountTag: tag, wroteRequest: false, error: '视频 ID 不对：' + id.slice(0, 40) })
@@ -1195,6 +1246,7 @@ export function opsRead(root, { limit = 50 } = {}) {
  * 只读路径（视频详情 / 评论列表）是通的，喜欢就先用它们。
  */
 export async function diggVideo(root, { awemeId, like = true } = {}) {
+  requireOutbound(root)
   const id = String(awemeId || '').trim()
   if (!/^\d{15,25}$/.test(id)) return { ok: false, error: '视频 ID 不对：' + id.slice(0, 40) }
   const st = platformState(root, PLATFORM)
@@ -1270,11 +1322,21 @@ function __repliesRead(root) {
 }
 
 /** 起草一条回复进待审（同一评论重复起草会更新原草稿而不是堆重复）。 */
-export function replyDraft(root, { awemeId, cid, rootId, replyToReplyId, nickname, comment, text, videoUrl, accountKey, accountTag, botId, source } = {}) {
+export function replyDraft(root, args) {
+  try {return exclusive(root,()=>replyDraftLocked(root,args))}
+  catch {return {ok:false,error:'台账忙或不可读，暂停写入'}}
+}
+function replyDraftLocked(root, { awemeId, cid, rootId, replyToReplyId, nickname, comment, text, videoUrl, accountKey, accountTag, botId, source } = {}) {
   const list = __repliesRead(root)
-  const key = String(awemeId || '') + '|' + (cid ? 'cid:'+cid : String(comment || '').slice(0, 60))
-  const prev = list.find((r) => r.key === key && r.status === 'pending')
+  if (replyToReplyId != null && String(replyToReplyId).trim() !== '' && !/^\d{1,30}$/.test(String(replyToReplyId))) return { ok: false, error: '被回复的楼中楼 cid 不正确' }
+  const key = String(awemeId || '') + '|' + (cid ? 'cid:'+(replyToReplyId || cid) : String(comment || '').slice(0, 60))
+  const matches=r=>(cid ? targetKey(r) : r.key)===key && sameAccount(r,accountKey)
+  if(list.some(r=>matches(r) && r.status==='sent'))return {ok:false,error:'已有回复回执'}
+  const prev = list.find((r) => matches(r) && r.status === 'pending')
   if (prev) {
+    if(prev.attemptedAt || !prev.accountKey || prev.accountKey!==accountKey || prev.source!==source ||
+       !(source==='manual-queue'||(source==='auto' && prev.retryLogin===true)))
+      return {ok:false,error:'已预留或待核对，不能改绑'}
     if (text) prev.text = String(text).slice(0, 300)
     if (accountKey) prev.accountKey = String(accountKey)
     if (accountTag) prev.accountTag = String(accountTag)
@@ -1315,20 +1377,45 @@ export function replyDraft(root, { awemeId, cid, rootId, replyToReplyId, nicknam
 
 function saveReplies(root,list) {
   const f=REPLIES_FILE(root), tmp=f+'.'+process.pid+'.tmp'
-  writeFileSync(tmp,list.slice(-1000).map(x=>JSON.stringify(x)).join('\n'))
+  writeFileSync(tmp,list.map(x=>JSON.stringify(x)).join('\n'))
   renameSync(tmp,f)
 }
 
 export function replyList(root, {all=false}={}) {
   const list = __repliesRead(root)
-  return { ok: true, replies: list.slice(all?-1000:-60).reverse(), total: list.length }
+  return { ok: true, replies: (all?list:list.slice(-60)).reverse(), total: list.length }
 }
 
 /** 更新待审回复：改文字 / 标记已发 / 标记可在授权恢复后有限重试。 */
-export function replyUpdate(root, { id, text, status, retryLogin, retryReason, receipt, attempted } = {}) {
+export function replyUpdate(root, args) {
+  try {return exclusive(root,()=>replyUpdateLocked(root,args))}
+  catch {return {ok:false,error:'台账忙或不可读，暂停写入'}}
+}
+function replyUpdateLocked(root, { id, text, status, retryLogin, retryReason, receipt, attempted } = {}) {
   const list = __repliesRead(root)
   const r = list.find((x) => x.id === id)
   if (!r) return { ok: false, error: '找不到这条待审回复' }
+  // 状态机只认得明确转换：pending -> sent（必须带平台回执）或 pending -> unwritten（明确未被平台接受）。
+  // 其他状态字符串（空串、pending、unknown 等）一律拒绝：空串曾能绕过上面的 sent 保护，
+  // 把已发回执改成“无状态”后就能重新起草并二次发送。
+  if (r.status === 'sent' && (status != null || text != null)) return { ok: false, error: '已发回执不可变更' }
+  if (status != null) {
+    const from = String(r.status || '')
+    const to = String(status)
+    if (to === 'sent') {
+      if (from !== 'pending') return { ok: false, error: '只有待发送的预留才能凭回执记为已发' }
+      if (!receipt) return { ok: false, error: '缺少回执' }
+    } else if (to === 'unwritten') {
+      if (from !== 'pending') return { ok: false, error: '只有待发送的预留才能标记为未发出' }
+    } else {
+      return { ok: false, error: '不允许的状态变更' }
+    }
+  }
+  if (text != null) {
+    if (r.attemptedAt) return { ok: false, error: '已尝试发送，禁止编辑' }
+    if (r.status !== 'pending') return { ok: false, error: '只有待发送的草稿可以编辑' }
+  }
+  if (attempted === true && r.status !== 'pending') return { ok: false, error: '只有待发送的草稿可以记录尝试标记' }
   if (retryLogin===true && r.status==='pending') {
     r.retryLogin = true
     if (retryReason) r.retryReason = String(retryReason).slice(0, 40)

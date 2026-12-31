@@ -10,7 +10,7 @@ const records=Array.from({length:12},(_,i)=>({sessionId:'sid'+i,turnActive:false
 const started=[]
 function enqueue(record,text='burst'){
  const agent=record.agent??={followup(m){started.push({id:record.sessionId,text:m.content[0].text})}}
- queueFollowup({agent,record,key:record.sessionId,text,makeMessage:x=>x})
+ queueFollowup({agent,record,key:record.sessionId,text,taskId:'goal-'+record.sessionId,makeMessage:x=>x})
 }
 for (const r of records) enqueue(r)
 try {

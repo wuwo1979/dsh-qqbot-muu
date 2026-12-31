@@ -73,6 +73,23 @@ export function rollFire(job, rand = Math.random) {
     const w = Number.isFinite(Number(job && job.weight)) ? Number(job.weight) : 1;
     return rand() < Math.max(0, Math.min(1, w));
 }
+// Historical chat rows lack an account column. For goal-bound timers record only
+// keyword hits from the live account, never replay another account's chat log.
+export function noteWorkSignal(store,appId,scope,peerId,text,msgId,now=Date.now()) {
+    if (!msgId || !text) return;
+    for (const job of store.list()) {
+        if (!job.enabled || job.kind!=='event' || job.work?.app!==String(appId) ||
+            job.peerId!==peerId || job.scope!==scope || job.cooldownUntil>now ||
+            job.work.lastMessage===msgId) continue;
+        const keys=job.event.keywords.filter(k=>text.includes(k));
+        if(!keys.length) continue;
+        job.work.lastMessage=msgId;
+        const seen=job.work.seen ??= {};
+        for(const k of keys) seen['k:'+k]=now;
+        store.save();
+    }
+}
+
 /**
  * 找出现在该开口的事件任务。
  * @returns {Array<{job:object, hits:string[], samples:string[]}>}
@@ -84,9 +101,7 @@ export function matchEventJobs(store, opts = {}) {
     const jobs = (store.list ? store.list() : []).filter((j) => j && j.enabled && (j.kind === 'event' || j.kind === 'any'));
     if (!jobs.length)
         return [];
-    const db = openDb(dataRoot);
-    if (!db)
-        return [];
+    const db = jobs.some(j=>!j.work) ? openDb(dataRoot) : null;
     const out = [];
     try {
         for (const job of jobs) {
@@ -99,11 +114,14 @@ export function matchEventJobs(store, opts = {}) {
             const withinMs = Math.max(5, Number(ev.withinMin) || 720) * 60_000;
             // 只认「建任务之后」的消息，避免一建就翻旧账；同一条消息也不重复触发
             const since = Math.max(Number(job.createdAt) || 0, now - withinMs, Number(job.lastEventTs) || 0);
-            const rows = recentInbound(db, scopesForJob(job), since);
+            if(job.work && job.work.app!==String(opts.appId)) continue;
+            const rows = job.work
+                ? keywords.map(k=>({ts:job.work.seen?.['k:'+k],text:k})).filter(r=>r.ts>since)
+                : recentInbound(db, scopesForJob(job), since);
             if (!rows.length)
                 continue;
             const joined = rows.map((r) => String(r.text || '')).join('\n');
-            const hits = keywords.filter((k) => joined.includes(k));
+            const hits = job.work ? rows.map(r=>r.text) : keywords.filter((k) => joined.includes(k));
             const matched = ev.match === 'all' ? hits.length === keywords.length : hits.length > 0;
             if (!matched)
                 continue;
@@ -114,7 +132,7 @@ export function matchEventJobs(store, opts = {}) {
         }
     }
     finally {
-        try { db.close?.(); } catch { /* ignore */ }
+        try { db?.close?.(); } catch { /* ignore */ }
     }
     return out;
 }
@@ -125,7 +143,7 @@ export function matchEventJobs(store, opts = {}) {
 export function bumpActivation(store, opts = {}) {
     const now = Number(opts.now) || Date.now();
     const dataRoot = String(opts.dataRoot || '');
-    const jobs = (store.list ? store.list() : []).filter((j) => j && j.enabled && Number(j.weight) < 1);
+    const jobs = (store.list ? store.list() : []).filter((j) => j && !j.work && j.enabled && Number(j.weight) < 1);
     if (!jobs.length)
         return 0;
     const db = openDb(dataRoot);
@@ -147,7 +165,7 @@ export function bumpActivation(store, opts = {}) {
             store.save?.();
     }
     finally {
-        try { db.close?.(); } catch { /* ignore */ }
+        try { db?.close?.(); } catch { /* ignore */ }
     }
     return changed;
 }

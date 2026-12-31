@@ -1,0 +1,21 @@
+{
+  "heartbeatSec": 5,
+  "suspectSec": 15,
+  "confirmSec": 30,
+  "stableSec": 60,
+  "leaseSec": 30,
+  "arbiterUrl": "",
+  "camera": {"enabled":false,"appId":"","privateSenders":[]},
+  "recovery": {
+    "enabled": false,
+    "command": "",
+    "guardianCommand": "",
+    "confirmMs": 30000,
+    "commandTimeoutMs": 120000,
+    "readyTimeoutMs": 90000,
+    "assist": {"enabled": false, "until": "", "port": 18448}
+  },
+  "observers": [
+    {"id":"phone2","label":"第二台备用机","priority":10,"host":"100.64.0.2","enabled":false}
+  ]
+}

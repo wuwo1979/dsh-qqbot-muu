@@ -258,9 +258,10 @@ function backfillChatPerson(h) {
         } catch { /* 查不到就用空昵称跳过 */ }
       }
       if (!nick || looksLikeOpenid(nick)) continue;
-      const platform = s.startsWith('wechat:') ? 'wechat'
+      const platform = (s.startsWith('wechat:') || s.startsWith('wechat-acct:')) ? 'wechat'
         : s.startsWith('douyin:') ? 'douyin'
-          : s.startsWith('group:') ? 'qq-group' : 'qq';
+          : s.startsWith('xtc:') ? 'xtc'
+            : s.startsWith('group:') ? 'qq-group' : 'qq';
       ins.run(s, nick, platform);
     }
   } catch { /* 归类失败不影响主流程 */ }

@@ -66,14 +66,20 @@ function resolveAdb(explicit) {
 // 统一记忆库（2026-11-13）：和 QQ / 微信共用同一份 memory.db，不再各自一套。
 // 渠道之间只允许「近期上下文」不同（recentContext），长期记忆必须是同一个库。
 const QQ_DATA_ROOT = String(process.env.QQBOT_MEMORY_DATA_ROOT || join(REPO_ROOT, 'dshqqbot'))
+const {requireOutbound}=await import(pathToFileURL(join(REPO_ROOT,'dshqqbot','.qqbot-extensions','lib','ha-outbound.mjs')).href)
+
 const MEM_LIB_URL = pathToFileURL(join(REPO_ROOT, 'dshqqbot', '.qqbot-extensions', 'lib', 'memory.mjs')).href
 // 跨渠道台账 + 人物归一（2026-11-13）
 const CHANNEL_LIB_URL = pathToFileURL(join(REPO_ROOT, 'dshqqbot', '.qqbot-extensions', 'lib', 'channel-store.mjs')).href
 const PERSON_LIB_URL = pathToFileURL(join(REPO_ROOT, 'dshqqbot', '.qqbot-extensions', 'lib', 'person-link.mjs')).href
+// 启动即加载 person-link，避免首条消息在 chatLib 懒加载完成前落到旧 c2c: 回落路径。
+const personLinkLib = await import(PERSON_LIB_URL).catch(() => null)
 // 回合后记忆分身（提炼事实/印象卡/心情）——和 QQ 共用同一个实现，否则小天才这边永远没有印象卡
 const AGENT_LIB_URL = pathToFileURL(join(REPO_ROOT, 'dshqqbot', '.qqbot-extensions', 'lib', 'memory-agent.mjs')).href
 const LLM_LIB_URL = pathToFileURL(join(REPO_ROOT, 'dshqqbot', '.qqbot-extensions', 'lib', 'local-llm.mjs')).href
 const VISION_LIB_URL = pathToFileURL(join(REPO_ROOT, 'dshqqbot', '.qqbot-extensions', 'lib', 'vision.mjs')).href
+// 跨渠道统一管理（可选）：不存在时小天才照常运行，只少一份给 QQBot 面板读的目录投影。
+const channelDirectory = await import(pathToFileURL(join(REPO_ROOT, 'dshqqbot', '.qqbot-extensions', 'lib', 'channel-directory.mjs')).href).catch(() => null)
 // 共享：微信 / 小天才 通道都从这里读小蓝人设/预设（单一来源，QQ 改了这边自动跟上）
 const { loadMuuSettings } = await import(pathToFileURL(join(REPO_ROOT, 'qqbot-mod', 'muu-shared.mjs')).href)
 const KIDS_MODE_URL = pathToFileURL(join(REPO_ROOT, 'qqbot-mod', 'kids-mode.mjs')).href
@@ -206,6 +212,11 @@ export class XtcChannel {
     this.childBlock = ''              // 儿童对话须知（异步拉取小朋友人物卡后填充）
     this.KIDS = null
     this._polling = false
+    this._instanceId = randomUUID()
+    this._loadedAt = Date.now()
+    this._dirSnapAt = 0
+    this._peopleCache = []
+    this._stopped = false
     this.status = {
       lastPollAt: null, lastEventAt: null, lastError: null, startedAt: Date.now(), replied: 0,
       bridgeOk: false, lastBridgeAt: null,
@@ -215,6 +226,7 @@ export class XtcChannel {
 
     this._registerSystemPrompt()
     this.ctx.on('session/event', (session, event) => this.handleSessionEvent(session, event))
+    this.ctx.on('dispose', () => this.stop())
     this.start()
   }
 
@@ -244,6 +256,7 @@ export class XtcChannel {
 
   /** 桥接 HTTP 客户端 */
   async http(path, { method = 'GET', body, timeoutMs = 15000 } = {}) {
+    if (String(path).startsWith('/xtc/send')) requireOutbound(QQ_DATA_ROOT)
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(), timeoutMs)
     try {
@@ -392,6 +405,7 @@ export class XtcChannel {
         this._syncBridgePort()
         const r = await this.http('/xtc/inbound/pull', { timeoutMs: 8000 })
         this.status.lastPollAt = Date.now()
+        this.status.bridgeOk = r.ok === true
         this.status.lastError = null
         const msgs = Array.isArray(r.json?.messages) ? r.json.messages : []
         // 入站去重（2026-11-13 修订）：先去重会丢素材，用户口径是「只有时间戳+来源+用户
@@ -437,7 +451,7 @@ export class XtcChannel {
         // 桥未起/网络问题：仅记日志，不刷屏
         this.status.lastError = e?.message ?? String(e)
         this.pushLog(`拉取小天才入站失败：${e?.message ?? e}`)
-      } finally { this._polling = false }
+      } finally { this._polling = false; void this.saveDirectorySnapshot().catch(() => {}) }
     }
     this._timer = setInterval(tick, Math.max(1000, Number(this.cfg.pollIntervalMs || 3000)))
     this._startHeal()
@@ -851,13 +865,18 @@ export class XtcChannel {
     } catch { return String(xtcId) }
   }
 
-  /** 记忆 scope：优先按人归一（微信/QQ/腕表同一人 → 同一 scope） */
+  /** 记忆 scope：平台命名空间；只有人工/显式 qqId 绑定同人时才与 QQ 共用规范 scope */
   memScopeOf(xtcId) {
+    const id = String(xtcId || '').trim()
     try {
-      const reg = this._chatLib?.pl || null
-      if (reg?.scopeFor) return reg.scopeFor(QQ_DATA_ROOT, 'xtc', String(xtcId))
+      const reg = this._chatLib?.pl || personLinkLib
+      if (reg?.scopeFor) {
+        const sc = reg.scopeFor(QQ_DATA_ROOT, 'xtc', id)
+        if (sc) return sc
+      }
     } catch { /* ignore */ }
-    return `c2c:${String(xtcId)}`
+    // 回落也必须是 XTC 平台命名空间，绝不返回裸 c2c:<数字>（会与 QQ 同数字联系人串读）
+    return `xtc:c2c:${id}`
   }
 
   /**
@@ -873,33 +892,47 @@ export class XtcChannel {
       const peersFile = join(QQ_DATA_ROOT, '.qqbot', 'xtc-peers.json')
       // peers 文件丢了也别整个停摆：下面会用库里的 src='xtc' 兜底推断是谁。
       const peers = existsSync(peersFile) ? (JSON.parse(readFileSync(peersFile, 'utf8')) || {}) : {}
-      let ids = Object.keys(peers)
+      const idSet = new Set(Object.keys(peers).filter((id) => /^\d{4,}$/.test(String(id))))
       const dbFile = join(QQ_DATA_ROOT, '.qqbot', 'memory.db')
       if (!existsSync(dbFile)) return
       const { DatabaseSync } = await import('node:sqlite')
       const db = new DatabaseSync(dbFile, { readOnly: true })
-      if (!ids.length) {
-        ids = db.prepare("select distinct scope from chat where src = 'xtc' and scope like 'c2c:%'").all()
-          .map((r) => String(r.scope || '').slice(4)).filter(Boolean)
+      if (!idSet.size) {
+        // peers 文件丢了：只能从 XTC 自己写的台账行反推，且 scope 必须是受限形状
+        for (const r of db.prepare("select distinct scope, sender_id from chat where coalesce(src,'') like 'xtc%' and (scope like 'xtc:c2c:%' or scope like 'c2c:%')").all()) {
+          const sc = String(r.scope || '')
+          if (sc.startsWith('xtc:c2c:')) { const id = sc.slice('xtc:c2c:'.length); if (id) idSet.add(id) }
+          else {
+            const tail = sc.slice(4), sid = String(r.sender_id || '')
+            if (sid && sid !== tail && /^\d{4,}$/.test(sid)) idSet.add(sid)
+            else if (/^\d{4,}$/.test(tail)) idSet.add(tail)
+          }
+        }
       }
-      if (!ids.length) { try { db.close() } catch { /* ignore */ } return }
+      if (!idSet.size) { try { db.close() } catch { /* ignore */ } return }
+      const ids = [...idSet]
       const since = Date.now() - Math.max(3600000, Number(opts.lookbackMs || this.cfg.catchupLookbackMs || 24 * 3600 * 1000))
       for (const id of ids) {
-        const scope = `c2c:${id}`
-        const lastIn = Number(db.prepare("select max(ts) t from chat where scope = ? and dir = 'in' and coalesce(src,'') like 'xtc%'").get(scope)?.t || 0)
-        const lastOut = Number(db.prepare("select max(ts) t from chat where scope = ? and dir = 'out'").get(scope)?.t || 0)
+        const scope = this.memScopeOf(id)
+        const legacy = `c2c:${id}`
+        const scopes = [...new Set([scope, legacy].filter(Boolean))]
+        const ph = scopes.map(() => '?').join(',')
+        // 补回只认 XTC 自己写的行：旧 c2c:<数字> 里可能同时有 QQ 记录，严禁裸 scope 混读
+        const X = "coalesce(src,'') like 'xtc%'"
+        const lastIn = Number(db.prepare(`select max(ts) t from chat where scope in (${ph}) and dir = 'in' and ${X}`).get(...scopes)?.t || 0)
+        const lastOut = Number(db.prepare(`select max(ts) t from chat where scope in (${ph}) and dir = 'out' and ${X}`).get(...scopes)?.t || 0)
         if (!lastIn || lastIn <= lastOut || lastIn < since) continue
-        const rows = db.prepare("select text, ts from chat where scope = ? and dir = 'in' and coalesce(src,'') like 'xtc%' and ts > ? order by ts asc").all(scope, Math.max(lastOut, since))
+        const rows = db.prepare(`select text, ts from chat where scope in (${ph}) and dir = 'in' and ${X} and ts > ? order by ts asc`).all(...scopes, Math.max(lastOut, since))
           .filter((r) => !isJunkText(r.text) && !isSystemText(r.text))
         if (!rows.length) continue
         // ★ 2026-11-18: 同一段积压只补一次（发不出去也不能每 3 分钟刷一轮）
         const marks = this._catchupMarks()
-        if (Number(marks[scope] || 0) >= lastIn) continue
+        if (Math.max(Number(marks[scope] || 0), Number(marks[legacy] || 0)) >= lastIn) continue
         const lines = rows.slice(-6).map((r) => '- ' + String(r.text || '').replace(/\s+/g, ' ').slice(0, 120)).join('\n')
         const note = `[补回] 你刚才不在，${peers[id] || '对方'} 发了这些：\n${lines}
 
 接着回一句就好：别解释自己刚才在忙、别说“刚看到”，也别复述上面的话。`
-        this.pushLog(`小天才积压补回：${id} 共 ${rows.length} 条`)
+        this.pushLog(`小天才积压补回：${id} 共 ${rows.length} 条（scope=${scope}）`)
         await this.processInbound(id, note)
         this._catchupMarks(lastIn, scope)
       }
@@ -927,7 +960,15 @@ export class XtcChannel {
     // 否则同一句话会被记两遍（ts 不同、指纹不同，去重挡不住）。
     let recallBlock = ''
     try {
-      const hits = await mem.recall(QQ_DATA_ROOT, scope, String(text).slice(0, 200))
+      let hits = await mem.recall(QQ_DATA_ROOT, scope, String(text).slice(0, 200))
+      // 未迁移旧库兼容：只读旧 c2c:<id> 里 src=xtc* 的行（QQ 同 scope 的行绝不读）。
+      if ((!Array.isArray(hits) || !hits.length) && typeof mem.queryChat === 'function') {
+        try {
+          const legacyRows = (mem.queryChat(QQ_DATA_ROOT, `c2c:${xtcId}`, { limit: 20 }) || [])
+            .filter((r) => /^xtc/i.test(String(r.src || '')) && String(r.text || '').trim())
+          if (legacyRows.length) hits = legacyRows.slice(-4).map((r) => ({ text: r.text, src: r.src }))
+        } catch { /* 旧的只读兼容失败不影响新 scope */ }
+      }
       if (Array.isArray(hits) && hits.length) {
         const lines = hits.slice(0, 4).map((h) => `- ${String(h.text || h.content || '').replace(/\s+/g, ' ').slice(0, 120)}`)
         recallBlock = `[记忆]\n${lines.join('\n')}\n[/记忆]\n\n`
@@ -1105,10 +1146,12 @@ export class XtcChannel {
       const scope = this.memScopeOf(id)
       let scopes = [scope]
       try { if (cl?.pl?.aliasesFor) scopes = cl.pl.aliasesFor(QQ_DATA_ROOT, scope) || scopes } catch { /* ignore */ }
+      // 兼容未迁移旧行：旧 c2c:<id> 只取 src=xtc*；显式绑定后的共享 canonical scope 也只展示 XTC 来源行
+      const allScopes = [...new Set([...scopes, `c2c:${id}`])]
       const out = []
-      for (const sc of scopes) {
+      for (const sc of allScopes) {
         const rows = lib && lib.queryChat ? lib.queryChat(QQ_DATA_ROOT, sc, { limit }) : []
-        for (const r of rows) out.push(r)
+        for (const r of rows) if (/^xtc/i.test(String(r.src || ''))) out.push(r)
       }
       out.sort((a, b) => Number(a.ts) - Number(b.ts))
       const clean = out.filter((r) => !/^\*+$/.test(String(r.text || '').trim()))
@@ -1118,6 +1161,67 @@ export class XtcChannel {
         who: r.dir === 'out' ? '我' : (r.sender || '小朋友'),
       }))
     } catch { return [] }
+  }
+
+  /** 本渠道账号维度：小天才只经本机桥接入，一个桥即一个账号上下文。 */
+  accountInfo() {
+    return { id: 'xtc-bridge', label: '小天才 · 本机桥' }
+  }
+
+  /** 给 QQBot 统一管理的只读投影。联系人 = peers ∪ 儿童手表人物卡；不包含任何 QQ/微信对象。 */
+  directorySnapshot() {
+    const peers = this._peers()
+    const map = new Map()
+    for (const [rawId, name] of Object.entries(peers)) {
+      if (/^\d{4,}$/.test(String(rawId))) map.set(String(rawId), { rawId: String(rawId), name: String(name || ''), relation: '', facts: [] })
+    }
+    for (const p of this._peopleCache || []) {
+      const id = String(p?.xtcId || '')
+      if (!/^\d{4,}$/.test(id)) continue
+      const cur = map.get(id) || { rawId: id, name: '', relation: '', facts: [] }
+      cur.name = String(p.name || cur.name)
+      cur.relation = String(p.relation || cur.relation)
+      cur.facts = (Array.isArray(p.facts) ? p.facts : []).slice(-20).map((x) => String(x || '').slice(0, 160)).filter(Boolean)
+      map.set(id, cur)
+    }
+    const acct = this.accountInfo()
+    return {
+      plugin: 'dsh-xtc-muu', instanceId: this._instanceId, loadedAt: this._loadedAt,
+      state: this._stopped ? 'stopped' : (this.linkFresh() ? 'ready' : 'unavailable'),
+      account: acct,
+      capabilities: { completeGroupList: false, groupListReason: '小天才为一对一儿童聊天通道，无群聊；联系人来自本机桥的 peers/人物卡' },
+      contacts: [...map.values()], groups: [],
+    }
+  }
+
+  async saveDirectorySnapshot(force = false) {
+    if (!channelDirectory?.writeSnapshot || this._dirSnapBusy) return
+    const now = Date.now()
+    if (!force && now - (this._dirSnapAt || 0) < 10_000) return
+    this._dirSnapBusy = true
+    try {
+      this._dirSnapAt = now
+      if (now - (this._peopleAt || 0) > 60000) {
+        const r = await this.http('/xtc/people', { timeoutMs: 5000 }).catch(() => null)
+        if (Array.isArray(r?.json?.people)) { this._peopleCache = r.json.people; this._peopleAt = Date.now() }
+      }
+      channelDirectory.writeSnapshot(QQ_DATA_ROOT, 'xtc', this.directorySnapshot())
+    } catch { /* 仅管理投影 */ }
+    finally { this._dirSnapBusy = false }
+  }
+
+  /** 卸载/重载必须清掉本实例的原始定时器，不能留下旧监听器继续轮询/推送。 */
+  stop() {
+    if (this._stopped) return
+    this._stopped = true
+    for (const k of ['_timer', '_catchupTimer', '_healTimer', '_notifTimer']) {
+      try { if (this[k]) clearInterval(this[k]) } catch { /* ignore */ }
+      this[k] = null
+    }
+    try {
+      if (channelDirectory?.writeSnapshot) channelDirectory.writeSnapshot(QQ_DATA_ROOT, 'xtc', this.directorySnapshot())
+    } catch { /* ignore */ }
+    this.pushLog('小天才通道已停止（定时器已释放）')
   }
 
   statusView() {
@@ -1249,6 +1353,36 @@ function registerRoutes(ctx, channel, attempt = 0) {
     })
   })
 
+  // 浮窗统一聊天页读取小天才会话历史：只走小天才桥/统一台账，不经过 QQ 聊天接口。
+  reg('/api/xtc-muu/history', async (req, res) => {
+    try {
+      const u = new URL(String(req.url || ''), 'http://localhost')
+      const convId = String(u.searchParams.get('convId') || '').trim()
+      if (!convId) return writeJson(res, 400, { ok: false, error: 'convId required' })
+      const limit = Math.max(1, Math.min(200, Number(u.searchParams.get('limit')) || 80))
+      let list = []
+      try {
+        const m = await channel.http(`/xtc/messages?convId=${encodeURIComponent(convId)}&limit=${limit}`, { timeoutMs: 8000 })
+        if (m.ok && Array.isArray(m.json?.messages)) list = m.json.messages
+      } catch { /* 桥不可达时尝试本地台账 */ }
+      // 桥返回的是全量列表时按目标过滤；旧桥忽略 convId 参数。
+      const tagged = list.some((x) => x && (x.convId || x.to || x.xtcId || x.peerId))
+      if (tagged) list = list.filter((x) => String(x.convId || x.to || x.xtcId || x.peerId || '') === convId)
+      if (!list.length) {
+        const peers = Object.keys(channel._peers?.() || {})
+        if (!convId || !peers.length || peers[0] === convId) list = await channel.recentFromDb(limit)
+      }
+      const messages = list.slice(-limit).map((x) => ({
+        ...x,
+        t: Number(x.at || x.t || x.ts || 0),
+        who: x.dir === 'out' ? '我' : (x.sender || '小朋友'),
+      }))
+      return writeJson(res, 200, { ok: true, convId, messages, count: messages.length })
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: String(e?.message ?? e), messages: [] })
+    }
+  })
+
   // 手动触发积压补回（2026-11-13）：运维/面板想立刻补一次时用
   reg('/api/xtc-muu/catchup', async (req, res) => {
     if (String(req.method).toUpperCase() !== 'POST') return writeJson(res, 405, { ok: false, error: 'POST only' })
@@ -1280,6 +1414,7 @@ export function apply(ctx, config) {
   safe('xtcMuu 服务', () => ctx.provide('xtcMuu', {
     status: () => channel.statusView(),
     send: (xtcId, text) => channel.sendTo(xtcId, text),
+    directorySnapshot: () => channel.directorySnapshot(),
   }))
 
   safe('xtc_persona_note 工具', () => ctx.tools.register({

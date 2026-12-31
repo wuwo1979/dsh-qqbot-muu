@@ -14,7 +14,9 @@ function readAutoRecallFromDiskMw(cfg) {
         return undefined;
     }
 }
-import { readFileSync } from 'node:fs';
+import {handleCamera} from '../features/ha-camera.js';
+import {persistAccepted} from '../features/ha-inbox.js';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { findSettingsFile } from '../shared/settings-io.js';
@@ -25,7 +27,7 @@ import { buildCommandList } from '../commands/index.js';
 import { attachmentProcessor } from '../middleware/attachment.js';
 import { mediaHistoryBuffer } from '../middleware/media-history.js';
 import { prefetchQuoteImages } from '../transport/quote-images.js';
-import { stickerCapture } from '../middleware/sticker-capture.js';
+import { stickerCapture, disposeStickerCapture } from '../middleware/sticker-capture.js';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.js';
 import { loadExtensionCommands } from '../features/extension-store.js';
 import { registerExtCommandReloader, registerExtInboundReloader } from '../features/ext-reload.js';
@@ -39,10 +41,24 @@ import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
 import { createInboundDedupeMiddleware } from '../features/inbound-dedupe.js';
 import { resourceReply } from '../features/resource-chat.js';
+import { bindMaintainers, workCommand } from '../features/work-goals.js';
 import { isOwnEcho } from '../features/self-echo.js';
+/** 每个 manager 一份卸载清理表（入站去重落盘、表情包后台队列等）。 */
+const setupCleanups = new WeakMap();
+export async function disposeSetupMiddlewares(manager) {
+    const list = setupCleanups.get(manager);
+    if (!list) return;
+    setupCleanups.delete(manager);
+    for (const fn of list.reverse()) {
+        try { await fn(); } catch { /* 单项清理失败不影响其它 */ }
+    }
+}
 export async function setupMiddlewares(bot, config, manager, logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
 pluginCtx) {
+    const cleanups = [];
+    setupCleanups.set(manager, cleanups);
+    const registerDispose = (fn) => { if (typeof fn === 'function') cleanups.push(fn); };
     // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。
     //   面板的启停开关要立即生效就得调 manager.reloadAllChannelTools()，
     //   但 settings-host 是旁路桥、拿不到 manager；这里手里就有，登记一下最省事。
@@ -51,8 +67,15 @@ pluginCtx) {
     try {
         const g = globalThis;
         g.__qqbotReloaders ||= new Map();
-        const dr = manager.dataRoot || '';
-        g.__qqbotReloaders.set(dr, () => manager.reloadAllChannelTools());
+        const dr = String(manager.dataRoot || '');
+        const prev = g.__qqbotReloaders.get(dr);
+        const arr = (Array.isArray(prev) ? prev : (typeof prev === 'function' ? [prev] : []))
+            .filter((fn) => fn?.__qqbotManager !== manager);
+        // 多 Bot 可能共用同一 dataRoot：每个实例都要登记自己的 reloader，不能后注册的把前者覆盖掉。
+        const fn = () => manager.reloadAllChannelTools();
+        fn.__qqbotManager = manager;
+        if (!arr.includes(fn)) arr.push(fn);
+        g.__qqbotReloaders.set(dr, arr);
     }
     catch { /* 挂不上不影响主流程 */ }
     // 0. 用户扩展命令(P4.1): 加载插件包外扩展目录的命令, 并入下方 cmdList/slash,
@@ -143,7 +166,7 @@ pluginCtx) {
     //   反过来把它们当自己的回声。这里只按本实例 pushSent 拿到的 messageId 精确过滤；
     //   其他机器人仍放行，并在上下文里标成「其他机器人:…」。
     bot.use(async (ctx, next) => {
-        if (isOwnEcho(ctx.message)) {
+        if (isOwnEcho(ctx.message, String(config.appId ?? ''))) {
             ctx.stop('own-echo');
             return;
         }
@@ -157,8 +180,10 @@ pluginCtx) {
     try {
         bot.use(createInboundDedupeMiddleware({
             dataRoot: dataRootOf(config),
+            appId: String(config.appId ?? ''),
             ttlSec: Number(config.runtime?.inboundDedupeTtlSec ?? 600),
             logger,
+            registerDispose,
         }));
     }
     catch (err) {
@@ -169,6 +194,16 @@ pluginCtx) {
     //    群聊只放行「特别关心群」(priority)，复用 group-tiers.json（人格体系同源，零额外配置）。
     //    旧版两个洞一并堵上：① 默认 open；② 空白名单回落 ['*']（allowlist 形同虚设）。
     const dataRoot = dataRootOf(config);
+    // 离线接管/主副机模式：先把平台真实投递的入站消息落盘（正文、发送人、昵称、附件摘要、群@标记），
+    // 再进入访问控制/评分/是否需要回复的判断。"保存历史"与"是否回复"是两件事，普通群聊和无需回复的消息也不能丢。
+    if(process.env.QQBOT_HA_INBOX==='1'||existsSync(join(dataRoot,'.qqbot','ha-state.json'))){
+        bot.use(async (ctx,next) => {
+            try {persistAccepted(dataRoot,config.appId,ctx.message);}
+            catch {logger.warn('协同入站存储失败，请检查磁盘与数据库，不能确认该条已归档');}
+            return next();
+        });
+    }
+    await bindMaintainers(config,dataRoot);
     for (const [label, kind, mode, allow] of [
         ['C2C(私聊)', 'c2c', config.access.c2cMode, config.access.c2cAllow],
         ['群聊', 'group', config.access.groupMode, config.access.groupAllow],
@@ -188,8 +223,16 @@ pluginCtx) {
     // 保留准入后的原始身份和正文，扩展改写、引用、聚合文本不能变成配置指令。
     const resourceInputs = new WeakMap();
     bot.use(async (ctx,next) => {
-        const {kind,content,senderId,senderIsBot,attachments} = ctx.message;
-        resourceInputs.set(ctx,{kind,content,senderId,senderIsBot,attachments});
+        const {kind,content,senderId,senderIsBot,attachments,groupOpenid,messageId} = ctx.message;
+        resourceInputs.set(ctx,{kind,content,senderId,senderIsBot,attachments,groupOpenid,messageId});
+        // Private role commands must not enter memory or local-answer extensions.
+        if(kind==='c2c' && !['silent','nothink'].includes(config.outboundMode)) {
+            const reply=workCommand(join(dataRoot,'.qqbot'),config,ctx.message,false);
+            if(reply) { ctx.stop('work-admin'); await ctx.bot.sendText(ctx.replyTarget,reply); return; }
+        }
+        // 交还排空期间只冻结新受理：消息已可靠落盘供主机追平，不启动新模型回合也不回复。
+        if(existsSync(join(dataRoot,'.qqbot','ha-admission-freeze.json'))){ctx.stop('ha-admission-frozen');return;}
+        if(!['silent','nothink'].includes(config.outboundMode)&&await handleCamera(ctx,config,dataRoot,logger))return;
         return next();
     });
     // 3.9. 引用消息解析（记录每条消息 + 解析被引用原文）
@@ -318,6 +361,7 @@ pluginCtx) {
     }));
     // 4.5. 表情包自动收藏（P0）：群图片 → 本地图库（fire-and-forget，不阻塞主链）
     bot.use(stickerCapture(config, logger));
+    registerDispose(() => disposeStickerCapture(config));
     // 4.6. 表情包闸门活性计数（P1）：记录所有群消息时间戳 → RingBuffer，供"热闹才发"判定。
     //     ⚠️ 必须在 mentionGate(第5步) 之前：未@消息被门控截断也照样计数。
     //     多账号: 每实例传自己 dataDir(各号各闸门状态)。
@@ -403,7 +447,9 @@ pluginCtx) {
         const original = resourceInputs.get(ctx);
         if (!original || (original.kind === 'group' && !mentioned && !original.content?.trim().startsWith('/')))
             return next();
-        const reply = resourceReply(config,original,mentioned);
+        const reply = (original.kind==='group' && config.outboundMode!=='silent' && config.outboundMode!=='nothink'
+            ? workCommand(join(dataRoot,'.qqbot'),config,original,mentioned) : undefined)
+            ?? resourceReply(config,original,mentioned);
         if (!reply) return next();
         ctx.stop('resource-chat');
         await ctx.bot.sendText(ctx.replyTarget,reply);

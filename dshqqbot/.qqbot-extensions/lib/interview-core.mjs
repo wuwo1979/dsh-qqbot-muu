@@ -20,6 +20,16 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
 import { chat, loadConfig as loadLlmConfig, status as llmStatus } from './local-llm.mjs';
+import { availableParallelism, totalmem } from 'node:os';
+
+// Reuse the bot's live budget when hosted. A standalone studio can also run on its own.
+const guard = await import('../../../dist/features/resource-budget.js').catch(()=>null);
+const studioLoad = globalThis[Symbol.for('qqbot.interview.load.v1')] ??= {answers:new Set(),models:0};
+export function modelSlotAvailable(limits,load,inUse) {
+  if(load.waiting || load.pending) return false;
+  const turns=Math.max(1,limits.turns);
+  return inUse < (limits.small?1:2) && load.active+inUse<turns;
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));            // {dataRoot}/.qqbot-extensions/lib
 const EXT_DIR = dirname(HERE);                                    // {dataRoot}/.qqbot-extensions
@@ -1062,6 +1072,7 @@ export function publicState(s, extra = {}) {
   return {
     ok: true,
     sid: s.sid,
+    answerTurn: s.answerTurn || '',
     stage: s.stage,
     question: (s.stage === 'asking' || s.stage === 'followup') ? q : null,
     say,
@@ -1167,9 +1178,17 @@ function noteModelCall(s, promptChars, completionChars, ok, usage) {
 /** 让模型说一句短话；失败 / 超时 / 超字数 → null（由调用方换模板句）。 */
 async function modelLine(dataRoot, s, { system, user, maxTokens, charLimit, kind }) {
   const cfg = s.cfg || {};
+  const limits=guard?.budget || {small:availableParallelism()<=2 || totalmem()<=2.5*2**30,turns:1};
+  const load=guard?.loadState() || {active:0};
+  if (!modelSlotAvailable(limits,load,studioLoad.models)) {
+    s.metrics ??= {};
+    s.metrics.templateByLoad=(s.metrics.templateByLoad||0)+1;
+    return null;
+  }
   const promptChars = str(system).length + str(user).length;
   const llmCfg = loadLlmConfig(str(dataRoot) || s.dataRoot);
   let r = null;
+  studioLoad.models++;
   try {
     r = await chat({
       messages: [
@@ -1183,6 +1202,7 @@ async function modelLine(dataRoot, s, { system, user, maxTokens, charLimit, kind
       temperature: 0.6,
     });
   } catch { r = null; }
+  finally { studioLoad.models--; }
   const text = r && r.ok ? str(r.text) : '';
   const oneLine = text.replace(/[\r\n]+/g, ' ').replace(/^["'“”「」]+|["'“”「」]+$/g, '').trim();
   const over = oneLine.length > clamp(num(charLimit, 40), 8, 200);
@@ -1375,6 +1395,7 @@ export function createSession(dataRoot, opts = {}) {
 
 // ── 进入下一题 ──────────────────────────────────────────────────────────
 function beginQuestion(dataRoot, s) {
+  s.answerTurn=randomBytes(10).toString('hex');
   const q = s.queue[s.qi];
   if (!q) return buildReview(dataRoot, s);
   s.stage = 'asking';
@@ -1404,6 +1425,7 @@ function beginQuestion(dataRoot, s) {
 }
 
 export function proceed(dataRoot, sid) {
+  if (studioLoad.answers.has(memKey(dataRoot,sid))) throw new Error('回答正在处理，请稍后再切题');
   const s = loadSession(dataRoot, sid);
   if (!s) throw new Error('会话不存在');
   if (s.stage === 'opening') {
@@ -1659,10 +1681,19 @@ function stripTranscript(review) {
 }
 
 export async function submitAnswer(dataRoot, sid, text, opts = {}) {
+  const key=memKey(dataRoot,sid);
+  if(studioLoad.answers.has(key)) throw new Error('本题回答正在处理，请勿重复提交');
+  studioLoad.answers.add(key);
+  try { return await acceptAnswer(dataRoot,sid,text,opts); }
+  finally { studioLoad.answers.delete(key); }
+}
+async function acceptAnswer(dataRoot,sid,text,opts) {
   const s = loadSession(dataRoot, sid);
   if (!s) throw new Error('会话不存在');
+  if (opts.answerTurn && opts.answerTurn!==s.answerTurn) throw new Error('题目已更新，请刷新并继续上次通话');
   if (s.stage !== 'asking' && s.stage !== 'followup') throw new Error('当前不是答题阶段');
   pushHistory(s);
+  s.answerTurn=randomBytes(10).toString('hex');
 
   const q = s.queue[s.qi];
   const a = s.answers[s.qi] || (s.answers[s.qi] = {
@@ -2080,14 +2111,17 @@ export function reviewToMessage(dataRoot, sid) {
 
 // ── 回退 / 结束 / 查询 ──────────────────────────────────────────────────
 export function stepBack(dataRoot, sid) {
+  if (studioLoad.answers.has(memKey(dataRoot,sid))) throw new Error('回答正在处理，请稍后再退回');
   const s = loadSession(dataRoot, sid);
   if (!s) throw new Error('会话不存在');
   if (!popHistory(s)) return publicState(s, { warning: '已经回到最初，不能再退' });
+  s.answerTurn=randomBytes(10).toString('hex');
   saveSession(dataRoot, s);
   return publicState(s, { say: lastInterviewerSay(s) });
 }
 
 export function endSession(dataRoot, sid, opts = {}) {
+  if (studioLoad.answers.has(memKey(dataRoot,sid))) throw new Error('回答正在处理，请稍后再结束');
   const s = loadSession(dataRoot, sid);
   if (!s) throw new Error('会话不存在');
   // 归属校验：会话记了主人，就只有主人能收。共享数据根下另一个账号拿同一个 sid

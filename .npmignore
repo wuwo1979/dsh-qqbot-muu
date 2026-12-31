@@ -44,6 +44,8 @@ dshqqbot/botplay-events.json
 dshqqbot/schedule-state.json
 dshqqbot/tts-failures.log
 secrets/
+# 打包机本地仓库指针（含绝对路径；只在开发者本机由 sync-plugin-copies 写入）
+config/repo-root.json
 
 # 人格 / 世界书：仓库与包里只留 *.example.json
 **/worldbook.json

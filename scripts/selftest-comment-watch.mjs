@@ -26,7 +26,7 @@ try {
   assert.equal(cw.repliedStore(root)['bili:1:102'].kind,'shadowed')
   const sent=[]
   const feed=['1','2','3','4','5'].map(cid=>({cid,awemeId:'1234567890123456789',text:'同文',at:now}))
-  const mock={interactFeed:async()=>({ok:true,rows:[{...feed[0],cid:''},...feed,feed[1]]}),
+  const mock={loadCookie:()=>({raw:'fixture'}),accountIdentityOf:()=>({known:true,key:'fixture-A',tag:'A'}),interactFeed:async()=>({ok:true,rows:[{...feed[0],cid:''},...feed,feed[1]]}),
     publishComment:async(_,r)=>{sent.push(r.replyId);return {ok:true,cid:r.replyId==='2'?'':'cid'}}}
   const load=()=>({enabled:true,douyinPatrol:{enabled:true,auto:true,autoAck:true,maxNew:3}})
   const opt={load,cw:{douyinPatrol:(root,o)=>cw.douyinPatrol(root,{...o,generate,api:mock})}}
@@ -40,6 +40,8 @@ try {
   mock.publishComment=async()=>({ok:false,needLogin:true})
   assert.equal((await cycle(root,'douyin',opt)).state,'login_required')
   mock.publishComment=async()=>({ok:true,cid:'received'})
+  assert.equal((await cycle(root,'douyin',opt)).sent,0,'失效会话不得重发')
+  mock.loadCookie=()=>({raw:'fixture-renewed'})
   assert.equal((await cycle(root,'douyin',opt)).sent,1)
   assert.equal((await cycle(root,'douyin',opt)).sent,0)
   assert.equal(dy.replyList(root).replies.find(x=>x.cid==='99').receipt,'received')
