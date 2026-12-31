@@ -2,10 +2,10 @@
  "schema": "qqbot.version-manifest.v1",
  "packageName": "dsh-qqbot-muu",
  "version": "0.1.41",
- "buildId": "a4422ee00cabae26",
+ "buildId": "346321e8e4a6e5f4",
  "components": {
   "settings": "20083878112ed3c1",
-  "core": "7b0b384be2ef7e2c",
+  "core": "c701ba6e3fb62e57",
   "client": "f8b5e9106e5a7dea",
   "extensions": "1df31de32dae1cdf",
   "commentHook": "f45af0f2b2939be1"
@@ -143,7 +143,7 @@
   "dist/gateway/data-root.js": "b4c76384e2425551910e07b7602d69b322aad855fe12ed4867f65fd25008eeb6",
   "dist/gateway/debounce.js": "e961a4439335373ae6ca04ed4d82aed0eb5ae580f7530e6f5cbbfd8a8658263e",
   "dist/gateway/index.js": "eb5b19acf225d7e7a2f4c96397b85279158114001b679649072fc122573b52f6",
-  "dist/gateway/middleware-setup.js": "be3c75cc6962448672044db99410467bd771fe02f98ecc7da9cee8f9cdf4b5b4",
+  "dist/gateway/middleware-setup.js": "e9c504d558454a01b7baac59221393bf5a36cab22bb10757a58417966d69805c",
   "dist/index.js": "963fec15b9c7668d1cca60d5528ae94fda2535051f08f526fe8288ce697a1bd8",
   "dist/middleware/attachment.js": "77f175d46cf954a5741b4516498891bceba0e69021c05939810deacb017ed935",
   "dist/middleware/media-history.js": "d499b6b6dfba7e842220c2d58df7d23cdb9f96256c21da0ed35e45232681f2ae",
@@ -417,5 +417,5 @@
   "extensions": 215
  },
  "generatedBy": "scripts/build-version-manifest.mjs",
- "generatedAt": "2026-12-31T05:59:13.183Z"
+ "generatedAt": "2026-12-31T06:31:59.829Z"
 }

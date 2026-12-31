@@ -70,10 +70,11 @@ pluginCtx) {
         if (b && !b.__qqBoundaryOutboundWrapped) {
             const outRoot = dataRootOf(config); const outAccount = String(config.appId ?? '');
             const methods = ['sendText', 'sendTextWithKeyboard', 'sendMarkdown', 'sendWakeup', 'sendMedia', 'sendImage', 'sendVideo', 'sendVoice', 'sendFile', 'sendProactiveMessage'];
+            const wrappedMethods = [];
             for (const name of methods) {
                 if (typeof b[name] !== 'function') continue;
                 const original = b[name];
-                b[name] = async function (...args) {
+                const wrapped = async function (...args) {
                     try {
                         const t0 = args[0]?.target ?? args[0];
                         const scope = String(t0?.scope || '');
@@ -96,8 +97,16 @@ pluginCtx) {
                     } catch { try { logger?.warn?.('[message-boundary] 出站校验异常，保守拦截'); } catch {} return false; }
                     return original.apply(this, args);
                 };
+                b[name] = wrapped;
+                wrappedMethods.push({ name, original, wrapped });
             }
             try { Object.defineProperty(b, '__qqBoundaryOutboundWrapped', { value: true, configurable: true }); } catch { b.__qqBoundaryOutboundWrapped = true; }
+            registerDispose(() => {
+                for (const item of wrappedMethods) {
+                    if (b[item.name] === item.wrapped) b[item.name] = item.original;
+                }
+                try { delete b.__qqBoundaryOutboundWrapped; } catch {}
+            });
         }
     } catch (e) { try { logger?.warn?.('出站闸门安装失败：' + String(e?.message || e)); } catch {} }
     // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。

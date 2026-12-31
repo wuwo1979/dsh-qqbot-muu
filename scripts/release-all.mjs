@@ -33,11 +33,11 @@ const TMP = process.env.TMP || process.env.TEMP || tmpdir()
 const REPO = 'wuwo1979/dsh-qqbot-muu'
 const FORK = 'wuwo1979/awesome-dsh-plugin'
 const UPSTREAM = 'awesome-dsh-plugin/awesome-dsh-plugin'
-const MARKET_BRANCH = 'release/dsh-qqbot-muu-v' + JSON.parse(readFileSync('package.json','utf8')).version
+let MARKET_BRANCH = 'release/dsh-qqbot-muu-v' + JSON.parse(readFileSync('package.json','utf8')).version
 let NPM_PENDING = ''
 let STAGE_ID = ''
 let MARKET_PR_USED = 0
-const MARKET_PR = 0   // 0 = 每次新开 PR；>0 表示复用该 PR 号
+const MARKET_PR = 28442   // 0 = 每次新开 PR；>0 表示复用该 PR 号（沿用其 head 分支，避免重复申请）
 const MARKET_FILE = 'data/plugins/wuwo1979__dsh-qqbot-muu.yml'
 const LOCAL_MARKET = 'submission/data/plugins/wuwo1979__dsh-qqbot-muu.yml'
 
@@ -251,15 +251,15 @@ async function api(path, init = {}) {
  * 但发布验收只看「PR 是 open」——于是出现「脚本说全过、市场 PR 其实合不进去」。
  * 按版本建分支。重试遇到完全一致的条目时复用，禁止强推覆盖已有分支。
  */
-async function rebuildMarketBranch(ymlText) {
+async function rebuildMarketBranch(ymlText, allowForce = false) {
   const existing = await api(`/repos/${FORK}/git/ref/heads/${MARKET_BRANCH}`)
   if (existing.ok) {
     const head = existing.j.object.sha
     const file = await api(`/repos/${FORK}/contents/${MARKET_FILE}?ref=${head}`)
     if (file.ok && Buffer.from(file.j.content,'base64').equals(Buffer.from(ymlText))) return head
-    throw new Error('同版本市场分支内容不同，停止覆盖')
+    if (!allowForce) throw new Error('同版本市场分支内容不同，停止覆盖')
   }
-  if (existing.status !== 404) throw new Error('无法核对市场分支')
+  else if (existing.status !== 404) throw new Error('无法核对市场分支')
   const baseRef = await api(`/repos/${UPSTREAM}/git/ref/heads/main`)
   if (!baseRef.ok) throw new Error(`读不到 upstream main（HTTP ${baseRef.status}）`)
   const baseSha = baseRef.j.object.sha
@@ -289,7 +289,7 @@ async function rebuildMarketBranch(ymlText) {
   if (!commit.ok) throw new Error(`建 commit 失败（HTTP ${commit.status}）`)
   const ref = await api(`/repos/${FORK}/git/refs/heads/${MARKET_BRANCH}`, {
     method: 'PATCH',
-    body: JSON.stringify({ sha: commit.j.sha, force: false }),
+    body: JSON.stringify({ sha: commit.j.sha, force: !!allowForce }),
   })
   if (!ref.ok) {
     const created = await api(`/repos/${FORK}/git/refs`, {
@@ -616,9 +616,22 @@ const ymlVersion = (/releases\/download\/v([0-9.]+)\//.exec(localYml) || [])[1] 
 if (ymlVersion && ymlVersion !== VERSION) die(`市场条目 tarball 指向 v${ymlVersion}，与 ${VERSION} 不一致`, '先改 submission/ 下的条目再发布')
 if (DRY) ok('（dry-run）将同步市场条目')
 else {
+  // 复用仍开放的旧 PR 时，必须更新该 PR 自己的 head 分支（不能只 PATCH 标题，否则 PR 内容仍是上一版）。
+  let reuse = 0
+  if (MARKET_PR) {
+    const pr = await api(`/repos/${UPSTREAM}/pulls/${MARKET_PR}`)
+    if (pr.ok && pr.j?.state === 'open') {
+      if (pr.j?.head?.repo?.full_name === FORK && pr.j?.head?.ref) {
+        MARKET_BRANCH = pr.j.head.ref
+        reuse = MARKET_PR
+      } else {
+        warn(`市场 PR #${MARKET_PR} 的 head 不在可更新 fork 上，改为新建 PR`)
+      }
+    }
+  }
   try {
-    const branchSha = await rebuildMarketBranch(localYml)
-    ok(`市场条目已重建到 upstream main：${branchSha.slice(0, 8)}`)
+    const branchSha = await rebuildMarketBranch(localYml, !!reuse)
+    ok(`市场条目已重建到 upstream main（${MARKET_BRANCH} → ${branchSha.slice(0, 8)}）`)
   } catch (e) {
     die('同步市场条目失败', e instanceof Error ? e.message : String(e))
   }
@@ -630,11 +643,6 @@ else {
 - Release：https://github.com/${REPO}/releases/tag/${TAG}
 - 变更：详见仓库 [CHANGELOG.md](https://github.com/${REPO}/blob/${TAG}/CHANGELOG.md)`
   // 复用还是新开：旧 PR 已合并/关闭时必须新开，否则 PATCH 会 422
-  let reuse = 0
-  if (MARKET_PR) {
-    const pr = await api(`/repos/${UPSTREAM}/pulls/${MARKET_PR}`)
-    if (pr.ok && pr.j?.state === 'open') reuse = MARKET_PR
-  }
   if (reuse) {
     await api(`/repos/${UPSTREAM}/pulls/${reuse}`, {
       method: 'PATCH',
