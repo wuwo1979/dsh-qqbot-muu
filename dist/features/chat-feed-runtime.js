@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { feedReply } from './chat-feed.js'
 import { checkOutboundBoundary } from './message-boundary.js'
 import { assertCanSend } from './ha-authority.js'
+import { recordFeedContext, invalidateFeedContext } from './chat-feed-context.js'
 
 export const CHAT_FEED_SCHEMA = 1
 export const DEFAULT_FEED_COOLDOWN_MS = 10_000
@@ -127,7 +128,13 @@ export function createChatFeedMiddleware({ dataRoot, account, config = {}, logge
         ? { kind: 'group', groupOpenid: String(m.groupOpenid || ''), senderId: String(m.senderId || ''), proactive: false }
         : { kind: 'c2c', senderId: String(m.senderId || ''), proactive: false }
       const outbound = checkOutboundBoundary({ dataRoot, account: acct, target, now: now() })
-      if (!outbound.allowed) { if (looksLikeFeed(m.content)) { ctx.stop('chat-feed:outbound-denied'); return } return next() }
+      if (!outbound.allowed) {
+        if (looksLikeFeed(m.content)) {
+          invalidateFeedContext({ dataRoot, account: acct, kind: m.kind, peer: m.kind === 'group' ? String(m.groupOpenid || '') : String(m.senderId || ''), senderId: String(m.senderId || ''), reason: 'outbound-denied' })
+          ctx.stop('chat-feed:outbound-denied'); return
+        }
+        return next()
+      }
       const r = feedReply({ enabled: true, allowed: true, live: true, original: true, senderIsBot: false, kind: m.kind, messageId: String(m.messageId), text: m.content, mentionedBot, publicReplyAllowed: outbound.allowed })
       if (!r) return next()
       try { assertCanSend({ dataRoot, node: process.env.DSH_HA_NODE || 'pc', deployment: process.env.DSH_HA_DEPLOYMENT, appId: acct, now: now() }) }
@@ -167,6 +174,8 @@ export function createChatFeedMiddleware({ dataRoot, account, config = {}, logge
       finishFeedDelivery({ dataRoot, key: claim.key, status: 'sent', receipt: receiptId, now: now() })
       cooldown.set(ck, t)
       try { ctx.state.chatFeed = { type: r.type, item: r.item, sent: true, receipt: receiptId, at: t } } catch {}
+      // 仅真实回执确认后保存轻量承接线索（同账号/会话/发送者，两轮或 5 分钟失效）
+      recordFeedContext({ dataRoot, account: acct, kind: m.kind, peer, senderId: String(m.senderId || ''), type: r.type, item: r.item, now: t })
       ctx.stop('chat-feed')
     } catch (e) {
       try { logger?.warn?.('chat-feed middleware error: ' + String(e?.message || e)) } catch {}

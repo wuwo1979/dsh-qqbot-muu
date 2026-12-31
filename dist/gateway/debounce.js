@@ -1,6 +1,8 @@
 import { workIntent } from '../features/work-intent.js';
 import { stripInjectedBlocks as plainWorkText } from '../features/msg-history.js';
-import {budget,prepFull,releaseTurn} from '../features/resource-budget.js';
+import {budget,prepFull,releaseTurn,cancelActiveTurn} from '../features/resource-budget.js';
+import { isChangeOfMind, isRecallCue, shouldRestrainGroupReply } from '../features/conversation-control.js';
+import { invalidateFeedContext } from '../features/chat-feed-context.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dataRootOf } from './data-root.js';
 import { handleInbound, compactQueuedMessage } from '../transport/inbound.js';
@@ -538,6 +540,29 @@ function clearTimer(w) {
                         ? pendingQueueSize(busyRec.queuedFollowupKey) > 0
                         // 老标记没有 key（插件热重载前的状态）：按忙处理一轮，队列自己会把它清掉
                         : true);
+                // 用户连续补充中改变主意/撤回：只取消同一请求者的在途旧回合，不误伤群内其他成员的任务。
+                // 旧回合结束后窗口里的“等等/算了改成…”再按正常单飞链派发，避免旧任务和新任务都执行。
+                if (busyRec?.turnActive && pre.some(e => isChangeOfMind(e.msg?.content) || isRecallCue(e.msg?.content))) {
+                    const lastCue = [...pre].reverse().find(e => isChangeOfMind(e.msg?.content) || isRecallCue(e.msg?.content));
+                    const cueSender = String(lastCue?.msg?.senderId ?? '');
+                    const rt = busyRec.replyTarget || {};
+                    const owners = [rt.requester, rt.senderId, ...(Array.isArray(rt.originals) ? rt.originals.map(o => o?.requester ?? o?.senderId) : [])]
+                        .map(x => String(x ?? '')).filter(Boolean);
+                    if (cueSender && owners.includes(cueSender)) {
+                        try {
+                            const lease = cancelActiveTurn(busyRec, logger);
+                            if (!lease && typeof busyRec.agent?.cancel === 'function') busyRec.agent.cancel({ kind: 'user' }, { keepInbox: true });
+                        } catch { /* 取消失败保留原回合，不强制释放许可 */ }
+                        try {
+                            invalidateFeedContext({
+                                dataRoot: dataRootOf(config), account: String(config.appId ?? ''),
+                                kind: fKind === 'group' ? 'group' : 'c2c', peer: recPeer,
+                                senderId: cueSender, reason: 'user-change-mind',
+                            });
+                        } catch { /* ignore */ }
+                        logger.info(`[debounce] 同请求者改主意/撤回 → 已请求取消在途旧回合 key=${key}`);
+                    }
+                }
                 if (busyRec?.turnActive || queuePending) {
                     // ★★ 插话模式(2026-10-07 主人定, 设置项 behavior.debounce.busySendMode) ——
                     //   排队(默认/现状) vs 插话。插话 = 消息**照样先聚合**(静默秒数/条数上限都不变),
@@ -601,6 +626,13 @@ function clearTimer(w) {
                     w.busySince = undefined; // 回合已结束 → 复位计时
                 }
             }
+        }
+        if (fKind === 'group' && !hasMention && !hasForceWake && pre.every(e => shouldRestrainGroupReply({ text: e.msg?.content, mentioned: false, publicAutoReply: true, senderIsBot: e.msg?.senderIsBot === true }).restrain)) {
+            // 群聊未指向机器人且仅为表情/短确认/结束语：不占用模型和群冷却，安静收起窗口。
+            clearTimer(w);
+            if (windows.get(key) === w) windows.delete(key);
+            dbg(`flush 群聊克制收起(纯表情/短确认/结束语) key=${key} n=${pre.length}`);
+            return;
         }
         if (fKind === 'group' && !hasMention && !hasForceWake) {
             // 群普通消息: 距上次普通派发不足 freeIntervalSec → 冷却中, 窗口保留继续攒

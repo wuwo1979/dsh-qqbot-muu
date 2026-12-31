@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, chmodSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { invalidateAllFeedContexts } from './chat-feed-context.js'
 
 export const BOUNDARY_SCHEMA = 1
 export const DEFAULT_RETENTION_DAYS = 7
@@ -108,6 +109,8 @@ export function saveBoundaryRules(dataRoot, doc) {
   }
   const check = loadBoundaryRules(dataRoot)
   if (!check.ok) throw Error('保存后规则不可读：' + check.error)
+  // 规则保存后，此前投喂留下的承接线索立即失效；下一次使用前重新按当前边界检查。
+  try { invalidateAllFeedContexts(dataRoot) } catch { /* ignore */ }
   return check
 }
 function loadBoundaryRulesFromObject(raw) {

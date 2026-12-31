@@ -468,7 +468,7 @@ export async function onInbound(ctx, next) {
   const dataRoot = dataRootOf(cfg);
   _lastRoot = dataRoot;               // 供 blockIfChanged 把"已发过什么"落到 chat_meta
   installRotationHook(ctx);           // P1-4：订阅会话轮换/压缩，轮换时账本纪元 +1（只装一次）
-  const original = stripMemoryBlock(ctx.text);
+  const original = stripMemoryBlock(ctx.text).replace(/\[(?:用户更正|投喂线索|本轮表达)\][\s\S]*?\[\/\1\]/g, '').trim();
   if (!original) return next();
 
   // ── ⓪a 顺手把聊天台账补进 SQLite（幂等、增量；给记忆分身和运维查）──

@@ -171,7 +171,7 @@ function plainText(s) {
 export function recallBlocksOf(s) {
   const raw = String(s || '');
   const out = [];
-  for (const tag of ['记忆', '设定', '印象', '关系', '状态', '看见', '旧识']) {
+  for (const tag of ['记忆', '设定', '印象', '关系', '状态', '看见', '旧识', '用户更正', '投喂线索', '本轮表达']) {
     const m = raw.match(new RegExp('\\[' + tag + '\\]([\\s\\S]*?)\\[\\/' + tag + '\\]'));
     if (m && m[1].trim()) {
       const body = m[1].trim().replace(/\n+/g, '\n· ');

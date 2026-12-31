@@ -146,4 +146,32 @@ export function scanMsgContent(dataRoot, peerKey, q = {}) {
     }
     return out;
 }
+/** 撤回后让引用台账与内存缓存失效：按 message_id 或 peerKey+msgIdx 移除，返回移除条数。 */
+export function forgetMsgContent(dataRoot, { messageId = '', peerKey = '', msgIdx = '' } = {}) {
+    if (!dataRoot || (!messageId && !(peerKey && msgIdx)))
+        return 0;
+    try {
+        const file = fileOf(dataRoot);
+        const { index, list } = load(dataRoot);
+        const dropKeys = new Set();
+        for (const [k, v] of index) {
+            if (messageId && String(v?.m ?? '') === String(messageId))
+                dropKeys.add(k);
+            if (peerKey && msgIdx && k === indexKey(peerKey, msgIdx))
+                dropKeys.add(k);
+        }
+        if (!dropKeys.size)
+            return 0;
+        for (const k of dropKeys)
+            index.delete(k);
+        const keep = list.filter((r) => !(messageId && String(r?.m ?? '') === String(messageId))
+            && !(peerKey && msgIdx && r?.p === peerKey && r?.i === msgIdx));
+        writeFileSync(file, keep.map((r) => JSON.stringify(r)).join(NL) + (keep.length ? NL : ''), 'utf8');
+        cache.set(file, { key: 'dirty', index, lines: keep.length, list: keep });
+        return dropKeys.size;
+    }
+    catch {
+        return 0;
+    }
+}
 //# sourceMappingURL=msg-content-cache.js.map

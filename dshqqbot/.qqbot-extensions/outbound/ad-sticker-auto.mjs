@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { loadIndex, pathOfItem, haystackOf, lexicalScore } from '../lib/sticker-resolve.mjs';
 import { embedTexts, loadRetrieval, modelTagOf } from '../lib/embedder.mjs';
 import { facetFilterMatch, shortTagline } from '../lib/sticker-schema.mjs';
+import { loadExpressionPolicy } from '../../../dist/features/expression-policy.js';
 
 export const name = 'sticker-auto';
 
@@ -250,6 +251,16 @@ export async function onOutbound(ctx, next) {
     const root = dataRootOf(ctx);
     const opt = loadOptions(root);
     if (!opt.enabled) return next();
+    try {
+      const t = ctx?.target || {};
+      const kind = (t.scope === 'group' || t.kind === 'group') ? 'group' : 'c2c';
+      const peer = String(t.peerId ?? t.targetId ?? t.groupOpenid ?? t.id ?? '');
+      const policy = peer ? loadExpressionPolicy({ dataRoot: root, account: String(t.appId ?? process.env.QQBOT_APP_ID ?? ''), kind, peer }) : null;
+      if (policy && (policy.suppressSticker || policy.noBabyTalk)) {
+        appendLog(root, { result: 'skip', why: 'expression-policy', scope: ctx?.target?.scope || '' });
+        return next();
+      }
+    } catch { /* 策略读取失败不阻止原有流程 */ }
     const scope = loadScope(root);
     if (!targetAllowed(scope, ctx.target || {})) return next();
 

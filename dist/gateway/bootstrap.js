@@ -149,6 +149,8 @@ function assertPrivateMediaTarget(localPath, target, config) {
         throw new Error('私密图像/数据只允许主人或特别关心的人查看');
 }
 import { ensureSingleInstance } from '../../scripts/dsh-instance-guard.mjs';
+import { runStartupMaintenance } from '../features/maintenance.js';
+import { handlePlatformRecall } from '../features/recall-control.js';
 // [qqbot-mod] bot-status —— bot ws 在线状态**事件驱动落盘**（2026-10-31 主人反馈"🟢 QQ 在线无效"）：
 // ready/resumed/error/start-failed 每次都写 {dataRoot}/.qqbot/bot-status.json，
 // 浮窗扩展页与桌宠 /pet 页读这份文件，替代扫日志猜状态（旧法会把几天前的 ready 当在线）。
@@ -340,6 +342,11 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     catch { /* ignore */ }
     // 实例标识(settingsNs), 全 bootstrap 共用: 注册表按 ns 隔离(B类修复 2026-09-11)
     const myNs = config.settingsNs?.trim() || 'im-qqbot';
+    // 长期运行维护：只清理插件自有 .qqbot/*.tmp（24h）并轮转已知插件日志；不碰用户附件/历史/数据库。
+    try {
+        const _m = runStartupMaintenance(dataRootOf(config));
+        if (_m.removedTemp || _m.rotated) logger.info(`[maintenance] 启动回收 temp=${_m.removedTemp} rotated=${_m.rotated}`);
+    } catch { /* 维护失败不影响启动 */ }
     // ★★ 0.1.6 首装补丁（只缺省才写 + 只补缺失文件，绝不覆盖用户改动）★★
     //   为什么放在这里：settings 服务此时可用，且早于 bot 连接 —— 扩展必须在网关起链之前就位，
     //   否则新装用户第一条消息就落在"没有扩展"的链上（分句/卡片/记忆都没有）。
@@ -971,7 +978,13 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     //  · GROUP_ADD_ROBOT: intent GROUP_AND_C2C_EVENT(1<<25, SDK FULL_INTENTS 基础订阅即收)。
     // 同一 bot 仅一个群管理实例; 事件带 group_openid, 天然按群路由。
     bot.on('rawEvent', (rawCtx) => {
-        const et = rawCtx.eventType;
+        const et = String(rawCtx?.eventType ?? '');
+        if (/MESSAGE_DELETE|MSG_DELETE|RECALL/i.test(et)) {
+            void Promise.resolve(handlePlatformRecall({ data: rawCtx?.data, config, dataRoot: dataRootOf(config), logger, manager })).catch((err) => {
+                logger.warn(`[recall] 事件处理异常: ${err instanceof Error ? err.message : String(err)}`);
+            });
+            return;
+        }
         if (et === 'GROUP_JOIN_REQUEST') {
             logger.info(`[group-join] rawEvent GROUP_JOIN_REQUEST 到达`);
             void handleGroupJoinRequestEvent(rawCtx.data, { sender, config, logger, manager }).catch((err) => {

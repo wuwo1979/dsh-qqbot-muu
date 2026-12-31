@@ -529,6 +529,7 @@ const SUITES = [
   { file: 'selftest-selfupdate-sync.mjs',      group: 'core',    note: 'B 段更新/同步的假绿陷阱：checked=0 报同步、实体直装被当残留、扩展依赖热更' },
   { file: 'selftest-outbound-turnlimit.mjs',   group: 'core',    note: 'v21 出站行为测试：关闭轮换不暗中换档；非溢出错误（取消/重试/413/限流）不换；真溢出有界恢复一次' },
   { file: 'selftest-module-gate.mjs',          group: 'core',    note: '模块清单层级（真实 dataRoot 下也要能找到），层数少一层会变成 registry-missing 保守拒绝' },
+  { file: 'selftest-conversation-and-maintenance.mjs', group: 'core', note: 'v0.1.42：改主意/撤回/群克制/自然语言纠正/投喂承接/本轮表达/维护回收与SQLite健康' },
 ]
 
 function selftest(argv) {

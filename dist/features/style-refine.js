@@ -38,6 +38,7 @@ const SENTENCE_RE = /([。！？!?；;…\n]+)/;
 
 /** 会话级口癖状态：sessionKey -> { lastAt, variant } */
 const catchphraseState = new Map();
+const CATCHPHRASE_STATE_MAX = 2000;
 
 function clampInt(value, fallback, min, max) {
     const n = Number(value);
@@ -417,6 +418,13 @@ export function applyCatchphrase(text, { sessionKey, config, now, rng } = {}) {
         if (!appendToLastProse(parts, suffix))
             return no;
         catchphraseState.set(key, { lastAt: nowMs, variant });
+        if (catchphraseState.size > CATCHPHRASE_STATE_MAX) {
+            while (catchphraseState.size > CATCHPHRASE_STATE_MAX) {
+                const first = catchphraseState.keys().next();
+                if (first.done) break;
+                catchphraseState.delete(first.value);
+            }
+        }
         return {
             text: parts.map((part) => part.text).join(''),
             hits: [{ kind: 'catchphrase', variant, at: nowMs }],

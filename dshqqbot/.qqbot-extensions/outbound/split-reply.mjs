@@ -21,6 +21,17 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { repoRoot } from '../lib/repo-root.mjs'
+import { loadExpressionPolicy } from '../../../dist/features/expression-policy.js'
+
+function activePolicy(ctx) {
+  try {
+    const t = ctx?.target || {};
+    const kind = (t.scope === 'group' || t.kind === 'group') ? 'group' : 'c2c';
+    const peer = String(t.peerId ?? t.targetId ?? t.groupOpenid ?? t.id ?? '');
+    if (!peer) return null;
+    return loadExpressionPolicy({ dataRoot: dataRootOf(), account: String(t.appId ?? process.env.QQBOT_APP_ID ?? ''), kind, peer });
+  } catch { return null; }
+}
 
 export const name = 'split-reply';
 
@@ -142,6 +153,8 @@ export async function onOutbound(ctx, next) {
 
     const cfg = loadCfg(dataRootOf());
     if (cfg.enabled === false) return next();
+    const policy = activePolicy(ctx);
+    if (policy && (policy.brief || policy.noBabyTalk || policy.endConversation || policy.noNewTopic)) return next();
     const len = text.trim().length;
     if (len < num(cfg.minLen, 12) || len > num(cfg.maxLen, 80)) return next();
     if (Math.random() >= num(cfg.prob, 0.4)) return next();
