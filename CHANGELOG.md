@@ -4,12 +4,13 @@
 
 - 对话控制：识别“等等/算了改成…”改主意与“撤回刚才那条”等撤回线索；同请求者改主意时只请求取消该请求者的在途旧回合，旧回合结束后再派发后续请求，避免旧任务与新任务都执行；显式“取消目标 #编号”命令不误判。
 - 群聊克制：未 @ 机器人且仅为纯表情/短确认/结束语时安静收起窗口，不占用模型与群冷却；群设置禁止公开自动回复继续优先。
-- 自然语言纠正：明确纠正称呼（别叫我 X/以后叫我 Y）、事实更新（换工作等）、已解决事项、避免话题与减少主动联系，按部署数据根+账号+稳定发送者 ID 隔离持久化，并作为高优先级“用户更正”块注入上下文，旧印象不得覆盖最新明确纠正。
-- 投喂连续互动：真实发送回执确认后记录轻量承接线索（同账号/会话/发送者，接下来两轮或 5 分钟先到先失效）；不发模型、不建养成系统；撤回或规则保存立即失效；无回执不写入。
-- 本轮表达策略：从用户当前消息推断简短、低落时不配搞笑贴图、正式任务不卖萌、准备结束时不开新话题，持久化 90 秒；入站模型提示与出站 `split-reply` / `ad-sticker-auto` 共同遵循。
+- 自然语言纠正：明确纠正称呼（别叫我 X/以后叫我 Y）、事实更新（换工作等）、已解决事项、避免话题与减少主动联系，按部署数据根+账号+稳定发送者 ID 隔离持久化，并作为高优先级“用户更正”块注入上下文，旧印象不得覆盖最新明确纠正；区分本轮生效、持久化成功与失败，写盘失败不冒充已长期记住；最终稿复核禁用称呼，主动联系边界检查实际拦下减少联系用户，支持恢复称呼与主动联系偏好。
+- 投喂连续互动：真实发送回执确认后记录轻量承接线索（同账号/会话/发送者，接下来两轮或 5 分钟先到先失效）；不发模型、不建养成系统；撤回或规则保存立即失效；无回执不写入。短期承接线索使用进程内有界缓存，不再逐消息读写 JSON。
+- 本轮表达策略：从用户当前消息推断简短、低落时不配搞笑贴图、正式任务不卖萌、准备结束时不开新话题；按渠道/账号/会话/发送者绑定到当前消息回合，出站 `split-reply` / `ad-sticker-auto` 按请求者精确读取，不再成为跨成员共享或逐消息落盘的群状态。
 - 撤回与平台限制：引用台账新增按 messageId 失效；新增平台撤回事件处理入口，取消匹配的在途回复并清理投喂线索。官方 QQ SDK 目前未声明消息撤回/删除 GatewayEvent，收不到事件时无法确认平台撤回，此项为明确限制。
-- 维护负担：新增有界口癖状态缓存（2000 上限）、日志轮转（2MB 保留 1 份）、仅清理插件自有 `.qqbot/*.tmp`（24 小时）的启动维护与 SQLite `quick_check` 辅助；不触碰用户附件、聊天历史、长期记忆或数据库正文。
-- 回归：新增 `scripts/selftest-conversation-and-maintenance.mjs` 并加入 core 分组；受影响回归 `selftest-chat-feed-runtime-stage6`、`selftest-chat-feed`、`selftest-message-boundary-stage4`、`selftest-style-refine`、`selftest-outbound-scope`、`selftest-outbound-turnlimit` 均通过。
+- 维护负担：新增有界口癖状态缓存（2000 上限）、日志轮转（2MB 保留 1 份）、仅清理插件自有 `.qqbot/*.tmp`（24 小时）的启动维护与 SQLite 只读 `quick_check`；网关启动及每 6 小时维护周期复用宿主定时器或回退定时器执行，不触碰用户附件、聊天历史、长期记忆或数据库正文。
+- 历史功能接线：长期记忆召回接入隔离过滤；GIF 动态表情接入多帧视觉与明确静态降级；隔离消息本地规则初筛后接入仅本机地址的独立模型复核与维护者私密提醒；用户更正写入与周期任务复用 `cordis-plugin-timer` / `@deepseek-ai/dsh-atomic-write` 宿主能力。
+- 回归：新增 `scripts/selftest-conversation-and-maintenance.mjs`、`scripts/selftest-message-boundary-stage4.mjs` 更新并加入 `scripts/selftest-work-goals.mjs` 到 core 分组；修复 work-goals 测试把自动纠正回合误期望为等待手工 flush 的过期夹具，16 项目标执行账本回归全部通过；受影响回归 `selftest-chat-feed-runtime-stage6`、`selftest-chat-feed`、`selftest-message-boundary-stage4`、`selftest-style-refine`、`selftest-outbound-scope`、`selftest-outbound-turnlimit` 均通过。
 
 ## 0.1.41
 

@@ -1,7 +1,7 @@
 url: https://github.com/wuwo1979/dsh-qqbot-muu
 name: wuwo1979/dsh-qqbot-muu
 category: identity
-tarball: https://github.com/wuwo1979/dsh-qqbot-muu/releases/download/v0.1.41/dsh-qqbot-muu-0.1.41.tgz
+tarball: https://github.com/wuwo1979/dsh-qqbot-muu/releases/download/v0.1.42/dsh-qqbot-muu-0.1.42.tgz
 icon: https://raw.githubusercontent.com/wuwo1979/dsh-qqbot-muu/main/assets/icon.png
 description:
   en: 'QQ companion for DSH with shared memory, configurable chat interactions, group member filters and a local review inbox. Virtual feeding is off by default.'

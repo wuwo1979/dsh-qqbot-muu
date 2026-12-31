@@ -530,6 +530,7 @@ const SUITES = [
   { file: 'selftest-outbound-turnlimit.mjs',   group: 'core',    note: 'v21 出站行为测试：关闭轮换不暗中换档；非溢出错误（取消/重试/413/限流）不换；真溢出有界恢复一次' },
   { file: 'selftest-module-gate.mjs',          group: 'core',    note: '模块清单层级（真实 dataRoot 下也要能找到），层数少一层会变成 registry-missing 保守拒绝' },
   { file: 'selftest-conversation-and-maintenance.mjs', group: 'core', note: 'v0.1.42：改主意/撤回/群克制/自然语言纠正/投喂承接/本轮表达/维护回收与SQLite健康' },
+  { file: 'selftest-work-goals.mjs', group: 'core', note: '目标执行账本：自动纠正一次/工具回执/权限撤销/取消与恢复/维护者确认与账号会话隔离' },
 ]
 
 function selftest(argv) {

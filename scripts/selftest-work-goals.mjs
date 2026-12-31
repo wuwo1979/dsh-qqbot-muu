@@ -53,6 +53,11 @@ const ledger=()=>{
 }
 const get=id=>ledger().find(g=>g.id===id)
 const target=(id='x',scope='group',targetId=peer)=>({msgId:id,scope,targetId})
+const waitFor=async(fn,timeout=1500)=>{
+    const until=Date.now()+timeout
+    while(Date.now()<until){try{if(fn())return true}catch{}await sleep(15)}
+    return !!fn()
+}
 const store=getScheduleStore(dir)
 test.after(()=>{out.dispose();store.flush();resetQueuedFollowups();rmSync(root,{recursive:true,force:true})})
 
@@ -92,11 +97,14 @@ test('真实入站到出站：读取隔离日志，工具返回后只交付一�
     assert.equal(calls.length,count)
 })
 test('口头承诺只纠正一次，没有回执不能报完成',async()=>{
+    const before=calls.length
     await put('帮我查一下新版本')
     const id=group()[workKey].id
     say('稍后我会处理');await end()
-    assert.equal(get(id).state,'pending')
+    // 回合结束会立即驱动已排队的纠正回合；旧夹具手工 flush 前就停在 pending 的假设已过期。
+    assert.equal(await waitFor(()=>calls.length===before+2 && get(id).state==='running'),true,'应在首轮后自动发起一次纠正回合')
     await flushQueuedFollowup(group().sessionId)
+    assert.equal(calls.length,before+2,'纠正是首轮后的唯一一次追加调用')
     assert.match(calls.at(-1),/上轮没有调用工具/)
     say('已经全部搞定了');await end()
     assert.equal(get(id).state,'waiting')

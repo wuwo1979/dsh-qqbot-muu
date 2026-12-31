@@ -83,11 +83,11 @@ if ($Preview) {
     # 只读一次当前状态，方便人对着看，绝不写
     $pcfgA = (& powercfg.exe /a 2>&1 | Out-String)
     Log ('powercfg /a (read-only) => ' + ($pcfgA.Trim() -replace "`r?`n", ' / '))
-    $hib = 'C:\hiberfil.sys'
+    $hib = Join-Path $env:SystemDrive 'hiberfil.sys'
     Log ('hiberfil.sys exists = ' + [bool](Get-Item -LiteralPath $hib -Force -ErrorAction SilentlyContinue))
 } else {
 Log '--- [1] enable hibernate (S4) ---'
-$hib = 'C:\hiberfil.sys'
+$hib = Join-Path $env:SystemDrive 'hiberfil.sys'
 $before = [bool](Get-Item -LiteralPath $hib -Force -ErrorAction SilentlyContinue)
 Log ('hiberfil.sys exists before = ' + $before)
 
