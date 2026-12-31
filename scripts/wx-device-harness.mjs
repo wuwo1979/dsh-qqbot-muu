@@ -15,7 +15,7 @@ for await (const line of rl) {
       case 'ping': result = { node: live.nodeId(), deployment: live.deploymentId(), account: live.fingerprint(live.account().appId), publicKey: live.nodePublicKeyPem() }; break
       case 'status': {
         const cur = wxOwner()
-        const wx = { enabled: !!cur?.enabled, authorized: wxLeaseValid(cur), epoch: cur?.epoch || 0, leaseExpiresAt: cur?.leaseExpiresAt || 0, grantId: cur?.grantId || '', account: cur?.account || '', nodePublicKey: live.nodePublicKeyPem(), grant: cur?.grant || null, handoff: cur?.handoff || null, delegation: cur?.delegation || null, bridgeRunning: true, bridgeReachable: true, workFresh: true }
+        const wx = { enabled: !!cur?.enabled, authorized: wxLeaseValid(cur), epoch: cur?.epoch || 0, leaseExpiresAt: cur?.leaseExpiresAt || 0, grantId: cur?.grantId || '', account: cur?.account || live.fingerprint(live.account().appId), nodePublicKey: live.nodePublicKeyPem(), grant: cur?.grant || null, handoff: cur?.handoff || null, delegation: cur?.delegation || null, bridgeRunning: true, bridgeReachable: true, workFresh: true }
         result = { ...wx, wx, node: live.nodeId() }
         break
       }

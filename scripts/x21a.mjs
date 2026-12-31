@@ -11,12 +11,13 @@ import {configOf} from '../dist/features/dsh-pair.js'
 import {makeNodeCall} from './x21a-node-rpc.mjs'
 import {nodeTransport,syncBusiness,reconciled} from './dsh-ha.mjs'
 import {resumeHandoff,beginHandoff,renewHostLease,issueOfflineDelegation} from './wx-handoff-core.mjs'
+import {reconcileDevices} from './wx-direct-handoff.mjs'
 const scripts=dirname(fileURLToPath(import.meta.url))
 process.chdir(resolve(scripts,'..'))
 // Wireless operations have no USB, registry or Explorer side effects.
 const c=configOf('secrets/muu-pc/pair.json')
 const action=process.argv[2] || 'open'
-if(!['status','open','web','check','start','stop','camera','sync','standby','resume','model-test','takeover','return','diagnosis','wx-status','wx-takeover','wx-return','wx-standbys','wx-handoff','wx-handoff-resume','wx-renew','wx-offline-delegation'].includes(action)) throw Error('status | open | web | check | start | stop | camera | sync | standby | resume | model-test | takeover | return | diagnosis | wx-status | wx-takeover | wx-return | wx-standbys | wx-handoff --to <node> | wx-handoff-resume | wx-renew')
+if(!['status','open','web','check','start','stop','camera','sync','standby','resume','model-test','takeover','return','diagnosis','wx-status','wx-takeover','wx-return','wx-standbys','wx-handoff','wx-handoff-resume','wx-reconcile','wx-renew','wx-offline-delegation'].includes(action)) throw Error('status | open | web | check | start | stop | camera | sync | standby | resume | model-test | takeover | return | diagnosis | wx-status | wx-takeover | wx-return | wx-standbys | wx-handoff --to <node> | wx-handoff-resume | wx-renew')
 function address(node='x21a'){
   const hosts=JSON.parse(execFileSync('tailscale',['status','--json'],{windowsHide:true,encoding:'utf8',timeout:7000}))
   const match=node==='x21a'?/^vivo[ _-]X21A$/i:node==='tb132fu'?/^pad-pro-2022/i:null
@@ -90,6 +91,12 @@ async function main(){
     }
     if(action==='wx-handoff-resume'){
       console.log(JSON.stringify(await resumeHandoff(deps),null,2))
+      return
+    }
+    if(action==='wx-reconcile'){
+      const {channelStandbyList}=await import('../dist/features/ha-channel-grant.js')
+      const standbys=channelStandbyList(loadHaState(root),'wechat')
+      console.log(JSON.stringify(await reconcileDevices({...deps,standbys}),null,2))
       return
     }
     if(action==='wx-handoff'){
