@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSyn
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { invalidateAllFeedContexts } from './chat-feed-context.js'
+import { isProactiveBlocked } from './user-corrections.js'
 
 export const BOUNDARY_SCHEMA = 1
 export const DEFAULT_RETENTION_DAYS = 7
@@ -293,12 +294,17 @@ export function recordBlocked({ dataRoot, account, message, classification, now 
 /** 出站/主动触达前置检查：显式断联对象禁止任何主动消息；群内公开回复若目标群被禁止公开自动回复则拒绝。 */
 export function checkOutboundBoundary({ dataRoot, account, target, now = Date.now() }) {
   const loaded = loadBoundaryRules(dataRoot)
+  const groupOpenid = isId(target?.groupOpenid) ? target.groupOpenid : ''
+  const senderId = isId(target?.senderId) ? target.senderId : ''
+  const proactive = target?.proactive !== false
+  if (proactive && senderId && target?.kind === 'c2c') {
+    // 用户自然语言更正“最近别主动找我”直接作用于真实主动出站路径，而不是只写进提示词。
+    const pref = isProactiveBlocked({ dataRoot, channel: 'qq', account: String(account || ''), senderId })
+    if (pref.blocked) return { allowed: false, reason: 'USER_REDUCED_CONTACT' }
+  }
   if (!loaded.ok) return { allowed: false, reason: 'RULE_FILE_CORRUPT' }
   if (!loaded.exists) return { allowed: true, reason: 'NO_RULES' }
   const rules = loaded.rules.filter((r) => r.account === String(account || ''))
-  const senderId = isId(target?.senderId) ? target.senderId : ''
-  const groupOpenid = isId(target?.groupOpenid) ? target.groupOpenid : ''
-  const proactive = target?.proactive !== false
   for (const r of rules) {
     if (r.kind !== 'sender' && r.kind !== 'disconnect' && r.kind !== 'block') continue
     if (r.mode !== 'block' && r.mode !== 'quarantine') continue
@@ -311,6 +317,28 @@ export function checkOutboundBoundary({ dataRoot, account, target, now = Date.no
     if (gp?.noPublicAutoReply === true) return { allowed: false, reason: 'GROUP_PUBLIC_AUTO_REPLY_DISABLED', ruleId: gp.id }
   }
   return { allowed: true, reason: 'ALLOWED' }
+}
+
+/** 汇总当前账号可用于记忆/上下文召回过滤的限制集合（只读规则，不删除数据库正文）。 */
+export function loadMemoryRecallRestrictions({ dataRoot, account, platform = 'qq' } = {}) {
+  const loaded = loadBoundaryRules(dataRoot)
+  if (!loaded.ok) return { ok: false, restrictedSenders: [], restrictedGroups: [], error: 'RULE_FILE_CORRUPT' }
+  const restrictedSenders = []
+  const restrictedGroups = []
+  for (const r of loaded.rules) {
+    if (String(r.account || '') !== String(account || '')) continue
+    if ((r.kind === 'sender' || r.kind === 'disconnect' || r.kind === 'block') && (r.mode === 'block' || r.mode === 'quarantine') && isId(r.senderId)) {
+      if (r.senderScope === 'account' || r.senderScope === 'c2c' || !r.senderScope) restrictedSenders.push(r.senderId)
+      if ((r.senderScope === 'group') && isId(r.groupOpenid)) {
+        // 群内独立断联的成员同样不可被召回
+        restrictedSenders.push(r.senderId)
+      }
+    }
+    if (r.scope === 'group' && r.kind === 'membership' && isId(r.groupOpenid) && (r.noPublicAutoReply === true || r.mode === 'block' || r.mode === 'quarantine')) {
+      if (r.noPublicAutoReply === true) restrictedGroups.push(r.groupOpenid)
+    }
+  }
+  return { ok: true, restrictedSenders: [...new Set(restrictedSenders)], restrictedGroups: [...new Set(restrictedGroups)], error: '' }
 }
 
 /** 历史/记忆召回过滤：对含受限来源标记的记录返回不可召回（供检索与摘要层调用）。 */

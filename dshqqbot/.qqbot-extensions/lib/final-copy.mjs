@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sanitize, isHurtful, SAFE_HURTFUL_REPLY } from '../outbound/aa-sanitize.mjs';
 import { reviewRelationships } from './relationship-review.mjs';
+import { loadUserCorrectionState, applyNicknameGuard } from '../../../dist/features/user-corrections.js';
 
 function disabledRulesOf(ctx) {
   if (ctx.disabledRules instanceof Set) return ctx.disabledRules;
@@ -30,6 +31,22 @@ export function reviewFinalCopy(text, ctx = {}) {
   let after, rules = [], hurtful = false;
   try {
     after = sanitize(before);
+    if (after) {
+      try {
+        const t = ctx?.target || {};
+        const kind = (t.scope === 'group' || t.kind === 'group') ? 'group' : 'c2c';
+        const senderId = kind === 'c2c'
+          ? String(t.requester ?? t.senderId ?? t.targetId ?? t.peerId ?? '')
+          : String(t.requester ?? t.senderId ?? '');
+        const account = String(t.appId ?? ctx?.account ?? ctx?.appId ?? process.env.QQBOT_APP_ID ?? '');
+        const channel = String(t.channel ?? ctx?.channel ?? 'qq');
+        if (ctx?.dataRoot && senderId && account) {
+          const st = loadUserCorrectionState({ dataRoot: ctx.dataRoot, channel, account, senderId });
+          const guarded = applyNicknameGuard(after, st);
+          if (guarded.changed) { after = guarded.text; rules.push(...guarded.rules); }
+        }
+      } catch { /* 昵称复核失败不影响其它最终稿审查 */ }
+    }
     if (after && isHurtful(after)) {
       hurtful = true;
       after = SAFE_HURTFUL_REPLY;
@@ -38,7 +55,7 @@ export function reviewFinalCopy(text, ctx = {}) {
     if (!rel.text || !rel.text.trim())
       return { text: '（暂时无法完成回复，请稍后再试）', changed: true, rules: rel.rules || [], blocked: true, degraded: true };
     after = rel.text;
-    rules = rel.rules || [];
+    rules = [...rules, ...(rel.rules || [])];
   } catch {
     // 审查异常安全降级：不把未审原文放行，也不伪装成「……」正常回复。
     return { text: '（暂时无法完成回复，请稍后再试）', changed: true, rules: [], blocked: true, degraded: true };
