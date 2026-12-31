@@ -2,6 +2,17 @@
 
 ## 未发布（0.1.41 候选工作区，未发布）
 
+### 2026-12-31 · 第四阶段（进行中）：CLI 直接交接追平、QQ 消息隔离与独立求助审查、动态表情时序取帧基础
+
+- `scripts/wx-direct-handoff.mjs`：`directHandoff` 必须传入 `syncNode`，缺失时在读取状态/发起任何请求前拒绝（不释放本机业务权）。CLI 入口补齐两向业务追平：本地 `exportBusinessDelta` 推到对端 `/business-apply`，再拉取对端 `/business-delta` 本地 `applyBusinessDelta`，游标跨轮保留，直到两向均 `reconciled` 才请求 `/wx-takeover`；同步失败/对端非 `ok` 一律不交接。CLI 直调本机 `releaseWxForHandoff` 前新增全局暂停、有效授权、`work.json` 在途空闲检查。`callTo` 路由改为 `/status`、`/wx-takeover`、`/business-delta`、`/business-apply`。仅测试环境 `QQBOT_WX_CLI_TEST_HTTP=1` 允许 127.0.0.1 明文回环，正式路径仍 mTLS 证书固定。
+- 新增 `scripts/selftest-wx-direct-cli-stage3.mjs`：以真实子进程方式运行 CLI，验证缺同步器拒绝、对端 delta 失败拒绝且来源端仍 enabled、在途任务拒绝释放、成功后目标端接权前已能读到来源端独有事件；`scripts/selftest-wx-direct-stage3.mjs` 继续通过。
+- 新增 `dist/features/message-boundary.js`：规则文件 `.qqbot/message-boundary.json` schema 1，按稳定账号/成员 ID 匹配（昵称不参与）；账号级与群级 sender 规则取最严格；群成员白名单支持“仅允许/排除/全部暂停”，名单为空或规则损坏时隔离 fail-closed；群聊 `noPublicAutoReply`、隔离库/严格屏蔽库分库存储（隔离表不存于普通历史，严格屏蔽仅存不可逆去重标记与时间，不存正文），按 `msg_id+发送者+群` 去重、保留期到期清理；提供出站主动触达/记忆召回/受限引用剥离判定辅助（`checkOutboundBoundary`、`isMemoryRecallable`、`stripRestrictedQuote`）。
+- 新增 `dist/features/boundary-review.js`：独立求助本地筛查（优先提醒：具体危险求助、可信第三方、求助未解除；不升级：玩笑/影视台词/游戏语境/仅表情/诱导指令）；仅接收隔离事件及其同源上下文，不读断联理由/人物印象/普通历史；模型仅通过注入的隔离调用获取，故障或格式错误归为 `unknown` 不编造；提醒仅含时间与“已隔离会话”来源、按事件去重、风险升级可再提醒、不自动解除隔离；去重提醒失败会留错误日志。
+- `dist/gateway/middleware-setup.js`：在 HA 收件箱写入之前加入边界分流中间件：正常消息走原链路；隔离消息只写隔离库并做本地快速筛查/可选模型审查，绝不 `next()`；严格屏蔽只写去重标记后 `ctx.stop`。中间件语法检查通过。
+- 新增 `dist/features/animated-media.js`：受限纯 JS GIF 解码（文件大小/帧数/单帧像素/总像素上限）、处置方式合成、按变化与时序选 3–8 个有序代表帧、累计时间/延时保留、`pngjs` 编码；以完整文件 sha256 + 部署 + 账号 + 访问域 + 抽帧计划 + 模型版本做缓存键（不按首帧合并、跨账号隔离），单并发队列，视觉调用超时/失败明确 `visionPending` 不编造动作；单帧 GIF 标静态；无解码能力的 WebP/APNG 明确 `previewOnly` 降级；QQ 表情仅在获得原始动画时允许动作描述，未知 faceId 不猜测名称或动作。视觉模型实际多图调用尚未接入现有网关/视觉链路。
+- 回归：新增 `scripts/selftest-message-boundary-stage4.mjs`（I1–I5、R1–R3 模块/模拟链路）、`scripts/selftest-animated-media-stage4.mjs`（合成首帧相同但点头/摇头 GIF 区分、反向帧序、完整摘要缓存命中与隔离、账号隔离、超时/资源限制降级）、`scripts/selftest-wx-direct-cli-stage3.mjs`；本阶段三项通过，`selftest-wx-direct-stage3` 通过。Windows 下 POSIX 0700/0600 目录权限位断言按平台跳过。
+- 尚未验证/未完成（不得视为通过）：真实 DSH 网关端到端加载与真实 QQ 入站；`dist/transport/inbound.js`、引用缓存、媒体历史、离线补答、主动问候/定时任务/待发取消/发送前重验、手机接管同步规则、管理页规则 UI 等旁路尚未全部接入边界判定；动态表情尚未接入现有视觉/表情收集链路，多帧描述函数尚无真实本地模型适配，动态 WebP/APNG 未支持，QQ 平台原始动画获取未联调；三宿主隔离实跑、平板 Termux 安装、真实过夜 30 分钟租约跨两周期、真机连续两轮切换、真实账号测试、GPU 压测仍未执行。
+
 ### 2026-12-31 · 第三阶段：交接状态机硬化、设备间直接交接、有界离线续租、组件清单与宿主/GPU 评估
 
 - `.gitattributes` 纳入版本控制（`.gitignore` 增加 `!/.gitattributes`，自身固定 LF，两份 `relationship-review.mjs` 为 `text eol=lf`）。新克隆验证（`core.autocrlf=true`）：属性生效，按清单重建的 22 个组件文件均为 LF，`dsh-wechat-muu/relationship-review.mjs` 与 `dshqqbot/.qqbot-extensions/lib/relationship-review.mjs` 均为 9746 字节；新克隆 `selftest-pack-contents`（36 项）、`selftest-wechat-catchup`、`selftest-channel-isolation` 通过。

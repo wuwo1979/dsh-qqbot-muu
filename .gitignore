@@ -276,3 +276,6 @@ config/models.registry.json
 !/AGENTS.md
 !/DSH主副机管理.cmd
 !/docs/DSH主副机架构权威规范.md
+
+# 第四阶段证据与遗留项（无密钥/账号/本机路径），随源码跟踪
+!/docs/第四阶段-证据与遗留项.md
