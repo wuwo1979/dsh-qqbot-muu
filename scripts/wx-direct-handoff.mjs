@@ -33,6 +33,7 @@ export async function directHandoff(deps) {
   const leaseMs = deps.leaseMs || 29 * 60_000
   if (!fromNode || !toNode || fromNode === toNode) throw Error('设备间直接交接需要两个不同的已登记设备')
   if (!account || !deployment) throw Error('设备间直接交接缺少账号或部署标识')
+  if (typeof syncNode !== 'function') throw Error('缺少设备间数据同步器，拒绝直接交接（未释放本机业务权）')
   const sf = await callFrom('status', {})
   if (!sf.wx || sf.node !== fromNode) throw Error('发起端设备身份不符：' + String(sf.node))
   assertPeer(trustedFromKey, sf.wx.nodePublicKey, '发起端' + fromNode)
@@ -48,7 +49,8 @@ export async function directHandoff(deps) {
     // 目标端残留别的授权（可能仍在有效租约内）：不得覆盖。
     if (st.wx.leaseExpiresAt > now()) throw Error('目标端持有其他有效微信授权，拒绝覆盖')
   }
-  if (typeof syncNode === 'function') await directCatchUp({ node: toNode, syncNode, maxPages: deps.maxPages })
+  if (typeof syncNode !== 'function') throw Error('缺少设备间数据同步器，拒绝直接交接（未释放本机业务权）')
+  await directCatchUp({ node: toNode, syncNode, maxPages: deps.maxPages })
   // 追平期间状态可能变化，重新确认本机仍持权且目标仍未授权
   const sf2 = await callFrom('status', {})
   if (!sf2.wx?.enabled || !sf2.wx?.authorized || sf2.wx.grantId !== sf.wx.grantId) throw Error('追平期间本机授权状态变化，已中止交接')
@@ -161,33 +163,52 @@ export async function reconcileDevices(deps) {
 
 // 设备本机 CLI：在手机/平板的 Termux 里直接执行，不依赖主机在线。
 // 用法：node scripts/wx-direct-handoff.mjs <toNode> <peerUrl> <peerPinSha256>
-// 读取本机 standby/wx-peers.json 里的 { peers: { <toNode>: { url, pin, ca } }, trustedFromKey } 与配对配置，通过 mTLS 直连对端 18446 服务。
+// 读取本机 standby/wx-peers.json（对端地址与证书固定值）、phone/pair.json 与设备身份，通过 mTLS 直连对端 18446 服务。
+// 交接前必须完成与对端的两向业务增量追平（/business-delta 与 /business-apply），缺同步器/同步失败/在途未清一律不释放。
 async function cli() {
   const [toNode, peerUrl, peerPin] = process.argv.slice(2)
   if (!toNode || !peerUrl || !peerPin) throw Error('用法：wx-direct-handoff.mjs <toNode> <peerUrl> <peerPinSha256>')
   const { readFileSync, existsSync } = await import('node:fs')
   const { join, resolve } = await import('node:path')
-  const { request } = await import('node:https')
-  const { configOf } = await import('../dist/features/dsh-pair.js')
+  const { createHash } = await import('node:crypto')
+  const testHttp = process.env.QQBOT_WX_CLI_TEST_HTTP === '1' && /^http:\/\/127\.0\.0\.1:\d+$/.test(peerUrl)
+  let c, request
+  if (testHttp) { request = (await import('node:http')).request; c = { dir: resolve('phone') } }
+  else {
+    request = (await import('node:https')).request
+    const { configOf } = await import('../dist/features/dsh-pair.js')
+    c = configOf('phone/pair.json')
+  }
   const live = await import('./x21a-live.mjs')
-  const c = configOf('phone/pair.json')
-  const root = process.cwd()
   const peerFile = resolve('standby/wx-peers.json')
   if (!existsSync(peerFile)) throw Error('缺少 standby/wx-peers.json（需预登记对端设备 Tailscale 地址、证书固定值）')
   const peers = JSON.parse(readFileSync(peerFile, 'utf8'))
   const peer = peers?.peers?.[toNode]
-  if (!peer || peer.url !== peerUrl || peer.pin.replace(/:/g, '').toLowerCase() !== peerPin.replace(/:/g, '').toLowerCase()) throw Error('对端不在本机预登记的可信备用设备列表或证书固定值不符')
+  if (!peer || peer.url !== peerUrl || String(peer.pin).replace(/:/g, '').toLowerCase() !== peerPin.replace(/:/g, '').toLowerCase()) throw Error('对端不在本机预登记的可信备用设备列表或证书固定值不符')
   const trusted = JSON.parse(readFileSync(resolve('standby/trusted-issuers.json'), 'utf8'))
   const fromNode = live.nodeId()
   const account = live.fingerprint(live.account().appId)
   const deployment = live.deploymentId()
+  const ROUTES = { status: '/status', takeover: '/wx-takeover', 'business-delta': '/business-delta', 'business-apply': '/business-apply' }
   const callTo = (cmd, body) => new Promise((resolveP, rejectP) => {
+    const route = ROUTES[cmd]
+    if (!route) return rejectP(Error('对端不支持的命令：' + cmd))
     const data = JSON.stringify(body ?? {})
-    const u = new URL('/' + cmd, peerUrl)
-    const req = request({ hostname: u.hostname, port: u.port || 18446, path: '/' + cmd, method: 'POST', cert: c.cert, key: readFileSync(c.dir + '/node.key'), ca: readFileSync(join(c.dir, 'ca.crt')), rejectUnauthorized: true, checkServerIdentity: () => undefined, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) }, timeout: 15000 }, (res) => {
-      const cert = res.socket.getPeerCertificate?.()
-      const fp = String(cert?.fingerprint256 || '').replace(/:/g, '').toLowerCase()
-      if (fp !== peerPin.replace(/:/g, '').toLowerCase()) { res.resume(); return rejectP(Error('对端证书固定值不符')) }
+    const u = new URL(route, peerUrl)
+    const opts = { hostname: u.hostname, port: u.port || 18446, path: u.pathname, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) }, timeout: 15000 }
+    if (!testHttp) {
+      opts.cert = c.cert
+      opts.key = readFileSync(c.dir + '/node.key')
+      opts.ca = readFileSync(join(c.dir, 'ca.crt'))
+      opts.rejectUnauthorized = true
+      opts.checkServerIdentity = () => undefined
+    }
+    const req = request(opts, (res) => {
+      if (!testHttp) {
+        const cert = res.socket.getPeerCertificate?.()
+        const fp = String(cert?.fingerprint256 || '').replace(/:/g, '').toLowerCase()
+        if (fp !== peerPin.replace(/:/g, '').toLowerCase()) { res.resume(); return rejectP(Error('对端证书固定值不符')) }
+      }
       let buf = ''
       res.on('data', (d) => { buf += d })
       res.on('end', () => {
@@ -202,16 +223,71 @@ async function cli() {
     req.on('error', rejectP)
     req.end(data)
   })
+  const workIdle = () => {
+    try {
+      const w = JSON.parse(readFileSync(resolve('standby/dsh-wechat-muu/work.json'), 'utf8'))
+      if (!w || Date.now() - Number(w.at || 0) > 30000) return true
+      if (w.stopped === true) return true
+      return (Number(w.inFlight) || 0) === 0 && (Number(w.queued) || 0) === 0
+    } catch { return true }
+  }
   const callFrom = async (cmd, body) => {
     if (cmd === 'status') {
       const cur = live.wxOwner()
-      const wx = { enabled: !!cur?.enabled, authorized: live.wxLeaseValid(cur), epoch: cur?.epoch || 0, leaseExpiresAt: cur?.leaseExpiresAt || 0, grantId: cur?.grantId || '', account: cur?.account || '', nodePublicKey: live.nodePublicKeyPem(), grant: cur?.grant || null, handoff: cur?.handoff || null }
+      const wx = { enabled: !!cur?.enabled, authorized: live.wxLeaseValid(cur), epoch: cur?.epoch || 0, leaseExpiresAt: cur?.leaseExpiresAt || 0, grantId: cur?.grantId || '', account: cur?.account || live.fingerprint(live.account().appId), nodePublicKey: live.nodePublicKeyPem(), grant: cur?.grant || null, handoff: cur?.handoff || null, delegation: cur?.delegation || null, bridgeRunning: true, bridgeReachable: true }
       return { ...wx, wx, node: fromNode }
     }
-    if (cmd === 'handoff') return live.releaseWxForHandoff({ target: body.target, leaseExpiresAt: body.leaseExpiresAt })
+    if (cmd === 'handoff') {
+      // 与服务入口 /wx-handoff 相同的空闲、暂停与授权检查；CLI 绕过服务也不能跳过。
+      let ctl = {}
+      try { ctl = JSON.parse(readFileSync(resolve('standby/ha-control.json'), 'utf8')) } catch {}
+      if (ctl.pause === 'pause-all') throw Error('全局暂停中，拒绝直接交接')
+      const cur = live.wxOwner()
+      if (!cur || cur.enabled !== true || !live.wxLeaseValid(cur)) throw Error('本机未持有有效的微信业务权，拒绝直接交接')
+      if (!workIdle()) throw Error('微信在途任务未清空，拒绝直接交接')
+      const rel = live.releaseWxForHandoff({ target: body.target, leaseExpiresAt: body.leaseExpiresAt })
+      return { ok: true, released: true, ...rel }
+    }
     throw Error('unsupported local command: ' + cmd)
   }
-  const out = await directHandoff({ callFrom, callTo, fromNode, toNode, account, deployment, trustedFromKey: trusted[fromNode], trustedToKey: trusted[toNode], leaseMs: 29 * 60_000 })
+  // 两向业务增量追平：本地→对端 /business-apply，对端→本地 /business-delta + applyBusinessDelta；游标跨轮保留，稳定无新增才 reconciled。
+  const syncNode = async (node) => {
+    const { applyBusinessDelta, exportBusinessDelta } = await import('./dsh-business-merge.mjs')
+    const dataRoot = resolve('standby/dshqqbot')
+    let localCursor = {}, peerCursor = {}, pushed = 0, pulled = 0
+    for (let round = 0; round < 32; round++) {
+      let pushedAny = false, pulledAny = false
+      for (let p = 0; p < 32; p++) {
+        const d = exportBusinessDelta({ dataRoot, cursor: localCursor, limit: 256 })
+        localCursor = d.cursor || {}
+        const hasRows = d?.tables && Object.values(d.tables).some((a) => Array.isArray(a) && a.length > 0)
+        if (hasRows) {
+          const delta = { ...d, id: createHash('sha256').update('push|' + node + '|' + JSON.stringify(d.tables)).digest('hex').slice(0, 32) }
+          const r = await callTo('business-apply', { delta })
+          if (!r || r.ok === false) throw Error('向对端推送业务增量失败：' + String(r?.error || 'apply-failed'))
+          pushed += Object.values(r.added || {}).reduce((a, b) => a + (Number(b) || 0), 0)
+          pushedAny = true
+        }
+        if (d.done) break
+      }
+      for (let p = 0; p < 32; p++) {
+        const d = await callTo('business-delta', { cursor: peerCursor, limit: 256 })
+        peerCursor = d.cursor || {}
+        const hasRows = d?.tables && Object.values(d.tables).some((a) => Array.isArray(a) && a.length > 0)
+        if (hasRows) {
+          const delta = { ...d, id: createHash('sha256').update('pull|' + node + '|' + JSON.stringify(d.tables)).digest('hex').slice(0, 32) }
+          const r = applyBusinessDelta({ dataRoot, delta, origin: node })
+          if (!r || r.ok === false) throw Error('从对端拉取业务增量失败：' + String(r?.error || 'apply-failed'))
+          pulled += Object.values(r.added || {}).reduce((a, b) => a + (Number(b) || 0), 0)
+          pulledAny = true
+        }
+        if (d.done) break
+      }
+      if (!pushedAny && !pulledAny) return { ok: true, reconciled: true, pushed, pulled, rounds: round + 1 }
+    }
+    return { ok: false, error: 'sync rounds exceeded' }
+  }
+  const out = await directHandoff({ callFrom, callTo, fromNode, toNode, account, deployment, trustedFromKey: trusted[fromNode], trustedToKey: trusted[toNode], syncNode, leaseMs: 29 * 60_000 })
   console.log(JSON.stringify(out, null, 2))
 }
 if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) {
