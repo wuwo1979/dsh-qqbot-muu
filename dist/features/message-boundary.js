@@ -49,6 +49,7 @@ export function loadBoundaryRules(dataRoot) {
         if (!isId(r.groupOpenid)) throw Error('group policy needs groupOpenid')
         if (!Array.isArray(r.allow)) throw Error('group allow must be array')
         if (!['quarantine', 'block'].includes(r.othersMode)) throw Error('group othersMode invalid')
+        if (r.policy !== undefined && !['allow', 'exclude', 'pause'].includes(r.policy)) throw Error('group policy invalid')
       }
       if (r.kind === 'sender' && !isId(r.senderId)) throw Error('sender rule needs senderId')
       if (r.scope === 'c2c' && !isId(r.senderId)) throw Error('c2c rule needs senderId')
@@ -119,6 +120,29 @@ function loadBoundaryRulesFromFile(file) {
 }
 
 /**
+ * 保存单个账号的规则：保留同目录其他账号规则；拒绝基于过期版本覆盖；
+ * 对指定群切换策略时可传 groupOpenid，会原子替换该群的 membership 与群级 sender 规则，避免旧排除/屏蔽残留。
+ */
+export function saveBoundaryRulesForAccount(dataRoot, account, doc, { groupOpenid = '' } = {}) {
+  const acct = String(account || '')
+  if (!acct) throw Error('rule account missing')
+  const existing = loadBoundaryRules(dataRoot)
+  if (existing.exists && !existing.ok) throw Error('现有规则文件损坏，拒绝覆盖（请先人工修复）：' + existing.error)
+  if (existing.exists && Number(doc?.version) <= existing.version) throw Error('规则版本过期，拒绝覆盖：当前版本 ' + existing.version)
+  const incoming = (Array.isArray(doc?.rules) ? doc.rules : []).map((r) => ({ ...r, account: acct }))
+  const others = existing.exists ? existing.rules.filter((r) => r.account !== acct) : []
+  const prevMine = existing.exists ? existing.rules.filter((r) => r.account === acct) : []
+  let sameAcct = incoming
+  if (groupOpenid) {
+    const gid = String(groupOpenid)
+    const touchesGroup = (r) => (r.scope === 'group' && r.kind === 'membership' && r.groupOpenid === gid) ||
+      (r.scope === 'group' && r.kind === 'sender' && r.groupOpenid === gid && (r.senderScope || 'group') === 'group')
+    sameAcct = [...prevMine.filter((r) => !touchesGroup(r)), ...incoming]
+  }
+  return saveBoundaryRules(dataRoot, { ...doc, version: Math.max(Number(doc?.version) || 0, (existing.version || 0) + 1), rules: [...others, ...sameAcct] })
+}
+
+/**
  * 判定一条消息：message 需平台可靠字段 { kind:'c2c'|'group'|'guild', groupOpenid?, senderId?, senderIsBot? }。
  * 仅使用稳定 ID；昵称不参与任何匹配。
  */
@@ -163,11 +187,16 @@ export function classifyMessage({ dataRoot, account, platform = 'qq', message, n
     const gp = rules.find((r) => r.scope === 'group' && r.kind === 'membership' && r.groupOpenid === groupId)
     if (gp) {
       let gm = 'normal'; let gr = ''; let gid = null
-      if (gp.pauseAll === true) { gm = gp.othersMode; gr = 'GROUP_PAUSED'; gid = gp.id }
+      const list = Array.isArray(gp.allow) ? gp.allow : []
+      const policy = gp.policy || (gp.pauseAll === true ? 'pause' : 'allow')
+      if (policy === 'pause' || gp.pauseAll === true) { gm = gp.othersMode; gr = 'GROUP_PAUSED'; gid = gp.id }
+      else if (policy === 'exclude') {
+        if (list.includes(senderId)) { gm = gp.othersMode; gr = 'GROUP_EXCLUDED_MEMBER'; gid = gp.id }
+        else { gm = 'normal'; gr = 'GROUP_NOT_EXCLUDED'; gid = gp.id }
+      }
       else {
-        const allow = Array.isArray(gp.allow) ? gp.allow : []
-        if (allow.includes(senderId)) { gm = 'normal'; gr = 'GROUP_ALLOWLIST_MEMBER'; gid = gp.id }
-        else { gm = gp.othersMode; gr = allow.length ? 'GROUP_NOT_ALLOWED' : 'GROUP_EMPTY_ALLOWLIST'; gid = gp.id }
+        if (list.includes(senderId)) { gm = 'normal'; gr = 'GROUP_ALLOWLIST_MEMBER'; gid = gp.id }
+        else { gm = gp.othersMode; gr = list.length ? 'GROUP_NOT_ALLOWED' : 'GROUP_EMPTY_ALLOWLIST'; gid = gp.id }
       }
       const next = strictest(mode, gm)
       if (modeRank(next) > modeRank(mode)) { mode = next; reason = gr; ruleId = gid }
@@ -276,7 +305,7 @@ export function checkOutboundBoundary({ dataRoot, account, target, now = Date.no
   }
   if (target?.kind === 'group' && groupOpenid) {
     const gp = rules.find((r) => r.scope === 'group' && r.kind === 'membership' && r.groupOpenid === groupOpenid)
-    if (gp?.noPublicAutoReply === true && proactive) return { allowed: false, reason: 'GROUP_PUBLIC_AUTO_REPLY_DISABLED', ruleId: gp.id }
+    if (gp?.noPublicAutoReply === true) return { allowed: false, reason: 'GROUP_PUBLIC_AUTO_REPLY_DISABLED', ruleId: gp.id }
   }
   return { allowed: true, reason: 'ALLOWED' }
 }

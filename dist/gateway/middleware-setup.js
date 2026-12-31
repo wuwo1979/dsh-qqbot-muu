@@ -45,6 +45,7 @@ import { createInboundDedupeMiddleware } from '../features/inbound-dedupe.js';
 import { resourceReply } from '../features/resource-chat.js';
 import { bindMaintainers, workCommand } from '../features/work-goals.js';
 import { isOwnEcho } from '../features/self-echo.js';
+import { createChatFeedMiddleware } from '../features/chat-feed-runtime.js';
 /** 每个 manager 一份卸载清理表（入站去重落盘、表情包后台队列等）。 */
 const setupCleanups = new WeakMap();
 export async function disposeSetupMiddlewares(manager) {
@@ -474,6 +475,8 @@ pluginCtx) {
         }
         return next();
     });
+    // 6.8 聊天投喂：已过边界、访问控制、@门控、内容清洗与自动撤回；早于 debounce/模型派发。命中只本地回复一次并 stop。
+    bot.use(createChatFeedMiddleware({ dataRoot, account: String(config.appId ?? ''), config, logger }));
     bot.use(async (ctx,next) => {
         const mentioned = ctx.state.mention?.wasMentioned === true;
         const original = resourceInputs.get(ctx);

@@ -41,7 +41,8 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { captureLoadedBuild, inspectProfileInstall } from './dist/shared/version-build.js';
-import { loadBoundaryRules, saveBoundaryRules, readQuarantineEvents, updateQuarantineReview, purgeExpiredQuarantine } from './dist/features/message-boundary.js';
+import { loadBoundaryRules, saveBoundaryRules, saveBoundaryRulesForAccount, readQuarantineEvents, updateQuarantineReview, purgeExpiredQuarantine } from './dist/features/message-boundary.js';
+import { loadChatFeedSettings, saveChatFeedSettings } from './dist/features/chat-feed-runtime.js';
 import { workPanel } from './dist/features/work-goals.js';
 import { getStickerStore } from 'dsh-qqbot-muu/sticker-store';
 import { getScheduleStore } from 'dsh-qqbot-muu/schedule-store';
@@ -10898,6 +10899,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       // 手机端状态不能由主机臆造：没有收到手机端同步回执时如实显示未确认
       phone: { state: 'unknown', label: '未收到手机端回执（需接管端上报）' },
       rules: mine, totalRules: loaded.rules.length,
+      chatFeed: loadChatFeedSettings(c.dataRoot, c.account),
       events: ev.ok ? ev.events : [], eventsError: ev.error || '',
     };
   };
@@ -10910,13 +10912,21 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     const body = await readJsonBody(req);
     const rulesIn = Array.isArray(body?.rules) ? body.rules : null;
     if (!rulesIn) return writeJson(res, 400, { ok: false, error: 'rules 必须为数组' });
-    // 账号与保留期由受信服务端固定/校验，规则账号一律绑定当前 appId，防止跨账号写入
+    // 账号与保留期由受信服务端固定/校验；单账号保存保留同目录其他账号规则，可带 groupPolicyGroup 原子替换该群旧策略避免残留
     const rules = rulesIn.map((r) => ({ ...r, account: c.account }));
     const retentionDays = body?.retentionDays === undefined ? undefined : Number(body.retentionDays);
     const doc = { version: Number(body?.version), rules };
     if (retentionDays !== undefined) doc.retentionDays = retentionDays;
-    try { saveBoundaryRules(c.dataRoot, doc); writeJson(res, 200, boundaryView(c)); }
+    try { saveBoundaryRulesForAccount(c.dataRoot, c.account, doc, { groupOpenid: body?.groupPolicyGroup ? String(body.groupPolicyGroup) : '' }); writeJson(res, 200, boundaryView(c)); }
     catch (e) { writeJson(res, 400, { ok: false, error: String(e?.message || e), view: boundaryView(c) }); }
+  });
+  route(ctx, 'POST', '/api/qqbot-settings/chat-feed/save', async (req, res) => {
+    const c = boundaryCtxOf(req); if (!c) return writeJson(res, 400, { ok: false, error: '未绑定机器人配置' });
+    const body = await readJsonBody(req);
+    try {
+      const saved = saveChatFeedSettings(c.dataRoot, c.account, { enabled: body?.enabled === true, cooldownMs: Number(body?.cooldownMs) });
+      writeJson(res, 200, { ok: true, chatFeed: saved, view: boundaryView(c) });
+    } catch (e) { writeJson(res, 400, { ok: false, error: String(e?.message || e), view: boundaryView(c) }); }
   });
   route(ctx, 'POST', '/api/qqbot-settings/boundary/review', async (req, res) => {
     const c = boundaryCtxOf(req); if (!c) return writeJson(res, 400, { ok: false, error: '未绑定机器人配置' });
@@ -10929,22 +10939,22 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   route(ctx, 'GET', '/api/qqbot-settings/boundary/page', async (req, res) => {
     const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>消息与关系边界</title>
 <style>body{font:14px/1.6 system-ui,sans-serif;max-width:880px;margin:24px auto;padding:0 16px;color:#1f2329}fieldset{border:1px solid #d0d3d6;border-radius:8px;margin:12px 0;padding:12px}label{display:block;margin:6px 0}input,select,textarea,button{font:inherit;padding:4px 8px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #eee;padding:6px;text-align:left}.muted{color:#666}.err{color:#b3261e;white-space:pre-wrap}</style>
-<h2>消息与关系边界</h2><p class="muted">账号：<span id="acct">加载中…</span> · 主机规则：<span id="host">—</span> · 手机规则：<span id="phone">—</span> · 保留：<input id="ret" type="number" min="1" max="365" style="width:70px"> 天</p>
+<h2>消息与关系边界</h2><fieldset><legend>聊天投喂</legend><label><input type="checkbox" id="feedOn"> 开启聊天投喂（私聊直接“投喂/投喂🍓/给你一块小蛋糕”；群聊需 @机器人）</label><label>互动冷却（秒）<input id="feedCd" type="number" min="0" max="120" style="width:70px"></label><button id="saveFeed">保存投喂设置</button></fieldset><p class="muted">账号：<span id="acct">加载中…</span> · 主机规则：<span id="host">—</span> · 手机规则：<span id="phone">—</span> · 保留：<input id="ret" type="number" min="1" max="365" style="width:70px"> 天</p>
 <fieldset><legend>群聊白名单 / 暂停</legend><label>群 ID（稳定 group_openid）<input id="gid" width="300"></label>
 <label>允许成员 ID（每行一个）<textarea id="allow" rows="3" style="width:100%"></textarea></label>
 <label>其他成员处理：<select id="others"><option value="quarantine">隔离审查</option><option value="block">严格屏蔽</option></select></label>
-<label>消息处理方式：<select id="gmode"><option value="allow">仅允许指定成员</option><option value="block">排除指定成员（名单内严格屏蔽）</option><option value="pause">暂停全部消息</option></select></label>
+<label>消息处理方式：<select id="gmode"><option value="allow">仅允许指定成员</option><option value="exclude">排除指定成员（名单内按下方处理）</option><option value="pause">暂停全部消息</option></select></label>
 <label><input type="checkbox" id="nopub"> 禁止本群公开自动回复</label><button id="save">保存设置</button></fieldset>
 <fieldset><legend>指定用户断联</legend><label>用户稳定 ID <input id="sid"></label><label>范围：<select id="scope"><option value="account">所有会话断联</option><option value="c2c">仅私聊断联</option><option value="group">仅指定群断联</option></select></label><label>群 ID（仅群范围）<input id="sgroup"></label><label>处理：<select id="smode"><option value="quarantine">隔离审查</option><option value="block">严格屏蔽</option></select></label><button id="addS">添加断联规则</button></fieldset>
 <p><button id="reload">刷新</button> <span id="msg" class="err"></span></p><h3>当前规则</h3><pre id="rules"></pre><h3>隔离记录</h3><table><thead><tr><th>时间</th><th>发送者</th><th>群</th><th>内容（仅此受限页面显示）</th><th>审查/提醒</th><th>操作</th></tr></thead><tbody id="ev"></tbody></table>
 <script>
 const A='/api/qqbot-settings/boundary';let state=null;
 function el(id){return document.getElementById(id)}const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function load(){const r=await fetch(A+'?ns='+encodeURIComponent(new URLSearchParams(location.search).get('ns')||'im-qqbot'));state=await r.json();if(!state.ok){el('msg').textContent=state.error||'加载失败';return}el('acct').textContent=state.account;el('host').textContent=state.host.state==='active'?('已生效 v'+state.host.version):('错误：'+state.host.error);el('phone').textContent=state.phone.label;el('ret').value=state.retentionDays;el('rules').textContent=JSON.stringify(state.rules,null,2);el('ev').innerHTML=state.events.map(e=>'<tr><td>'+new Date(e.receivedAt).toLocaleString()+'</td><td>'+esc(e.senderId)+'</td><td>'+esc(e.groupOpenid)+'</td><td>'+esc(e.content)+'</td><td>'+esc(e.reviewStatus)+'/'+esc(e.risk||'-')+'</td><td><button onclick="handleEv(\\''+e.eventId+'\\')">标记已处理</button></td></tr>').join('')||'<tr><td colspan="6" class="muted">暂无隔离记录</td></tr>';}
+async function load(){const r=await fetch(A+'?ns='+encodeURIComponent(new URLSearchParams(location.search).get('ns')||'im-qqbot'));state=await r.json();if(!state.ok){el('msg').textContent=state.error||'加载失败';return}el('acct').textContent=state.account;el('host').textContent=state.host.state==='active'?('已生效 v'+state.host.version):('错误：'+state.host.error);el('phone').textContent=state.phone.label;el('ret').value=state.retentionDays;el('feedOn').checked=!!state.chatFeed.enabled;el('feedCd').value=Math.round((state.chatFeed.cooldownMs||10000)/1000);el('rules').textContent=JSON.stringify(state.rules,null,2);el('ev').innerHTML=state.events.map(e=>'<tr><td>'+new Date(e.receivedAt).toLocaleString()+'</td><td>'+esc(e.senderId)+'</td><td>'+esc(e.groupOpenid)+'</td><td>'+esc(e.content)+'</td><td>'+esc(e.reviewStatus)+'/'+esc(e.risk||'-')+'</td><td><button onclick="handleEv(\\''+e.eventId+'\\')">标记已处理</button></td></tr>').join('')||'<tr><td colspan="6" class="muted">暂无隔离记录</td></tr>';}
 async function post(p,b){const r=await fetch(A+p+'?ns='+encodeURIComponent(new URLSearchParams(location.search).get('ns')||'im-qqbot'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)});return r.json()}
-el('save').onclick=async()=>{if(!state)return;const gid=el('gid').value.trim();const allow=el('allow').value.split(/\\n/).map(s=>s.trim()).filter(Boolean);const next=state.rules.filter(r=>!(r.kind==='membership'&&r.groupOpenid===gid));if(el('gmode').value==='allow')next.push({id:'r-'+Date.now().toString(36),scope:'group',kind:'membership',groupOpenid:gid,allow,othersMode:el('others').value,noPublicAutoReply:el('nopub').checked});else if(el('gmode').value==='pause')next.push({id:'r-'+Date.now().toString(36),scope:'group',kind:'membership',groupOpenid:gid,allow:[],othersMode:el('others').value,pauseAll:true,noPublicAutoReply:el('nopub').checked});else for(const sid of allow)next.push({id:'r-'+Date.now().toString(36),scope:'group',kind:'sender',senderScope:'group',groupOpenid:gid,senderId:sid,mode:'block'});const r=await post('/save',{version:(state.version||0)+1,retentionDays:Number(el('ret').value),rules:next});el('msg').textContent=r.ok?'已保存并立即生效':'保存失败：'+r.error;await load();};
+el('save').onclick=async()=>{if(!state)return;const gid=el('gid').value.trim();const allow=el('allow').value.split(/\n/).map(s=>s.trim()).filter(Boolean);const next=state.rules.filter(r=>!(r.scope==='group'&&r.groupOpenid===gid));const mode=el('gmode').value;next.push({id:'r-'+Date.now().toString(36),scope:'group',kind:'membership',groupOpenid:gid,policy:mode,allow,pauseAll:mode==='pause',othersMode:el('others').value,noPublicAutoReply:el('nopub').checked});const r=await post('/save',{version:(state.version||0)+1,retentionDays:Number(el('ret').value),groupPolicyGroup:gid,rules:next});el('msg').textContent=r.ok?'已保存并立即生效':'保存失败：'+r.error;await load();};
 el('addS').onclick=async()=>{if(!state)return;const sid=el('sid').value.trim(),scope=el('scope').value;if(!sid)return el('msg').textContent='请填写用户 ID';const r={id:'r-'+Date.now().toString(36),scope,kind:'sender',senderScope:scope,senderId:sid,mode:el('smode').value};if(scope==='group')r.groupOpenid=el('sgroup').value.trim();const out=await post('/save',{version:(state.version||0)+1,retentionDays:Number(el('ret').value),rules:[...state.rules,r]});el('msg').textContent=out.ok?'已保存并立即生效':'保存失败：'+out.error;await load();};
-window.handleEv=async(id)=>{const r=await post('/review',{eventId:id,status:'handled'});if(!r.ok)el('msg').textContent=r.error||'操作失败';await load();};el('reload').onclick=load;load();
+window.handleEv=async(id)=>{const r=await post('/review',{eventId:id,status:'handled'});if(!r.ok)el('msg').textContent=r.error||'操作失败';await load();};el('saveFeed').onclick=async()=>{const r=await post('/chat-feed/save',{enabled:el('feedOn').checked,cooldownMs:Number(el('feedCd').value)*1000});el('msg').textContent=r.ok?'投喂设置已保存并立即生效':(r.error||'保存失败');await load();};el('reload').onclick=load;load();
 </script></html>`;
     try { res.statusCode = 200; res.setHeader('content-type', 'text/html; charset=utf-8'); res.setHeader('cache-control', 'no-store'); res.end(html); } catch { writeJson(res, 500, { ok: false }); }
   });

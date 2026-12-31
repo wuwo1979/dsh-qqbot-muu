@@ -2,6 +2,17 @@
 
 ## 未发布（0.1.41 候选工作区，未发布）
 
+### 2026-12-31 · 第六阶段（进行中）：聊天投喂接入网关、设置开关与边界修复
+
+- 迁入 `dist/features/chat-feed.js`（用户提供的纯解析/文案，原样）与 `scripts/selftest-chat-feed.mjs`（导入路径改为候选 dist）；新增 `dist/features/chat-feed-runtime.js`：每账号 `.qqbot/chat-feed.json` 开关与冷却（默认开启、10 秒），命中后本地 `ctx.bot.sendText` 回复一次并 `ctx.stop('chat-feed')`，不进入 debounce/模型；重复 messageId、冷却、发送失败不降级模型、未知食物/普通聊天不误触发；群聊必须有平台 `wasMentioned/mentioned`，并重新检查 `checkOutboundBoundary`（断联、隔离、群禁止公开自动回复）与 `assertCanSend`（暂停/失租/无授权拒绝）。
+- `dist/gateway/middleware-setup.js`：在自动撤回之后、debounce/resource-chat 之前挂载 `createChatFeedMiddleware`（位于边界、访问控制、@门控、内容清洗之后）。
+- `settings-host.js`：设置页增加聊天投喂开关与冷却秒数，新增 `POST /api/qqbot-settings/chat-feed/save`。
+- 修复出站判断：`noPublicAutoReply` 不再仅对 `proactive=true` 生效，普通群自动应答（proactive=false）同样拒绝。
+- 修复多账号覆盖：新增 `saveBoundaryRulesForAccount`，保留同目录其他账号规则、拒绝过期版本、群策略保存时原子替换该群旧 membership 与群级 sender 规则；设置保存接口改用该函数并传 `groupPolicyGroup`。
+- 群策略新增 `policy: allow|exclude|pause`（兼容旧 pauseAll）；排除名单内成员按 `othersMode` 处理，名单外正常；页面保存排除/暂停/允许切换时不再残留旧群级屏蔽规则。
+- 回归：`scripts/selftest-chat-feed-runtime-stage6.mjs` 通过（模拟 ctx/受控 sendText：触发一次、去重、冷却、群@、普通聊天不误触、公开回复禁止、断联/隔离零回复、发送失败不降级、关闭恢复、多账号与群策略切换）；`scripts/selftest-chat-feed.mjs` 通过；待运行 B1–B4 与第四阶段边界/动画回归。
+- 尚未验证：投喂尚未在真实 DSH 宿主/真实 QQ 平台适配器跑通，未做真实重启与设置页点击截图；`dist/gateway/middleware-setup.js` 仅语法与模拟测试，未完成完整网关加载验收；同步/离线补答/定时任务/引用记忆等第五阶段剩余接入未完成。
+
 ### 2026-12-31 · 第五阶段（进行中）：修复四项集成回归、消息边界设置页与受信管理接口
 
 - 修复 B1：`saveBoundaryRules` 写盘前完整校验版本/结构/保留期/稳定 ID，使用随机临时文件原子替换；校验失败原配置不被覆盖，严格屏蔽不会因保存错误配置退化为隔离。
